@@ -1,0 +1,396 @@
+namespace tourniquet
+
+pub const DEFAULT_DEPTH: u64 = 3
+pub const MAX_DEPTH: u64 = 20
+
+/// How many definitions and files `impact` follows before it stops.
+priv const MAX_REACHED: u64 = 10000
+priv const MAX_TESTS: u64 = 50
+
+/// One place that uses a definition. `relation` is `call`, `reference` (used without calling it) or
+/// `import`; `status` and `method` are those of `Relation`.
+@derive(Eq, Show, std.Json)
+pub struct Call {
+    /// The innermost symbol around it, or the path for code outside every symbol.
+    pub caller: str
+    pub expression: str
+    pub path: str
+    pub line: i64
+    pub relation: str
+    pub status: str
+    pub method: str
+    /// Only in `callees`: the definition reached, or every candidate of an ambiguous call.
+    @std.Json(omit_empty)
+    pub targets: Vec<str>
+    pub source: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CallPage {
+    pub revision: i64
+    /// The symbol or file the question was about; nothing when no symbol has that name.
+    @std.Json(omit_empty)
+    pub target: Option<str>
+    pub total: u64
+    @std.Json(omit_empty)
+    pub next_offset: Option<u64>
+    /// Only in `callers`: uses of this name that couldn't be tied to one definition, or that an
+    /// override could redirect here.
+    @std.Json(omit_empty)
+    pub possible: Option<u64>
+    /// Calls like `table[key]()` anywhere in the index: they could reach anything.
+    pub computed_calls: u64
+    pub incomplete_files: u64
+    pub unsupported_files: u64
+    @std.Json(omit_empty)
+    pub outdated_files: Option<u64>
+    pub calls: Vec<Call>
+}
+
+/// A symbol, or a file's top-level code, that a change could affect.
+@derive(Eq, Show, std.Json)
+pub struct Affected {
+    pub id: str
+    pub depth: u64
+    /// False when a step of `path` is ambiguous.
+    pub certain: bool
+    /// How it reaches the target: `c.js#c:9 calls b.js#b:4 uses a.js#a`. Each line number is where,
+    /// in that symbol's file, the next step is taken.
+    pub path: str
+    pub source: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TestCandidate {
+    pub path: str
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImpactPage {
+    pub revision: i64
+    @std.Json(omit_empty)
+    pub target: Option<str>
+    pub total: u64
+    @std.Json(omit_empty)
+    pub next_offset: Option<u64>
+    /// More is affected beyond the depth asked for, or beyond the most this follows.
+    pub deeper: bool
+    /// Uses of the names involved that couldn't be tied to one definition.
+    pub possible: u64
+    pub computed_calls: u64
+    pub incomplete_files: u64
+    pub unsupported_files: u64
+    @std.Json(omit_empty)
+    pub outdated_files: Option<u64>
+    pub affected: Vec<Affected>
+    pub tests: Vec<TestCandidate>
+    pub more_tests: u64
+}
+
+/// What the user named. `ids` has every match, and only one can be asked about.
+priv struct Target { ids: Vec<str>, name: str, file: str, is_file: bool }
+
+priv fn Target.id(t: Target) -> Option<str> { if t.ids.is_empty() { .None } else { .Some(t.ids[0].clone()) } }
+
+/// Who uses a symbol, or who imports a file. `possible` adds the calls that only may.
+pub fn find_callers(root: str, target: str, possible: bool, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    check_page(page)?
+    let asked = one_target(root, target)?
+    let answer = with_index<CallPage>(root) { mut db, meta => try callers_in(mut db, meta, root, asked, possible, page) }?
+    explain_no_calls(root, move answer)?
+}
+
+/// What a symbol, or a file's top-level code, calls and uses.
+pub fn find_callees(root: str, target: str, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    check_page(page)?
+    let asked = one_target(root, target)?
+    let answer = with_index<CallPage>(root) { mut db, meta => try callees_in(mut db, meta, root, asked, page) }?
+    explain_no_calls(root, move answer)?
+}
+
+/// Everything that reaches a symbol or a file through calls, references and imports, nearest first.
+pub fn find_impact(root: str, target: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    check_page(page)?
+    if depth == 0 || depth > MAX_DEPTH { fail Failure { message: "depth must be between 1 and $MAX_DEPTH" } }
+    let asked = one_target(root, target)?
+    let answer = with_index<ImpactPage>(root) { mut db, meta => try impact_in(mut db, meta, root, asked, depth, page) }?
+    if answer.total == 0 { answer.outdated_files = .Some(outdated_files(root, answer.revision)?) }
+    answer
+}
+
+priv fn explain_no_calls(root: str, move page: CallPage) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    if page.total == 0 { page.outdated_files = .Some(outdated_files(root, page.revision)?) }
+    page
+}
+
+priv fn one_target(root: str, name: str) -> Target needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let target = with_index<Target>(root) { mut db, _ => try target_in(mut db, name) }?
+    if target.ids.len() > 1 {
+        let shown = std.text.join(target.ids.slice(0, std.num.min(target.ids.len(), DEFAULT_LIMIT)), ", ")
+        fail Failure { message: "${target.ids.len()} symbols are called $name: use an identifier: $shown" }
+    }
+    target
+}
+
+priv fn target_in(mut db: bsqlite.Database, name: str) -> Target needs { std.sys.Fs } fails { bsqlite.Error } {
+    let target = Target { ids: [], name: "", file: "", is_file: false }
+    // An identifier names one symbol, a path one file, and a plain name perhaps many symbols.
+    for column in ["id", "path", "qualified", "name"] {
+        if column == "path" {
+            let path = std.path.normalize(name).replace("\\", "/")
+            if db.query_params("SELECT path FROM files WHERE path = ?", [text(path)])?.len() == 1 {
+                return Target { ids: [path.clone()], name: "", file: path, is_file: true }
+            }
+            continue
+        }
+        let rows = db.query_params("SELECT id, name, path FROM symbols WHERE $column = ? ORDER BY path, start_byte", [text(name)])?
+        for row in 0..rows.len() {
+            let id = text_cell(rows, row, 0)?
+            if target.ids.contains(id) { continue }
+            target.ids.push(id)
+            target.name = text_cell(rows, row, 1)?
+            target.file = text_cell(rows, row, 2)?
+        }
+        if column == "id" && target.ids.len() == 1 { return target }
+    }
+    target
+}
+
+/// A row of `relations` or `imports`, whichever way it was found.
+priv struct Site { call: Call, target: str, fingerprint: str }
+
+priv const SITE_COLUMNS: str = "r.caller, r.callee, r.receiver, r.path, r.line, r.kind, r.status, r.method, coalesce(r.target, ''), f.fingerprint"
+
+priv fn read_sites(rows: bsqlite.RowSet) -> Vec<Site> fails { bsqlite.Error } {
+    let sites: Vec<Site> = []
+    for row in 0..rows.len() {
+        let callee = text_cell(rows, row, 1)?
+        let receiver = text_cell(rows, row, 2)?
+        sites.push(Site {
+            call: Call {
+                caller: text_cell(rows, row, 0)?, path: text_cell(rows, row, 3)?, line: int_cell(rows, row, 4)?,
+                expression: if receiver.is_empty() { callee } else if callee.is_empty() { receiver } else { "$receiver.$callee" },
+                relation: text_cell(rows, row, 5)?, status: text_cell(rows, row, 6)?, method: text_cell(rows, row, 7)?,
+                targets: [], source: "",
+            },
+            target: text_cell(rows, row, 8)?, fingerprint: text_cell(rows, row, 9)?,
+        })
+    }
+    sites
+}
+
+/// Every known use of one symbol, or every import of one file, in source order.
+priv fn uses_of(mut db: bsqlite.Database, id: str, is_file: bool) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = if is_file {
+        db.query_params(
+            "SELECT i.path, i.source, '', i.path, i.line, 'import', i.status, i.kind, i.target, f.fingerprint FROM imports i JOIN files f ON f.path = i.path WHERE i.target = ? ORDER BY i.path, i.line",
+            [text(id)],
+        )?
+    } else {
+        db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.target = ? ORDER BY r.path, r.start_byte, r.end_byte", [text(id)])?
+    }
+    let sites = read_sites(rows)?
+    // `new A()` runs `A.constructor`.
+    if !is_file && id.contains(".constructor") {
+        for site in uses_of(mut db, id.replace(".constructor", ""), false)? { if site.call.relation == "call" { sites.push(site.clone()) } }
+    }
+    sites
+}
+
+/// Uses of `name` that could reach any of `ids`, though nothing proves it. A `this` call runs the
+/// override when the object belongs to a subclass.
+priv fn possible_uses(mut db: bsqlite.Database, name: str, ids: Set<str>) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.callee = ? ORDER BY r.path, r.start_byte, r.end_byte", [text(name)])?
+    let sites = read_sites(rows)?
+    sites.retain() { s =>
+        if s.call.status == "unresolved" { true } else { s.call.method == "this" && !ids.contains(s.target) }
+    }
+    sites
+}
+
+priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, possible: bool, page: Page) -> CallPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    if target.ids.is_empty() { return call_page(mut db, meta, root, target, [], page)? }
+    let sites = uses_of(mut db, target.ids[0], target.is_file)?
+    let maybe: Vec<Site> = []
+    if !target.is_file {
+        let ids: Set<str> = Set.new<str>()
+        let _ = ids.insert(target.ids[0].clone())
+        maybe = possible_uses(mut db, target.name, ids)?
+    }
+    let count = maybe.len()
+    if possible { for s in maybe { sites.push(s.clone()) } }
+    let answer = call_page(mut db, meta, root, target, move sites, page)?
+    answer.possible = .Some(count)
+    answer
+}
+
+priv fn callees_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, page: Page) -> CallPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sites: Vec<Site> = []
+    if !target.ids.is_empty() {
+        let rows = db.query_params("SELECT $SITE_COLUMNS, r.start_byte, r.end_byte FROM relations r JOIN files f ON f.path = r.path WHERE r.caller = ? ORDER BY r.start_byte, r.end_byte, r.target", [text(target.ids[0])])?
+        let last: (i64, i64) = (-1, -1)
+        let all = read_sites(rows)?
+        for row in 0..all.len() {
+            let place = (int_cell(rows, row, 10)?, int_cell(rows, row, 11)?)
+            // The candidates of one ambiguous call are rows in a row.
+            if place != last { sites.push(all[row].clone()) }
+            last = place
+            if !all[row].target.is_empty() { sites[sites.len() - 1].call.targets.push(all[row].target.clone()) }
+        }
+    }
+    call_page(mut db, meta, root, target, move sites, page)?
+}
+
+priv fn call_page(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, move sites: Vec<Site>, page: Page) -> CallPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = sites.len()
+    let sources = Sources.new(root)
+    let calls: Vec<Call> = []
+    for at in std.num.min(page.offset, total)..std.num.min(page.offset + page.limit, total) {
+        let call = sites[at].call.clone()
+        call.source = sources.state(call.path, sites[at].fingerprint)
+        calls.push(move call)
+    }
+    CallPage {
+        revision: meta.revision, target: target.id(), total, next_offset: next_offset(page, total), possible: .None,
+        computed_calls: meta.computed_calls, incomplete_files: incomplete_files(mut db, meta)?,
+        unsupported_files: meta.unsupported, outdated_files: .None, calls,
+    }
+}
+
+/// A place `impact` has reached, and the step that led there from `from`.
+priv struct Reached { id: str, name: str, file: str, fingerprint: str, depth: u64, certain: bool, from: u64, step: str }
+
+priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, depth: u64, page: Page) -> ImpactPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let answer = ImpactPage {
+        revision: meta.revision, target: target.id(), total: 0, next_offset: .None, deeper: false, possible: 0,
+        computed_calls: meta.computed_calls, incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported,
+        outdated_files: .None, affected: [], tests: [], more_tests: 0,
+    }
+    if target.ids.is_empty() { return answer }
+    let reached = starting_points(mut db, target)?
+    let starts = reached.len()
+    let seen: Set<str> = Set.new<str>()
+    for r in reached { let _ = seen.insert(r.id.clone()) }
+    let next: u64 = 0
+    while next < reached.len() {
+        let here = reached[next].clone()
+        // ponytail: keeps the first shortest path; one of the same length without ambiguous steps
+        // may exist.
+        for site in uses_of(mut db, here.id, here.id == here.file)? {
+            if seen.contains(site.call.caller) { continue }
+            if here.depth == depth || reached.len() >= MAX_REACHED { answer.deeper = true; break }
+            let _ = seen.insert(site.call.caller.clone())
+            reached.push(Reached {
+                id: site.call.caller.clone(), name: symbol_name(mut db, site.call.caller)?, file: site.call.path.clone(),
+                fingerprint: site.fingerprint.clone(), depth: here.depth + 1, from: next, step: step_text(site.call),
+                certain: here.certain && site.call.status == "resolved",
+            })
+        }
+        next = next + 1
+    }
+    answer.possible = count_possible(mut db, reached.view_of(), seen)?
+    let order: Vec<u64> = [at for at in starts..reached.len()]
+    order.sort_by() { (a: u64, b: u64) -> std.Ordering =>
+        if reached[a].depth != reached[b].depth { reached[a].depth.cmp(reached[b].depth) } else { reached[a].id.cmp(reached[b].id) }
+    }
+    answer.total = order.len()
+    answer.next_offset = next_offset(page, answer.total)
+    let sources = Sources.new(root)
+    for at in std.num.min(page.offset, answer.total)..std.num.min(page.offset + page.limit, answer.total) {
+        let r = reached[order[at]]
+        answer.affected.push(Affected {
+            id: r.id.clone(), depth: r.depth, certain: r.certain, path: path_to(reached.view_of(), order[at]), source: sources.state(r.file, r.fingerprint),
+        })
+    }
+    let tests = candidate_tests(mut db, target.file, reached.view_of(), order.view_of())?
+    let shown = std.num.min(tests.len(), MAX_TESTS)
+    answer.more_tests = tests.len() - shown
+    answer.tests = tests.slice(0, shown)
+    answer
+}
+
+/// The target with all it contains: changing a class changes its methods, and changing a file all
+/// its definitions.
+priv fn starting_points(mut db: bsqlite.Database, target: Target) -> Vec<Reached> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Reached> = []
+    let first = Reached { id: target.ids[0].clone(), name: target.name.clone(), file: target.file.clone(), fingerprint: "", depth: 0, certain: true, from: 0, step: "" }
+    out.push(first.clone())
+    let rows = db.query_params("SELECT id, name, start_byte, end_byte FROM symbols WHERE path = ? ORDER BY start_byte", [text(target.file)])?
+    let start: i64 = std.i64.MAX
+    let end: i64 = -1
+    if target.is_file { start = 0; end = std.i64.MAX }
+    for row in 0..rows.len() { if text_cell(rows, row, 0)? == first.id { start = int_cell(rows, row, 2)?; end = int_cell(rows, row, 3)? } }
+    for row in 0..rows.len() {
+        let id = text_cell(rows, row, 0)?
+        if id == first.id || int_cell(rows, row, 2)? < start || int_cell(rows, row, 3)? > end { continue }
+        out.push(Reached { id, name: text_cell(rows, row, 1)?, ..first.clone() })
+    }
+    out
+}
+
+/// Empty for a file.
+priv fn symbol_name(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT name FROM symbols WHERE id = ?", [text(id)])?
+    if rows.len() == 0 { "" } else { text_cell(rows, 0, 0)? }
+}
+
+priv fn step_text(call: Call) -> str {
+    let verb = match call.relation { "call" => "calls", "import" => "imports", _ => "uses" }
+    "${call.caller}:${call.line} ${if call.status == "resolved" { "" } else { "perhaps " }}$verb"
+}
+
+priv fn path_to(reached: [Reached], at: u64) -> str {
+    let out = ""
+    let here = at
+    while reached[here].depth > 0 {
+        out.push("${reached[here].step} ")
+        here = reached[here].from
+    }
+    out.push(reached[here].id)
+    out
+}
+
+priv fn count_possible(mut db: bsqlite.Database, reached: [Reached], ids: Set<str>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let counted: Set<str> = Set.new<str>()
+    let total: u64 = 0
+    for r in reached {
+        if r.name.is_empty() || !counted.insert(r.name.clone()) { continue }
+        total = total + possible_uses(mut db, r.name, ids)?.len()
+    }
+    total
+}
+
+/// Test files that reach the target, and those named after its file.
+priv fn candidate_tests(mut db: bsqlite.Database, file: str, reached: [Reached], order: [u64]) -> Vec<TestCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<TestCandidate> = []
+    let seen: Set<str> = Set.new<str>()
+    for at in order {
+        let r = reached[at]
+        if is_test(r.file) && seen.insert(r.file.clone()) { out.push(TestCandidate { path: r.file.clone(), reason: "${r.step} ${reached[r.from].id}" }) }
+    }
+    let rows = db.query("SELECT path FROM files")?
+    for row in 0..rows.len() {
+        let path = text_cell(rows, row, 0)?
+        if path != file && is_test(path) && subject(path) == subject(file) && seen.insert(path.clone()) {
+            out.push(TestCandidate { path, reason: "named after $file" })
+        }
+    }
+    out.sort_by() { (a: TestCandidate, b: TestCandidate) -> std.Ordering => a.path.cmp(b.path) }
+    out
+}
+
+priv fn is_test(path: str) -> bool {
+    let lower = std.text.lower(path)
+    for mark in [".test.", ".spec.", "-test.", "_test."] { if lower.contains(mark) { return true } }
+    for folder in ["test/", "tests/", "__tests__/", "spec/"] { if lower.starts_with(folder) || lower.contains("/$folder") { return true } }
+    false
+}
+
+/// `core` for `src/core.js`, `test/core.js` and `core.test.js`.
+priv fn subject(path: str) -> str {
+    let name = std.text.lower(std.path.file_name(path) ?? path)
+    for ext in JAVASCRIPT_EXTENSIONS { if name.ends_with(ext) { name = name[0..name.len() - ext.len()].clone(); break } }
+    for mark in [".test", ".spec", "-test", "_test"] { if name.ends_with(mark) { name = name[0..name.len() - mark.len()].clone() } }
+    name
+}

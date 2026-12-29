@@ -109,19 +109,23 @@ priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Ve
         )?
         symbols.push(read_hit(rows, bodies, mut sources)?)
     }
-    let incomplete = db.query("SELECT count(*) FROM files WHERE status <> 'ok'")?
     SymbolPage {
         revision: meta.revision, total, next_offset: next_offset(page, total),
-        incomplete_files: int_cell(incomplete, 0, 0)?.to_u64() + meta.unread, unsupported_files: meta.unsupported, outdated_files: .None, symbols,
+        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, outdated_files: .None, symbols,
     }
 }
 
 /// An empty answer from an old index looks just like a missing symbol, so a miss is worth reading
 /// the repository once to tell them apart.
 priv fn explain_miss(root: str, move page: SymbolPage) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
-    if page.total > 0 { return page }
+    if page.total == 0 { page.outdated_files = .Some(outdated_files(root, page.revision)?) }
+    page
+}
+
+/// How many files were added, changed or removed since indexing.
+priv fn outdated_files(root: str, asked: i64) -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     let (revision, indexed) = with_index<(i64, Map<str, str>)>(root) { mut db, meta => try fingerprints(mut db, meta) }?
-    if revision != page.revision { fail Failure { message: "the index was updated meanwhile: try again" } }
+    if revision != asked { fail Failure { message: "the index was updated meanwhile: try again" } }
     let sources = Sources.new(root)
     let outdated: u64 = 0
     let present: u64 = 0
@@ -135,8 +139,13 @@ priv fn explain_miss(root: str, move page: SymbolPage) -> SymbolPage needs { std
             .None => outdated = outdated + 1
         }
     }
-    page.outdated_files = .Some(outdated + indexed.len() - present)
-    page
+    outdated + indexed.len() - present
+}
+
+/// Files whose definitions and calls may be missing from the index.
+priv fn incomplete_files(mut db: bsqlite.Database, meta: Metadata) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT count(*) FROM files WHERE status <> 'ok'")?
+    int_cell(rows, 0, 0)?.to_u64() + meta.unread
 }
 
 priv fn fingerprints(mut db: bsqlite.Database, meta: Metadata) -> (i64, Map<str, str>) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -245,16 +254,16 @@ priv fn read_hit(rows: bsqlite.RowSet, bodies: bool, mut sources: Sources) -> Hi
 }
 
 /// Compares files on disk with their indexed fingerprint, keeping the last file read.
-priv struct Sources {
+pub struct Sources {
     root: str
     path: str
     state: str
     bytes: Vec<u8>
 }
 
-priv fn Sources.new(root: str) -> Sources { Sources { root: root.clone(), path: "", state: "", bytes: [] } }
+pub fn Sources.new(root: str) -> Sources { Sources { root: root.clone(), path: "", state: "", bytes: [] } }
 
-priv fn Sources.state(mut s: Sources, path: str, indexed: str) -> str needs { std.sys.Fs } {
+pub fn Sources.state(mut s: Sources, path: str, indexed: str) -> str needs { std.sys.Fs } {
     if indexed.is_empty() { return "not_indexed" }
     if s.path == path { return s.state.clone() }
     s.path = path.clone()
@@ -272,7 +281,7 @@ priv fn Sources.state(mut s: Sources, path: str, indexed: str) -> str needs { st
 }
 
 /// Bytes of the file `state` just checked.
-priv fn Sources.excerpt(s: Sources, start: u64, end: u64) -> str {
+pub fn Sources.excerpt(s: Sources, start: u64, end: u64) -> str {
     if start <= end && end <= s.bytes.len() { text_of(s.bytes.view_of()[start..end]) } else { "" }
 }
 

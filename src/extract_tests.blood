@@ -80,7 +80,7 @@ test "call sites record their caller, name and receiver" {
         let facts = facts_of("${SHAPES}area(3, 4);\n")?
         assert ["${c.caller}|${c.receiver}|${c.callee}|${c.line}" for c in facts.calls] == [
             "a.js#area||round|7", "a.js#Shape.scale.inner||area|14", "a.js#Shape.scale||Shape|15",
-            "a.js#Shape.scale|this.w|toFixed|15", "||area|19",
+            "a.js#Shape.scale|this.w|toFixed|15", "a.js||area|19",
         ]
     }
 }
@@ -118,5 +118,14 @@ test "a file that is broken everywhere still ends" {
         assert facts_of(")")?.syntax_errors
         assert facts_of("\0\0\nfunction f() {}")?.syntax_errors
         assert !facts_of("")?.syntax_errors
+    }
+}
+
+test "string escapes are decoded like JavaScript does" {
+    for (written, value) in [
+        (r"./l\u0069b", "./lib"), (r"\x6c\u{69}b", "lib"), (r"\uD83D\uDE00", "😀"), (r#"\'\"\\\/"#, "'\"\\/"), (r"\n\t", "\n\t"),
+        ("a\\\nb", "ab"), ("a\\\r\nb", "ab"), ("città", "città"), (r"\è", "è"), (r"\uD83Dx", "\u{FFFD}x"), (r"\uZZ", "uZZ"), ("end\\", "end"),
+    ] {
+        assert string_value(written) == value
     }
 }

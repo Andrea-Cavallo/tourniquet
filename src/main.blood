@@ -44,6 +44,43 @@ pub enum Cli {
         @cli.Command(help: "Print JSON")
         json: bool,
     },
+    /// Show what calls or uses a symbol, or imports a file.
+    Callers {
+        @cli.Command(positional, help: "Identifier, path or unambiguous name")
+        target: str,
+        @cli.Command(help: "Also list uses that may reach it, without proof")
+        possible: bool,
+        @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
+        limit: u64,
+        @cli.Command(help: "Results to skip", default: "0", value_name: "N")
+        offset: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    /// Show what a symbol calls and uses.
+    Callees {
+        @cli.Command(positional, help: "Identifier, path or unambiguous name")
+        target: str,
+        @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
+        limit: u64,
+        @cli.Command(help: "Results to skip", default: "0", value_name: "N")
+        offset: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    /// Show what a change to a symbol or file could affect, with tests to run.
+    Impact {
+        @cli.Command(positional, help: "Identifier, path or unambiguous name")
+        target: str,
+        @cli.Command(help: "Steps to follow, 1 to 20", default: "3", value_name: "N")
+        depth: u64,
+        @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
+        limit: u64,
+        @cli.Command(help: "Results to skip", default: "0", value_name: "N")
+        offset: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
     /// Serve the same commands over MCP on stdio.
     Mcp,
 }
@@ -72,6 +109,13 @@ pub fn run(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, 
             }
             .Symbol { name, body, limit, offset, json } => print_symbols(lookup_symbol(root, name, body, Page { limit, offset })?, json)?
             .Search { query, limit, offset, json } => print_symbols(search_symbols(root, query, Page { limit, offset })?, json)?
+            .Callers { target, possible, limit, offset, json } => print_calls(find_callers(root, target, possible, Page { limit, offset })?, target, json)?
+            .Callees { target, limit, offset, json } => print_calls(find_callees(root, target, Page { limit, offset })?, target, json)?
+            .Impact { target, depth, limit, offset, json } => {
+                let impact = find_impact(root, target, depth, Page { limit, offset })?
+                print(if json { std.json.encode(impact) } else { impact_text(impact, target) })?
+                if impact.affected.is_empty() { 1 } else { 0 }
+            }
             .Mcp => { serve(root)?; 0 }
         }
     } catch {
@@ -86,6 +130,11 @@ pub fn run(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, 
 priv fn print_symbols(page: SymbolPage, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     print(if json { std.json.encode(page) } else { symbols_text(page) })?
     if page.symbols.is_empty() { 1 } else { 0 }
+}
+
+priv fn print_calls(page: CallPage, asked: str, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print(if json { std.json.encode(page) } else { calls_text(page, asked) })?
+    if page.calls.is_empty() { 1 } else { 0 }
 }
 
 priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

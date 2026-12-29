@@ -4,7 +4,7 @@ pub const INDEX_DIR: str = ".tourniquet"
 
 /// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
 /// `index` rebuilds them.
-pub const SCHEMA_VERSION: str = "3"
+pub const SCHEMA_VERSION: str = "5"
 
 /// How long to wait for another process that is using the index.
 priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)
@@ -16,6 +16,7 @@ DROP TABLE IF EXISTS files;
 DROP TABLE IF EXISTS symbols;
 DROP TABLE IF EXISTS imports;
 DROP TABLE IF EXISTS calls;
+DROP TABLE IF EXISTS relations;
 DROP TABLE IF EXISTS metadata;
 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE files (
@@ -46,16 +47,18 @@ CREATE TABLE imports (
     status TEXT NOT NULL,
     target TEXT NOT NULL
 );
-CREATE TABLE calls (
+CREATE TABLE relations (
     path TEXT NOT NULL,
-    caller TEXT,
+    caller TEXT NOT NULL,
     callee TEXT NOT NULL,
     receiver TEXT NOT NULL,
     line INTEGER NOT NULL,
     start_byte INTEGER NOT NULL,
     end_byte INTEGER NOT NULL,
-    target TEXT,
-    method TEXT NOT NULL
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    method TEXT NOT NULL,
+    target TEXT
 );
 "#
 
@@ -65,7 +68,10 @@ CREATE INDEX symbols_name ON symbols (name);
 CREATE INDEX symbols_qualified ON symbols (qualified);
 CREATE INDEX symbols_path ON symbols (path, start_byte);
 CREATE INDEX imports_path ON imports (path);
-CREATE INDEX calls_path ON calls (path);
+CREATE INDEX imports_target ON imports (target);
+CREATE INDEX relations_caller ON relations (caller);
+CREATE INDEX relations_callee ON relations (callee);
+CREATE INDEX relations_target ON relations (target);
 "#
 
 pub fn index_path(root: str) -> str { std.path.join(std.path.join(root, INDEX_DIR), "index.db") }
@@ -86,49 +92,97 @@ pub fn open_index(path: str, writable: bool, timeout: std.time.Duration) -> bsql
     fail bsqlite.Error.Busy
 }
 
+@derive(Copy)
+pub struct Saved {
+    pub revision: i64
+    pub resolved_calls: u64
+    pub ambiguous_calls: u64
+}
+
 /// Replaces the whole index in one transaction and returns its new revision. The connection
 /// closes on return: on Windows a writer locks out every reader until then.
-pub fn save_index(root: str, files: [IndexedFile], found: Discovery) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+pub fn save_index(root: str, move files: Vec<IndexedFile>, found: Discovery) -> Saved needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
-    let known = KnownFiles.new(files)
+    let linker = Linker.new(root, move files)
+    // Everything slow comes before the database is open, and with it locked.
+    let relations = [linker.relations(at) for at in 0..linker.files.len()]
     let db = open_index(index_path(root), true, LOCK_TIMEOUT)?
     defer bsqlite.Database.close(move db)
     db.transaction_immediate() { mut tx =>
         let revision = (match stored_metadata(mut tx)? { .Some(m) => m.revision, .None => 0 }) + 1
         let _ = tx.exec(SCHEMA)?
-        for f in files { insert_file(mut tx, root, f, known)? }
+        let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
+        let into = Batches {
+            files: Batch.new("files", 4), symbols: Batch.new("symbols", 12), imports: Batch.new("imports", 6), relations: Batch.new("relations", 11),
+        }
+        for at in 0..linker.files.len() { insert_file(mut tx, linker, at, relations[at].view_of(), mut into, mut count)? }
+        into.files.flush(mut tx)?
+        into.symbols.flush(mut tx)?
+        into.imports.flush(mut tx)?
+        into.relations.flush(mut tx)?
         let _ = tx.exec(INDEXES)?
         for entry in [
             ("schema", SCHEMA_VERSION.clone()), ("revision", "$revision"),
             ("parser.javascript", PARSER_VERSION.clone()), ("config", "max_file_bytes=$MAX_FILE_BYTES"),
-            ("unsupported", "${found.unsupported}"), ("unread", "${found.errors.len()}"),
+            ("unsupported", "${found.unsupported}"), ("unread", "${found.errors.len()}"), ("computed_calls", "${count.computed}"),
         ] {
             let _ = tx.exec_params("INSERT INTO metadata VALUES (?, ?)", [text(entry.0), text(entry.1)])?
         }
-        revision
+        Saved { revision, resolved_calls: count.resolved, ambiguous_calls: count.ambiguous }
     }?
 }
 
-priv fn insert_file(mut tx: bsqlite.Database, root: str, f: IndexedFile, known: KnownFiles) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = tx.exec_params("INSERT INTO files VALUES (?, 'javascript', ?, ?)", [text(f.path), text(f.status), text(f.fingerprint)])?
+@derive(Copy)
+priv struct CallCount { resolved: u64, ambiguous: u64, computed: u64 }
+
+/// Rows waiting for one table. One statement for many rows is several times faster than one each.
+priv struct Batch { table: str, columns: u64, values: Vec<bsqlite.OwnedVal> }
+
+/// SQLite takes at least 999 parameters in a statement.
+priv const MAX_VALUES: u64 = 990
+
+priv fn Batch.new(table: str, columns: u64) -> Batch { Batch { table: table.clone(), columns, values: [] } }
+
+priv fn Batch.add(mut b: Batch, mut tx: bsqlite.Database, row: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if b.values.len() + b.columns > MAX_VALUES { b.flush(mut tx)? }
+    for value in row { b.values.push(value.clone()) }
+}
+
+priv fn Batch.flush(mut b: Batch, mut tx: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if b.values.is_empty() { return }
+    let row = "(${std.text.join(["?" for _ in 0..b.columns], ", ")})"
+    let rows = std.text.join([row.clone() for _ in 0..b.values.len() / b.columns], ", ")
+    let _ = tx.exec_params("INSERT INTO ${b.table} VALUES $rows", b.values.view_of())?
+    b.values = []
+}
+
+priv struct Batches { files: Batch, symbols: Batch, imports: Batch, relations: Batch }
+
+priv fn insert_file(mut tx: bsqlite.Database, linker: Linker, at: u64, relations: [Relation], mut into: Batches, mut count: CallCount) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let f = linker.files[at]
+    into.files.add(mut tx, [text(f.path), text("javascript"), text(f.status), text(f.fingerprint)])?
     for s in f.facts.symbols {
-        let _ = tx.exec_params("INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        into.symbols.add(mut tx, [
             text(s.id), text(s.name), text(s.qualified), text(s.kind), text(s.signature), text(s.path),
             int(if s.nested { 1 } else { 0 }), int(if s.recovered { 1 } else { 0 }), int(s.start_line), int(s.end_line), int(s.start_byte), int(s.end_byte),
         ])?
     }
     for i in f.facts.imports {
-        let to = resolve_import(root, f.path, i.source, known)
-        let _ = tx.exec_params("INSERT INTO imports VALUES (?, ?, ?, ?, ?, ?)", [
-            text(f.path), text(i.kind), text(i.source), int(i.line), text(to.status), text(to.target),
-        ])?
+        let to = linker.import_target(at, i.source)
+        into.imports.add(mut tx, [text(f.path), text(i.kind), text(i.source), int(i.line), text(to.status), text(to.target)])?
     }
-    for c in f.facts.calls {
-        // Phase 2 fills in `target` and `method`. Until then a matching name is not a known call.
-        let _ = tx.exec_params("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'unresolved')", [
-            text(f.path), if c.caller.is_empty() { .Null } else { text(c.caller) }, text(c.callee), text(c.receiver),
-            int(c.line), int(c.start_byte), int(c.end_byte),
+    let last: i64 = -1
+    for r in relations {
+        into.relations.add(mut tx, [
+            text(f.path), text(r.site.caller), text(r.site.callee), text(r.site.receiver), int(r.site.line), int(r.site.start_byte),
+            int(r.site.end_byte), text(r.kind), text(r.status), text(r.method), if r.target.is_empty() { .Null } else { text(r.target) },
         ])?
+        if r.kind != "call" { continue }
+        if r.status == "resolved" { count.resolved = count.resolved + 1 }
+        if r.method == "computed" { count.computed = count.computed + 1 }
+        // One row per candidate, but one call.
+        if r.status == "ambiguous" && r.site.callee_end != last { count.ambiguous = count.ambiguous + 1 }
+        last = r.site.callee_end
     }
 }
 
@@ -139,6 +193,8 @@ pub struct Metadata {
     pub unsupported: u64
     /// Folders and ignore files the scan couldn't read.
     pub unread: u64
+    /// Calls like `table[key]()`, which could reach anything.
+    pub computed_calls: u64
 }
 
 /// `None` for a new database or one from another version.
@@ -153,6 +209,7 @@ priv fn stored_metadata(mut db: bsqlite.Database) -> Option<Metadata> needs { st
         revision: std.num.parse_i64(values.lookup("revision") ?? "") ?? 0
         unsupported: std.num.parse_u64(values.lookup("unsupported") ?? "") ?? 0
         unread: std.num.parse_u64(values.lookup("unread") ?? "") ?? 0
+        computed_calls: std.num.parse_u64(values.lookup("computed_calls") ?? "") ?? 0
     })
 }
 

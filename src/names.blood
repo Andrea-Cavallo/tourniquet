@@ -1,0 +1,399 @@
+namespace tourniquet
+
+/// What decides where a name can be seen, and what `this` means inside.
+@derive(Copy, Eq)
+pub enum ScopeKind {
+    Block,
+    /// Has its own `this`.
+    Function,
+    Arrow,
+    Method,
+    Class,
+    /// A class field, whose value has its own `this`.
+    Field,
+    StaticBlock,
+    /// Not scopes for names: an object literal, and what a `var` declares, which belongs to the
+    /// enclosing function.
+    Object,
+    Var,
+    /// The left side of `[a, b] = ...`: names in here are assigned, not declared.
+    Assigned,
+}
+
+@derive(Copy)
+pub struct Scope {
+    pub kind: ScopeKind
+    pub start: i64
+    pub end: i64
+    pub parent: u64
+}
+
+/// One declared name. It belongs to the innermost scope at byte `at`, or, for a function's own name,
+/// to the scope around that one.
+pub struct Binding {
+    pub name: str
+    pub at: i64
+    pub outside: bool
+    /// Where the declaration ends, which is how its symbol is found; -1 for parameters and the like.
+    pub end: i64
+    /// For imports: the text of the module string, and the name wanted from it, `default`, or `*`
+    /// for the whole module.
+    pub source: str
+    pub imported: str
+}
+
+/// A name read at `start`. With an `owner`, the use is `owner.name`.
+pub struct Use {
+    pub name: str
+    pub owner: str
+    pub line: i64
+    pub start: i64
+    pub end: i64
+}
+
+/// One name a file offers to others: `default`, `*` for `export *`, or `=` for `module.exports`.
+/// It stands for `local` in this file, for the definition ending at `end`, or, with a `source`, for
+/// the `local` of another module.
+pub struct Export {
+    pub name: str
+    pub local: str
+    /// Where `local` is read.
+    pub at: i64
+    /// Made by assigning to `exports` or `module.exports`.
+    pub commonjs: bool
+    /// Added to `exports`, which stops counting when `module.exports` is replaced.
+    pub detachable: bool
+    /// Written inside `module.exports = { ... }`.
+    pub in_object: bool
+    /// Assigned a value that isn't followed.
+    pub unknown: bool
+    /// Where the whole assignment ends.
+    pub statement_end: i64
+    pub end: i64
+    pub source: str
+}
+
+/// A function written directly in the object literal of `owner`, or assigned to `owner.name`. `at` is
+/// where `owner` is read.
+pub struct Member {
+    pub owner: str
+    pub at: i64
+    pub name: str
+    pub end: i64
+}
+
+/// Everything about names that resolving a file's calls needs.
+pub struct Names {
+    pub scopes: Vec<Scope>
+    pub bindings: Vec<Binding>
+    pub uses: Vec<Use>
+    pub exports: Vec<Export>
+    pub members: Vec<Member>
+    pub assigned: Vec<Use>
+    /// Properties assigned something other than a function: `owner.name = value`.
+    pub replaced: Vec<Use>
+    /// Where static methods and fields start.
+    pub statics: Set<i64>
+    /// Names that only declare or export something, by first byte.
+    pub not_uses: Set<i64>
+}
+
+pub fn Names.new() -> Names {
+    Names {
+        scopes: [], bindings: [], uses: [], exports: [], members: [], assigned: [], replaced: [],
+        statics: Set.new<i64>(), not_uses: Set.new<i64>(),
+    }
+}
+
+/// Every match has one capture named after what it is; the others are its parts.
+priv const NAMES_QUERY: str = r#"
+[(statement_block) (for_statement) (for_in_statement) (catch_clause) (switch_body)] @block
+[(function_declaration) (generator_function_declaration) (function_expression) (generator_function)] @function
+(arrow_function) @arrow
+(method_definition) @method
+(class_body) @class
+(field_definition) @field
+(class_static_block) @static_block
+(object) @object
+(variable_declaration) @var
+(for_in_statement kind: "var" left: (_) @var)
+(assignment_expression left: [(object_pattern) (array_pattern)] @assigned_pattern)
+(for_in_statement !kind left: [(identifier) (object_pattern) (array_pattern)] @assigned_pattern)
+(method_definition "static") @static
+(field_definition "static") @static
+
+(function_declaration name: (identifier) @name) @declared_outside
+(generator_function_declaration name: (identifier) @name) @declared_outside
+(function_expression name: (identifier) @name) @declared
+(generator_function name: (identifier) @name) @declared
+(class_declaration name: (identifier) @name) @declared
+(variable_declarator name: (identifier) @name) @declared
+(formal_parameters (identifier) @local)
+(arrow_function parameter: (identifier) @local)
+(catch_clause parameter: (identifier) @local)
+(for_in_statement left: (identifier) @local)
+(shorthand_property_identifier_pattern) @local
+(pair_pattern value: (identifier) @local)
+(assignment_pattern left: (identifier) @local)
+(rest_pattern (identifier) @local)
+(array_pattern (identifier) @local)
+
+(import_statement (import_clause (identifier) @name) source: (string) @from) @import_default
+(import_statement (import_clause (namespace_import (identifier) @name)) source: (string) @from) @import_all
+(import_statement (import_clause (named_imports (import_specifier name: (identifier) @name !alias))) source: (string) @from) @import_one
+(import_statement (import_clause (named_imports (import_specifier name: [(_) "default"] @wanted alias: (identifier) @name))) source: (string) @from) @import_one
+(variable_declarator name: (identifier) @name
+  value: [(call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
+    (await_expression (call_expression function: (import) arguments: (arguments . (string) @from)))]) @import_all
+(variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name)
+  value: [(call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
+    (await_expression (call_expression function: (import) arguments: (arguments . (string) @from)))]) @import_one
+(variable_declarator name: (object_pattern (pair_pattern key: (property_identifier) @wanted value: (identifier) @name))
+  value: [(call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
+    (await_expression (call_expression function: (import) arguments: (arguments . (string) @from)))]) @import_one
+(variable_declarator name: (identifier) @name
+  value: (member_expression
+    object: (call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
+    property: (property_identifier) @wanted)) @import_one
+
+(export_statement declaration: (_ name: (identifier) @name)) @export
+(export_statement declaration: (_ (variable_declarator name: (identifier) @name))) @export
+(export_statement "default" declaration: (_ name: (identifier) @name)) @export_default
+(export_statement "default" value: (identifier) @name) @export_default
+(export_statement !source (export_clause (export_specifier name: [(_) "default"] @name !alias))) @export
+(export_statement !source (export_clause (export_specifier name: [(_) "default"] @name alias: [(_) "default"] @wanted))) @export
+(export_statement (export_clause (export_specifier name: [(_) "default"] @name !alias)) source: (string) @from) @export
+(export_statement (export_clause (export_specifier name: [(_) "default"] @name alias: [(_) "default"] @wanted)) source: (string) @from) @export
+(export_statement (namespace_export (_) @wanted) source: (string) @from) @export_space
+(export_statement "*" source: (string) @from) @export_star
+(assignment_expression
+  left: (member_expression object: (identifier) @owner property: (property_identifier) @wanted)
+  right: (identifier) @name) @assign_name
+(assignment_expression
+  left: (member_expression object: (identifier) @owner property: (property_identifier) @wanted)
+  right: [(function_expression) (arrow_function)]) @assign_function
+(assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+    property: (property_identifier) @wanted)
+  right: (identifier) @name) @assign_name
+(assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+    property: (property_identifier) @wanted)
+  right: [(function_expression) (arrow_function)]) @assign_function
+(assignment_expression
+  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+  right: (object (shorthand_property_identifier) @name)) @export_key
+(assignment_expression
+  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+  right: (object (pair key: (property_identifier) @wanted value: (identifier) @name))) @export_key
+(assignment_expression
+  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+  right: (object [
+    (pair key: (property_identifier) @wanted value: [(function_expression) (arrow_function)])
+    (method_definition name: (property_identifier) @wanted)] @part)) @export_function
+
+(variable_declarator name: (identifier) @owner value: (object [
+  (pair key: (property_identifier) @wanted value: [(function_expression) (arrow_function)])
+  (method_definition name: (property_identifier) @wanted)] @part)) @member
+(assignment_expression left: (identifier) @assigned)
+(augmented_assignment_expression left: (identifier) @assigned)
+[(assignment_expression left: (member_expression object: [(identifier) (this)] @owner property: (property_identifier) @name) right: (_) @value)
+ (augmented_assignment_expression left: (member_expression object: [(identifier) (this)] @owner property: (property_identifier) @name) right: (_) @value)
+] @replaced
+(assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+    property: (property_identifier) @name)
+  right: (_) @value) @replaced
+
+(class name: (identifier) @ignored)
+(jsx_closing_element name: (identifier) @ignored)
+(jsx_opening_element name: (identifier) @tag)
+(jsx_self_closing_element name: (identifier) @tag)
+(identifier) @use
+(shorthand_property_identifier) @use
+(member_expression object: [(identifier) (this)] @owner property: (property_identifier) @name) @access
+"#
+
+/// One match of `NAMES_QUERY`, read out of its captures.
+priv struct NameMatch {
+    kind: str = ""
+    start: i64 = 0
+    end: i64 = 0
+    line: i64 = 0
+    name: str = ""
+    name_start: i64 = -1
+    wanted: str = ""
+    wanted_start: i64 = -1
+    owner: str = ""
+    module: str = ""
+    loader: str = "require"
+    from: str = ""
+    part_end: i64 = -1
+    value: str = ""
+}
+
+priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitter.QueryCapture]) -> NameMatch {
+    let m = NameMatch {}
+    for c in captures {
+        let label = text_of(tree_sitter.query_capture_name(query, c.capture))
+        let start = c.node.start_byte.to_i64()
+        let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
+        match label {
+            "name" => { m.name = text_of(text); m.name_start = start }
+            "wanted" => { m.wanted = text_of(text); m.wanted_start = start }
+            "owner" => m.owner = text_of(text)
+            "module" => m.module = text_of(text)
+            "loader" => m.loader = text_of(text)
+            "value" => m.value = text_of(text[0..std.num.min(text.len, 4)])
+            "from" => m.from = unquoted(text)
+            "part" => m.part_end = c.node.end_byte.to_i64()
+            _ => {
+                m.start = start
+                m.end = c.node.end_byte.to_i64()
+                m.line = c.node.start_point.row.to_i64() + 1
+                // The name is the whole match: `(identifier) @use`.
+                if label is "use" | "local" | "assigned" | "tag" { m.name = text_of(text); m.name_start = start }
+                m.kind = label
+            }
+        }
+    }
+    m
+}
+
+/// Collects one parse's names into `names`. Call `finish` after the last one.
+pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sitter.Language, tree: tree_sitter.Tree, source: [u8]) {
+    let cursor = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_exec_root(mut cursor, tree)
+    // One identifier can match as a plain declaration and as an import: the import says more.
+    let declared: Map<i64, u64> = Map.new<i64, u64>()
+    while tree_sitter.query_cursor_next_match(mut cursor, query, tree, language) is .Some(found) {
+        let m = NameMatch.read(query, source, tree_sitter.query_cursor_captures(cursor, found))
+        match m.kind {
+            "block" => names.open_scope(.Block, m)
+            "function" => names.open_scope(.Function, m)
+            "arrow" => names.open_scope(.Arrow, m)
+            "method" => names.open_scope(.Method, m)
+            "class" => names.open_scope(.Class, m)
+            "var" => names.open_scope(.Var, m)
+            "field" => names.open_scope(.Field, m)
+            "static_block" => names.open_scope(.StaticBlock, m)
+            "object" => names.open_scope(.Object, m)
+            "assigned_pattern" => names.open_scope(.Assigned, m)
+            "static" => { let _ = names.statics.insert(m.start) }
+            "ignored" => { let _ = names.not_uses.insert(m.start) }
+            "replaced" => names.replace(m)
+            // `<div>` is an element of the page, `<Item>` a component.
+            "tag" => if std.text.is_ascii_lower(source[m.start.to_u64()]) { let _ = names.not_uses.insert(m.start) }
+            "use" => names.uses.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
+            "access" => names.uses.push(Use { name: m.name.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
+            "assigned" => names.assigned.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
+            "member" => names.members.push(Member { owner: m.owner.clone(), at: m.start, name: m.wanted.clone(), end: m.part_end })
+            "declared" | "declared_outside" => names.declare(mut declared, m, m.end, "")
+            "local" => names.declare(mut declared, m, -1, "")
+            "import_default" => names.declare(mut declared, m, -1, "default")
+            "import_all" => if m.loader == "require" { names.declare(mut declared, m, -1, "*") }
+            "import_one" => if m.loader == "require" {
+                names.declare(mut declared, m, -1, if m.wanted.is_empty() { m.name } else { m.wanted })
+            }
+            _ => {
+                if m.kind == "assign_function" && m.module.is_empty() {
+                    names.members.push(Member { owner: m.owner.clone(), at: m.start, name: m.wanted.clone(), end: m.end })
+                }
+                names.offer(m)
+            }
+        }
+    }
+}
+
+priv fn Names.open_scope(mut names: Names, kind: ScopeKind, m: NameMatch) {
+    names.scopes.push(Scope { kind, start: m.start, end: m.end, parent: 0 })
+}
+
+priv fn Names.declare(mut names: Names, mut declared: Map<i64, u64>, m: NameMatch, end: i64, imported: str) {
+    let _ = names.not_uses.insert(m.name_start)
+    if m.wanted_start >= 0 { let _ = names.not_uses.insert(m.wanted_start) }
+    let binding = Binding { name: m.name.clone(), at: m.name_start, outside: m.kind == "declared_outside", end, source: m.from.clone(), imported: imported.clone() }
+    match declared.lookup(m.name_start) {
+        .Some(known) => if !imported.is_empty() { names.bindings[known] = move binding }
+        .None => {
+            declared.insert(m.name_start, names.bindings.len())
+            names.bindings.push(move binding)
+        }
+    }
+}
+
+/// Records `owner.name = value` for values that nothing else follows.
+priv fn Names.replace(mut names: Names, m: NameMatch) {
+    let whole = m.module.is_empty() && m.owner == "module" && m.name == "exports"
+    let on_exports = if m.module.is_empty() { m.owner == "exports" } else { m.module == "module" && m.owner == "exports" }
+    if whole || on_exports {
+        // Compilers write `exports.a = void 0` before the real value.
+        if m.value == "void" { return }
+        names.exports.push(Export {
+            name: if whole { "=" } else { m.name.clone() }, local: "", at: m.start, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false,
+            unknown: true, statement_end: m.end, end: m.end, source: "",
+        })
+    } else if m.module.is_empty() {
+        names.replaced.push(Use { name: m.name.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
+    }
+}
+
+/// Records an export, in either module system.
+priv fn Names.offer(mut names: Names, m: NameMatch) {
+    let wanted = if m.wanted.is_empty() { m.name } else { m.wanted }
+    let from_module = m.module == "module" && m.owner == "exports"
+    let e = match m.kind {
+        "export" => Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
+        "export_default" => Export { name: "default", local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: "" }
+        "export_space" => Export { name: wanted.clone(), local: "*", at: 0, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
+        "export_star" => Export { name: "*", local: "", at: 0, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
+        "assign_name" | "assign_function" => {
+            let whole = m.module.is_empty() && m.owner == "module" && m.wanted == "exports"
+            if !whole && !from_module && !(m.module.is_empty() && m.owner == "exports") { return }
+            Export { name: if whole { "=" } else { wanted.clone() }, local: m.name.clone(), at: m.name_start, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false, unknown: false, statement_end: m.end, end: if m.name.is_empty() { m.end } else { -1 }, source: "" }
+        }
+        "export_key" | "export_function" => {
+            if !from_module { return }
+            Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: true, detachable: false, in_object: true, unknown: false, statement_end: m.end, end: m.part_end, source: "" }
+        }
+        _ => return
+    }
+    if m.name_start >= 0 { let _ = names.not_uses.insert(m.name_start) }
+    if m.wanted_start >= 0 { let _ = names.not_uses.insert(m.wanted_start) }
+    names.exports.push(move e)
+}
+
+/// Puts scopes in order, outer before inner, under one root that covers the whole file.
+pub fn Names.finish(mut names: Names) {
+    // An assignment that was understood is not an unknown one: both end at the same byte.
+    let known: Set<i64> = Set.new<i64>()
+    for e in names.exports { if !e.unknown && !e.in_object { let _ = known.insert(e.statement_end) } }
+    for m in names.members { let _ = known.insert(m.end) }
+    names.exports.retain() { e => !e.unknown || !known.contains(e.end) }
+    names.replaced.retain() { r => !known.contains(r.end) }
+    names.scopes.push(Scope { kind: .Function, start: -1, end: std.i64.MAX, parent: 0 })
+    names.scopes.sort_by() { (a: Scope, b: Scope) -> std.Ordering =>
+        if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) }
+    }
+    let open: Vec<u64> = [0]
+    for at in 1..names.scopes.len() {
+        while names.scopes[open[open.len() - 1]].end <= names.scopes[at].start { open.truncate(open.len() - 1) }
+        names.scopes[at].parent = open[open.len() - 1]
+        open.push(at)
+    }
+}
+
+/// The innermost scope around byte `at`.
+pub fn Names.scope_at(names: Names, at: i64) -> u64 {
+    let low: u64 = 0
+    let high = names.scopes.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if names.scopes[middle].start <= at { low = middle } else { high = middle }
+    }
+    while names.scopes[low].end <= at { low = names.scopes[low].parent }
+    low
+}

@@ -19,7 +19,8 @@ pub struct Symbol {
     pub end_byte: i64
 }
 
-/// One declared dependency, as written in the source.
+/// One declared dependency. `source` is what the quotes hold, as written: its value is
+/// `string_value(source)`.
 pub struct Import {
     pub kind: str
     pub source: str
@@ -27,8 +28,9 @@ pub struct Import {
     pub start_byte: i64
 }
 
-/// One call site. `caller` is the innermost enclosing symbol's id, or empty at the top level.
-/// `receiver` is what stands before the last dot, or empty.
+/// One call site. `caller` is the innermost enclosing symbol's id, or the path at the top level.
+/// `receiver` is what stands before the last dot, or empty. A computed call has no `callee`, and its
+/// `receiver` is the whole expression called.
 pub struct CallSite {
     pub caller: str
     pub callee: str
@@ -36,13 +38,20 @@ pub struct CallSite {
     pub line: i64
     pub start_byte: i64
     pub end_byte: i64
+    /// Where the name called ends.
+    pub callee_end: i64
 }
 
 pub struct FileFacts {
     pub symbols: Vec<Symbol>
     pub imports: Vec<Import>
     pub calls: Vec<CallSite>
+    pub names: Names
     pub syntax_errors: bool
+}
+
+pub fn FileFacts.none() -> FileFacts {
+    FileFacts { symbols: [], imports: [], calls: [], names: Names.new(), syntax_errors: false }
 }
 
 /// Raised when the grammar built into this executable can't be used.
@@ -85,6 +94,8 @@ priv const JAVASCRIPT_QUERY: str = r#"
 
 (call_expression function: (identifier) @callee) @call
 (call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call
+(call_expression function: [(subscript_expression) (call_expression)
+  (parenthesized_expression [(ternary_expression) (binary_expression) (sequence_expression)])] @receiver) @call
 (new_expression constructor: (identifier) @callee) @call
 (new_expression constructor: (member_expression object: (_) @receiver property: (_) @callee)) @call
 
@@ -96,6 +107,7 @@ priv const JAVASCRIPT_QUERY: str = r#"
 pub struct Extractor {
     priv language: tree_sitter.Language
     priv query: tree_sitter.Query
+    priv names_query: tree_sitter.Query
     priv parser: tree_sitter.Parser
 }
 
@@ -105,13 +117,18 @@ pub fn Extractor.new() -> Extractor needs { std.sys.Random } fails { BadGrammar 
     if !tree_sitter.parser_set_scanner(mut parser, language) {
         fail BadGrammar { reason: "no external scanner for JavaScript" }
     }
-    let query = try {
-        tree_sitter.query_new(language, JAVASCRIPT_QUERY)?
+    let query = compile(language, JAVASCRIPT_QUERY)?
+    let names_query = compile(language, NAMES_QUERY)?
+    Extractor { language, query, names_query, parser }
+}
+
+priv fn compile(language: tree_sitter.Language, query: str) -> tree_sitter.Query needs { std.sys.Random } fails { BadGrammar } {
+    try {
+        tree_sitter.query_new(language, query)?
     } catch {
         tree_sitter.BadQuery { offset, .. } => fail BadGrammar { reason: "bad query at byte $offset" }
         std.sys.IoError { .. } => fail BadGrammar { reason: "no random source for the query" }
     }
-    Extractor { language, query, parser }
 }
 
 priv fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
@@ -130,7 +147,7 @@ priv fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
 /// from the next line that can start a statement. What came before is blanked, which keeps every
 /// offset and line number true.
 pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts {
-    let facts = FileFacts { symbols: [], imports: [], calls: [], syntax_errors: false }
+    let facts = FileFacts.none()
     let required: Set<i64> = Set.new<i64>()
     let stopped = x.scan(path, source, mut facts, mut required)
     let resumes: u64 = 0
@@ -149,13 +166,15 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
     name_symbols(mut facts.symbols)
     facts.imports.sort_by() { (a: Import, b: Import) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
     facts.calls.sort_by() { (a: CallSite, b: CallSite) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
-    find_callers(facts.symbols.view_of(), mut facts.calls)
+    assign_callers(path, facts.symbols.view_of(), mut facts.calls)
+    facts.names.finish()
     facts
 }
 
 /// Adds one parse's findings to `facts`. Returns the byte where the parser gave up, if it did.
 priv fn Extractor.scan(mut x: Extractor, path: str, source: [u8], mut facts: FileFacts, mut required: Set<i64>) -> Option<u64> {
     let tree = tree_sitter.parse_fresh(mut x.parser, x.language, source)
+    facts.names.scan(x.names_query, x.language, tree, source)
     let cursor = tree_sitter.query_cursor_new()
     tree_sitter.query_cursor_exec_root(mut cursor, tree)
     let stopped: Option<u64> = .None
@@ -193,6 +212,7 @@ priv struct Match {
     kind: str = ""
     name: str = ""
     receiver: str = ""
+    name_end: i64 = 0
     body_byte: i64 = -1
     start_line: i64 = 0
     end_line: i64 = 0
@@ -206,7 +226,7 @@ priv fn Match.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitte
         let label = text_of(tree_sitter.query_capture_name(query, c.capture))
         let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
         match label {
-            "name" | "callee" | "loader" | "bound_by" => m.name = text_of(text)
+            "name" | "callee" | "loader" | "bound_by" => { m.name = text_of(text); m.name_end = c.node.end_byte.to_i64() }
             "receiver" => m.receiver = if text.len > MAX_RECEIVER { "(expression)" } else { one_line(text_of(text)) }
             "body" => m.body_byte = c.node.start_byte.to_i64()
             _ => {
@@ -239,7 +259,7 @@ priv fn Match.dependency(m: Match) -> Import {
 priv fn Match.call_site(m: Match) -> CallSite {
     CallSite {
         caller: "", callee: m.name.clone(), receiver: m.receiver.clone(),
-        line: m.start_line, start_byte: m.start_byte, end_byte: m.end_byte,
+        line: m.start_line, start_byte: m.start_byte, end_byte: m.end_byte, callee_end: m.name_end,
     }
 }
 
@@ -282,8 +302,9 @@ priv fn name_symbols(mut symbols: Vec<Symbol>) {
     }
 }
 
-/// Both lists are in source order, so one pass finds every call's innermost symbol.
-priv fn find_callers(symbols: [Symbol], mut calls: Vec<CallSite>) {
+/// Both lists are in source order, so one pass finds every call's innermost symbol. Code outside
+/// every symbol belongs to the file itself.
+priv fn assign_callers(path: str, symbols: [Symbol], mut calls: Vec<CallSite>) {
     let open: Vec<u64> = []
     let next: u64 = 0
     for call in mut calls {
@@ -293,7 +314,7 @@ priv fn find_callers(symbols: [Symbol], mut calls: Vec<CallSite>) {
             next = next + 1
         }
         close_ended(mut open, symbols, call.start_byte)
-        if open.len() > 0 { call.caller = symbols[open[open.len() - 1]].id.clone() }
+        call.caller = if open.len() > 0 { symbols[open[open.len() - 1]].id.clone() } else { path.clone() }
     }
 }
 

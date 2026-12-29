@@ -2,7 +2,7 @@ namespace tourniquet
 
 /// Where an import leads. `target` is the indexed file, or empty.
 pub struct Resolution {
-    /// `resolved`, `external` (a package or built-in) or `unresolved` (a path with no indexed file).
+    /// `resolved`, `external` (another package or a built-in) or `unresolved` (no indexed file).
     pub status: str
     pub target: str
 }
@@ -13,10 +13,15 @@ priv const SUFFIXES: [str; 9] = ["", ".js", ".jsx", ".mjs", ".cjs", "/index.js",
 pub struct KnownFiles {
     priv exact: Set<str>
     priv folded: Map<str, str>
+    /// The nearest package above each folder, once looked up.
+    priv packages: Map<str, Package>
 }
 
+/// What a `package.json` says about names used inside its own package.
+priv struct Package { folder: str, name: str, imports: Option<std.json.Value> }
+
 pub fn KnownFiles.new(files: [IndexedFile]) -> KnownFiles {
-    let known = KnownFiles { exact: Set.new<str>(), folded: Map.new<str, str>() }
+    let known = KnownFiles { exact: Set.new<str>(), folded: Map.new<str, str>(), packages: Map.new<str, Package>() }
     for f in files {
         let _ = known.exact.insert(f.path.clone())
         known.folded.insert(std.text.lower(f.path), f.path.clone())
@@ -24,14 +29,25 @@ pub fn KnownFiles.new(files: [IndexedFile]) -> KnownFiles {
     known
 }
 
-/// Follows relative imports the way Node and bundlers do. Package names and aliases from
-/// `package.json` or a bundler config count as external.
-pub fn resolve_import(root: str, importer: str, source: str, known: KnownFiles) -> Resolution needs { std.sys.Fs } {
+/// Follows relative imports the way Node and bundlers do, and `#` aliases through `package.json`.
+/// Other names are external, aliases from a bundler config included.
+pub fn resolve_import(root: str, importer: str, source: str, mut known: KnownFiles) -> Resolution needs { std.sys.Fs } {
     if !(source == "." || source == ".." || source.starts_with("./") || source.starts_with("../")) {
-        return Resolution { status: "external", target: "" }
+        let package = known.package_of(root, std.path.parent(importer) ?? "")
+        if source.starts_with("#") {
+            if package.alias(source) is .Some(target) { return known.find(root, package.folder, target) }
+        } else if package.name.is_empty() || !(source == package.name || source.starts_with("${package.name}/")) {
+            return Resolution { status: "external", target: "" }
+        }
+        // ponytail: a package importing itself by name goes through `exports`, which isn't read.
+        return Resolution { status: "unresolved", target: "" }
     }
-    let folder = std.path.parent(importer) ?? ""
-    let base = std.path.normalize(if folder.is_empty() { source.clone() } else { "$folder/$source" }).replace("\\", "/")
+    known.find(root, std.path.parent(importer) ?? "", source)
+}
+
+/// The indexed file that `path`, relative to `folder`, names.
+priv fn KnownFiles.find(known: KnownFiles, root: str, folder: str, path: str) -> Resolution needs { std.sys.Fs } {
+    let base = std.path.normalize(if folder.is_empty() { path.clone() } else { "$folder/$path" }).replace("\\", "/")
     for suffix in SUFFIXES {
         let target = if base == "." { suffix.replace("/", "") } else { "$base$suffix" }
         if known.exact.contains(target) { return Resolution { status: "resolved", target } }
@@ -41,4 +57,54 @@ pub fn resolve_import(root: str, importer: str, source: str, known: KnownFiles) 
         }
     }
     Resolution { status: "unresolved", target: "" }
+}
+
+priv fn KnownFiles.package_of(mut known: KnownFiles, root: str, folder: str) -> Package needs { std.sys.Fs } {
+    if known.packages.lookup(folder) is .Some(package) { return package }
+    let package = match read_package(root, folder) {
+        .Some(package) => package
+        .None => if folder.is_empty() { Package { folder: "", name: "", imports: .None } }
+            else { known.package_of(root, std.path.parent(folder) ?? "") }
+    }
+    known.packages.insert(folder.clone(), package.clone())
+    package
+}
+
+/// `None` when the folder has no `package.json`; one that can't be read says nothing.
+priv fn read_package(root: str, folder: str) -> Option<Package> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(root, folder), "package.json")
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    try {
+        let json = std.json.Value.parse_bytes(std.sys.Fs.read(path)?.view_of())?
+        let name = match (try json.get("name")).ok() { .Some(value) => value.as_str() ?? "", .None => "" }
+        .Some(Package { folder: folder.clone(), name, imports: (try json.get("imports")).ok() })
+    } catch {
+        std.json.Bad { .. } | std.sys.IoError { .. } => .Some(Package { folder: folder.clone(), name: "", imports: .None })
+    }
+}
+
+/// The path an alias stands for. The longest matching `#prefix/*` wins, as in Node.
+/// ponytail: patterns with text after the `*` aren't followed.
+priv fn Package.alias(p: Package, source: str) -> Option<str> {
+    let .Some(imports) = p.imports else { return .None }
+    if (try imports.get(source)).ok() is .Some(value) { return first_target(value) }
+    for cut in 1..source.len() {
+        let end = source.len() - cut
+        if !source.is_char_boundary(end) { continue }
+        if (try imports.get("${source[0..end]}*")).ok() is .Some(value) {
+            let .Some(target) = first_target(value) else { return .None }
+            return .Some(target.replace("*", source[end..source.len()]))
+        }
+    }
+    .None
+}
+
+/// A target can depend on conditions: what runs matters here, not the types.
+priv fn first_target(value: std.json.Value) -> Option<str> {
+    if value.as_str() is .Some(path) { return .Some(path) }
+    if !value.is_object() { return .None }
+    for condition in ["default", "import", "node", "require", "browser"] {
+        if (try value.get(condition)).ok() is .Some(inner) && first_target(inner) is .Some(path) { return .Some(path) }
+    }
+    .None
 }

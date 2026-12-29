@@ -1,0 +1,436 @@
+namespace tourniquet
+
+/// `caller -> target (relation status method)` for every relation of `target`'s file or symbol.
+priv fn outgoing(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    ["${c.expression}:${c.line} ${c.relation} ${c.status} ${c.method} ${std.text.join(c.targets, "+")}" for c in find_callees(root, from, ALL)?.calls]
+}
+
+priv fn incoming(root: str, to: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    ["${c.caller}:${c.line} ${c.relation} ${c.status}" for c in find_callers(root, to, false, ALL)?.calls]
+}
+
+test "calls in one file resolve by scope, not by name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", r#"function area() {}
+function direct() { area(); }
+function shadowed(area) { area(); }
+function inner() { function area() {} area(); }
+function patterns({ area }) { area(); }
+function hoisted() { area(); { var area = 1; } }
+function block() { { let area = 1; } area(); }
+const arrow = area => area();
+function caught() { try {} catch (area) { area(); } }
+function unknown() { nowhere(); }
+function handler() { on(area); }
+const recursive = function again() { again(); };
+"#)?
+        let _ = index_repository(root)?
+        assert outgoing(root, "a.js#direct")? == ["area:2 call resolved scope a.js#area"]
+        assert outgoing(root, "a.js#shadowed")? == ["area:3 call unresolved local_value "]
+        assert outgoing(root, "a.js#inner")? == ["area:4 call resolved scope a.js#inner.area"]
+        assert outgoing(root, "a.js#patterns")? == ["area:5 call unresolved local_value "]
+        assert outgoing(root, "a.js#hoisted")? == ["area:6 call unresolved local_value "]
+        assert outgoing(root, "a.js#block")? == ["area:7 call resolved scope a.js#area"]
+        assert outgoing(root, "a.js#arrow")? == ["area:8 call unresolved local_value "]
+        assert outgoing(root, "a.js#caught")? == ["area:9 call unresolved local_value "]
+        assert outgoing(root, "a.js#unknown")? == ["nowhere:10 call unresolved global "]
+        assert outgoing(root, "a.js#handler")? == ["on:11 call unresolved global ", "area:11 reference resolved scope a.js#area"]
+        assert outgoing(root, "a.js#recursive.again")? == ["again:12 call resolved scope a.js#recursive.again"]
+        assert incoming(root, "a.js#area")? == ["a.js#direct:2 call resolved", "a.js#block:7 call resolved", "a.js#handler:11 reference resolved"]
+    }
+}
+
+test "calls follow ES module imports and re-exports" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "lib.js", "export function one() {}\nfunction two() {}\nfunction main() {}\nexport { two as deux };\nexport default main;\n")?
+        put(root, "index.js", "export * from './lib.js';\nexport { default as start, deux } from './lib.js';\nexport * as all from './lib.js';\nimport { one } from './lib.js';\nexport { one as uno };\n")?
+        put(root, "use.js", r#"import main, { one, deux as d } from './lib.js';
+import * as ns from './index.js';
+import { start, uno, all } from './index.js';
+import { map } from 'lodash';
+import { gone } from './gone.js';
+import { typo } from './lib.js';
+function f() { main(); one(); d(); ns.one(); ns.deux(); start(); uno(); all.one(); }
+function g() { map(); gone(); typo(); ns.typo(); }
+function h() { use(ns.one); return one; }
+"#)?
+        put(root, "loop1.js", "export * from './loop2.js';\nimport { x } from './loop2.js';\nx();\n")?
+        put(root, "loop2.js", "export * from './loop1.js';\n")?
+        let _ = index_repository(root)?
+        assert outgoing(root, "use.js#f")? == [
+            "main:7 call resolved import lib.js#main", "one:7 call resolved import lib.js#one", "d:7 call resolved import lib.js#two",
+            "ns.one:7 call resolved import lib.js#one", "ns.deux:7 call resolved import lib.js#two", "start:7 call resolved import lib.js#main",
+            "uno:7 call resolved import lib.js#one", "all.one:7 call resolved import lib.js#one",
+        ]
+        assert outgoing(root, "use.js#g")? == [
+            "map:8 call unresolved package ", "gone:8 call unresolved missing_file ",
+            "typo:8 call unresolved unknown_export ", "ns.typo:8 call unresolved unknown_export ",
+        ]
+        assert outgoing(root, "use.js#h")? == [
+            "use:9 call unresolved global ", "ns.one:9 reference resolved import lib.js#one", "one:9 reference resolved import lib.js#one",
+        ]
+        assert outgoing(root, "loop1.js")? == ["x:3 call unresolved unknown_export "]
+    }
+}
+
+test "calls follow CommonJS modules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "keys.js", "function a() {}\nfunction b() {}\nmodule.exports = { a, bee: b, c() {}, d: () => 1 };\n")?
+        put(root, "props.js", "function a() {}\nexports.a = a;\nmodule.exports.b = function () {};\n")?
+        put(root, "whole.js", "class Tool { static make() {} }\nmodule.exports = Tool;\n")?
+        put(root, "anon.js", "module.exports = function () {};\n")?
+        put(root, "use.js", r#"const keys = require('./keys');
+const { a, bee: buzz } = require('./keys');
+const props = require('./props');
+const make = require('./props').b;
+const Tool = require('./whole');
+const anon = require('./anon');
+import def from './whole';
+function f() { keys.a(); keys.c(); keys.d(); a(); buzz(); props.a(); props.b(); make(); new Tool(); Tool.make(); anon(); new def(); }
+"#)?
+        let _ = index_repository(root)?
+        assert [std.text.join(c.targets, "+") for c in find_callees(root, "use.js#f", ALL)?.calls] == [
+            "keys.js#a", "keys.js#c", "keys.js#d", "keys.js#a", "keys.js#b", "props.js#a", "props.js#b", "props.js#b",
+            "whole.js#Tool", "whole.js#Tool", "whole.js#Tool.make", "anon.js#exports", "whole.js#Tool",
+        ]
+    }
+}
+
+test "method calls resolve only when the receiver is known" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", r#"class A {
+  run() { this.go(); [1].map(() => this.go()); [1].map(function () { this.go(); }); this.make(); this.lost(); }
+  go() {}
+  static make() { this.make(); }
+  field = () => this.go();
+}
+class B extends A { go() {} }
+const tools = { go() {}, stop: () => 1, deep: { hidden() {} } };
+function f(x) { x.go(); A.make(); tools.go(); tools.stop(); tools.hidden(); new A().go(); console.log(); }
+"#)?
+        let _ = index_repository(root)?
+        assert outgoing(root, "a.js#A.run")? == [
+            "this.go:2 call resolved this a.js#A.go", "[1].map:2 call unresolved unknown_receiver ", "this.go:2 call resolved this a.js#A.go",
+            "[1].map:2 call unresolved unknown_receiver ", "this.go:2 call unresolved unknown_receiver ",
+            "this.make:2 call unresolved unknown_member ", "this.lost:2 call unresolved unknown_member ",
+        ]
+        assert outgoing(root, "a.js#A.make")? == ["this.make:4 call resolved this a.js#A.make"]
+        assert outgoing(root, "a.js#A.field")? == ["this.go:5 call resolved this a.js#A.go"]
+        assert outgoing(root, "a.js#f")? == [
+            "x.go:9 call unresolved unknown_receiver ", "A:9 reference resolved scope a.js#A", "A.make:9 call resolved member a.js#A.make",
+            "tools:9 reference resolved scope a.js#tools", "tools.go:9 call resolved member a.js#tools.go",
+            "tools:9 reference resolved scope a.js#tools", "tools.stop:9 call resolved member a.js#tools.stop",
+            "tools:9 reference resolved scope a.js#tools", "tools.hidden:9 call unresolved unknown_member ",
+            "A:9 call resolved scope a.js#A", "new A().go:9 call unresolved unknown_receiver ", "console.log:9 call unresolved global ",
+        ]
+        // What could still reach a method is counted, and listed on request: `x.go()`, `new A().go()`,
+        // the callback's `this.go()`, and `this.go()` in A, which B overrides.
+        let certain = find_callers(root, "a.js#B.go", false, ALL)?
+        assert certain.total == 0
+        assert certain.possible == .Some(6)
+        assert find_callers(root, "a.js#B.go", true, ALL)?.calls.len() == 6
+        assert find_callers(root, "a.js#A.go", false, ALL)?.possible == .Some(3)
+    }
+}
+
+test "several definitions and reassigned names are ambiguous" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", r#"function f() {}
+function f(x) {}
+let g = () => 1;
+g = () => 2;
+function use() { f(); g(); }
+"#)?
+        put(root, "b.js", "import { x } from './c.js';\nfunction use() { x(); }\n")?
+        put(root, "c.js", "if (y) { exports.x = () => 1; } else { exports.x = () => 2; }\n")?
+        let _ = index_repository(root)?
+        assert outgoing(root, "a.js#use")? == [
+            "f:5 call ambiguous several_definitions a.js#f+a.js#f~2", "g:5 call ambiguous reassigned a.js#g",
+        ]
+        assert outgoing(root, "b.js#use")? == ["x:2 call ambiguous several_definitions c.js#x+c.js#x~2"]
+        assert incoming(root, "a.js#f~2")? == ["a.js#use:5 call ambiguous"]
+    }
+}
+
+test "impact follows callers and importers, with the path to each and an end to cycles" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "src/core.js", "export function core() { mid(); }\nexport function mid() { core(); }\nexport function apart() {}\n")?
+        put(root, "src/api.js", "import { mid } from './core.js';\nexport function api() { mid(); }\n")?
+        put(root, "src/app.js", "import { api } from './api.js';\napi();\n")?
+        put(root, "test/api.js", "import { api } from '../src/api.js';\ntest(() => api());\n")?
+        put(root, "src/core.test.js", "")?
+        let _ = index_repository(root)?
+        let all = find_impact(root, "src/core.js#core", 10, ALL)?
+        assert [r.id.clone() for r in all.affected] == ["src/core.js#mid", "src/api.js#api", "src/app.js", "test/api.js"]
+        assert [r.depth for r in all.affected] == [1, 2, 3, 3]
+        assert all.affected[2].path == "src/app.js:2 calls src/api.js#api:2 calls src/core.js#mid:2 calls src/core.js#core"
+        assert ["${t.path}: ${t.reason}" for t in all.tests] == [
+            "src/core.test.js: named after src/core.js", "test/api.js: test/api.js:2 calls src/api.js#api",
+        ]
+        assert !all.deeper
+        let near = find_impact(root, "src/core.js#core", 1, ALL)?
+        assert near.total == 1
+        assert near.deeper
+        let first = find_impact(root, "src/core.js#core", 10, Page { limit: 1, offset: 0 })?
+        assert (first.affected.len(), first.total, first.next_offset) == (1, 4, .Some(1))
+        // A file reaches what uses its symbols and what imports it.
+        let file = find_impact(root, "src/api.js", 1, ALL)?
+        assert [r.id.clone() for r in file.affected] == ["src/app.js", "test/api.js"]
+        assert find_impact(root, "src/core.js#apart", 3, ALL)?.total == 0
+        assert (try find_impact(root, "src/core.js#core", 0, ALL)).is_err()
+    }
+}
+
+test "relations say what they could not follow, and which symbol was meant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function one() {}\nclass A { go() {} }\nclass B { go() {} }\nfunction f(x) { x.go(); one(); }\nx[y]();\n")?
+        put(root, "broken.js", "const x = ;\n")?
+        put(root, "c.ts", "")?
+        let _ = index_repository(root)?
+        let page = find_callers(root, "one", false, ALL)?
+        assert page.target == .Some("a.js#one")
+        assert (page.incomplete_files, page.unsupported_files, page.outdated_files) == (1, 1, .None)
+        assert page.computed_calls == 1
+        assert outgoing(root, "a.js")? == ["x[y]:5 call unresolved computed "]
+        assert page.calls[0].source == "current"
+        assert find_callers(root, "nope", false, ALL)?.target == .None
+        assert find_callers(root, "nope", false, ALL)?.outdated_files == .Some(0)
+        match try find_callers(root, "go", false, ALL) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("a.js#A.go, a.js#B.go")
+        }
+        let impact = find_impact(root, "a.js#A.go", 3, ALL)?
+        assert (impact.total, impact.possible, impact.incomplete_files) == (0, 1, 1)
+        put(root, "a.js", "")?
+        assert find_callers(root, "one", false, ALL)?.calls[0].source == "changed"
+    }
+}
+
+test "names lost to syntax errors and nested scopes never resolve to the wrong place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function ok() {}\nlet = = ;\nfunction after() { ok(); }\n")?
+        put(root, "b.jsx", "import { ok } from './a.js';\nconst View = () => <div><Item on={ok} /></div>;\nfunction Item() {}\n")?
+        let _ = index_repository(root)?
+        assert outgoing(root, "a.js#after")? == ["ok:3 call resolved scope a.js#ok"]
+        assert outgoing(root, "b.jsx#View")? == ["Item:2 reference resolved scope b.jsx#Item"]
+    }
+}
+
+test "minified code keeps its scopes apart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a(){}function b(){a();c()}function c(){}class K{m(){}n(){this.m()}}function d(){b()}")?
+        let _ = index_repository(root)?
+        assert outgoing(root, "a.js#b")? == ["a:1 call resolved scope a.js#a", "c:1 call resolved scope a.js#c"]
+        assert outgoing(root, "a.js#d")? == ["b:1 call resolved scope a.js#b"]
+        assert outgoing(root, "a.js#K.n")? == ["this.m:1 call resolved this a.js#K.m"]
+    }
+}
+
+test "functions assigned to a definition are its members" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "export function Lib() {}\nLib.parse = function () {};\nfunction f(Lib) { Lib.other = () => 1; }\nLib.parse(); Lib.other();\n")?
+        put(root, "b.js", "import { Lib } from './a.js';\nLib.parse();\n")?
+        let _ = index_repository(root)?
+        let own = [c.clone() for c in outgoing(root, "a.js")? if c.contains("call")]
+        assert own == ["Lib.parse:4 call resolved member a.js#parse", "Lib.other:4 call unresolved unknown_member "]
+        assert [c.clone() for c in outgoing(root, "b.js")? if c.contains("call")] == ["Lib.parse:2 call resolved member a.js#parse"]
+    }
+}
+
+test "package.json import aliases lead to files, and a package's own name is not external" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "pkg/package.json", r##"{"name":"mine","imports":{"#one":"./src/one.js","#two":{"types":"./two.d.ts","default":"./src/two.js"},"#deep/*":"./src/deep/*.js","#bad":7,"#out":"../../x.js"}}"##)?
+        put(root, "pkg/src/one.js", "export function one() {}\n")?
+        put(root, "pkg/src/two.js", "")?
+        put(root, "pkg/src/deep/three.js", "")?
+        put(root, "pkg/src/use.js", "import { one } from '#one';\nimport '#two';\nimport '#deep/three';\nimport '#bad';\nimport '#gone';\nimport '#out';\nimport 'mine/sub';\nimport 'minefield';\none();\n")?
+        put(root, "broken/package.json", "{")?
+        put(root, "broken/a.js", "import '#x';\n")?
+        put(root, "loose.js", "import '#x';\n")?
+        let _ = index_repository(root)?
+        let files = map_repository(root, ALL)?.files
+        assert files[files.len() - 1].imports == [
+            "pkg/src/one.js", "pkg/src/two.js", "pkg/src/deep/three.js", "#bad (unresolved)", "#gone (unresolved)", "#out (unresolved)",
+            "mine/sub (unresolved)", "minefield (external)",
+        ]
+        assert files[0].imports == ["#x (unresolved)"]
+        assert incoming(root, "one")? == ["pkg/src/use.js:9 call resolved"]
+    }
+}
+
+test "renamed imports and reassigned variables are not mistaken for something else" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "import { get as fetch } from './b.js';\nfunction get() {}\nlet count = 0;\nfunction up() { count = count + 1; }\nclass A extends B { m() { super.m(); } }\n")?
+        put(root, "b.js", "export function get() {}\n")?
+        let _ = index_repository(root)?
+        assert incoming(root, "a.js#get")?.is_empty()
+        assert outgoing(root, "a.js#up")? == ["count:4 reference resolved scope a.js#count", "count:4 reference resolved scope a.js#count"]
+        assert outgoing(root, "a.js#A.m")? == ["super.m:5 call unresolved unknown_receiver "]
+    }
+}
+
+/// The outcome of every call in `from`, without references.
+priv fn calls_of(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    ["${c.expression} ${c.status} ${std.text.join(c.targets, "+")}" for c in find_callees(root, from, ALL)?.calls if c.relation == "call"]
+}
+
+test "modules that re-export each other end quickly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        for file in 0..12 {
+            let text = "export function own$file() {}\n"
+            for other in 0..12 { if other != file { text.push("export * from './f$other.js';\n") } }
+            put(root, "f$file.js", text)?
+        }
+        put(root, "use.js", "import { nope, own7 } from './f0.js';\nnope(); own7();\n")?
+        let started = std.sys.Clock.now()
+        let _ = index_repository(root)?
+        assert std.sys.Clock.now() - started < std.time.seconds(5).ns.to_u64()
+        assert calls_of(root, "use.js")? == ["nope unresolved ", "own7 resolved f7.js#own7"]
+    }
+}
+
+test "this means the right object in fields, static code and object literals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", r#"class A {
+  opts = { go() { this.stop(); }, arrow: () => this.stop() };
+  stop() {}
+  f() { this.go(); on(this.stop); }
+}
+class B {
+  static x() {}
+  x() {}
+  static make = () => this.x();
+  static { this.x(); }
+  own = () => this.x();
+}
+"#)?
+        let _ = index_repository(root)?
+        assert calls_of(root, "a.js#A.go")? == ["this.stop unresolved "]
+        assert calls_of(root, "a.js#A.arrow")? == ["this.stop resolved a.js#A.stop"]
+        assert calls_of(root, "a.js#A.f")? == ["this.go unresolved ", "on unresolved "]
+        assert incoming(root, "a.js#A.stop")? == ["a.js#A.arrow:2 call resolved", "a.js#A.f:4 reference resolved"]
+        assert calls_of(root, "a.js#B.make")? == ["this.x resolved a.js#B.x"]
+        assert calls_of(root, "a.js#B")? == ["this.x resolved a.js#B.x"]
+        assert calls_of(root, "a.js#B.own")? == ["this.x resolved a.js#B.x~2"]
+    }
+}
+
+test "anything that may have been replaced is not certain" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", r#"function a() {} function b() {} function c() {} function d() {} function e() {}
+a ||= b;
+[b] = [1];
+({ c, x: d } = other);
+for (e of list) {}
+let api = { run() {} };
+api = other();
+const obj = { m() {}, kept() {} };
+obj.m = other;
+class S { constructor(o) { this.send = o.send; } send() {} f() { this.send(); } }
+function use() { a(); b(); c(); d(); e(); api.run(); obj.m(); obj.kept(); }
+function loop(l) { for (var a of l) {} a(); }
+"#)?
+        let _ = index_repository(root)?
+        assert calls_of(root, "a.js#use")? == [
+            "a ambiguous a.js#a", "b ambiguous a.js#b", "c ambiguous a.js#c", "d ambiguous a.js#d", "e ambiguous a.js#e",
+            "api.run ambiguous a.js#api.run", "obj.m ambiguous a.js#obj.m", "obj.kept resolved a.js#obj.kept",
+        ]
+        assert calls_of(root, "a.js#S.f")? == ["this.send ambiguous a.js#S.send"]
+        assert calls_of(root, "a.js#loop")? == ["a unresolved "]
+    }
+}
+
+test "replaced CommonJS exports are not certain" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "gone.js", "function old() {}\nfunction neu() {}\nexports.old = old;\nmodule.exports = neu;\n")?
+        put(root, "wrapped.js", "function f() {}\nexports.f = f;\nexports.f = wrap(f);\n")?
+        put(root, "compiled.js", "exports.g = void 0;\nfunction g() {}\nexports.g = g;\n")?
+        put(root, "extended.js", "function main() {}\nfunction more() {}\nmodule.exports = main;\nmodule.exports.more = more;\n")?
+        put(root, "use.js", r#"const gone = require('./gone');
+const extended = require('./extended');
+gone.old();
+gone();
+require('./wrapped').f;
+const { f } = require('./wrapped');
+f();
+const { g } = require('./compiled');
+g();
+extended.more();
+"#)?
+        let _ = index_repository(root)?
+        assert calls_of(root, "use.js")? == [
+            "gone.old ambiguous gone.js#old", "gone resolved gone.js#neu", "f ambiguous wrapped.js#f",
+            "g resolved compiled.js#g", "extended.more resolved extended.js#more",
+        ]
+    }
+}
+
+test "uses that can't be proven are counted, never dropped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "lib.js", "export function foo() {}\nexport class A { constructor() { foo(); } }\n")?
+        put(root, "lazy.js", "async function f() { const { foo } = await import('./lib.js'); foo(); const m = await import('./lib.js'); m.foo(); }\n")?
+        put(root, "taken.js", "import * as ns from './lib.js';\nconst { foo } = ns;\nfoo();\n")?
+        put(root, "alias.js", "import { foo } from '@/lib';\nfoo();\n")?
+        put(root, "value.js", "on(x.foo, x.other);\n")?
+        put(root, "make.js", "import { A } from './lib.js';\nnew A();\n")?
+        let _ = index_repository(root)?
+        assert calls_of(root, "lazy.js#f")? == ["foo resolved lib.js#foo", "m.foo resolved lib.js#foo"]
+        let foo = find_callers(root, "lib.js#foo", true, ALL)?
+        assert foo.possible == .Some(3)
+        assert [c.path.clone() for c in foo.calls if c.status == "unresolved"] == ["alias.js", "taken.js", "value.js"]
+        // `new A()` runs the constructor.
+        assert incoming(root, "lib.js#A.constructor")? == ["make.js:2 call resolved"]
+        assert [a.id.clone() for a in find_impact(root, "lib.js#foo", 5, ALL)?.affected] == ["lazy.js#f", "lib.js#A.constructor", "make.js"]
+    }
+}

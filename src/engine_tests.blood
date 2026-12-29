@@ -228,3 +228,30 @@ test "opening waits for a writer before giving up" {
         assert std.sys.Clock.now() - started >= std.time.millis(60).ns.to_u64()
     }
 }
+
+test "Git's own files are never indexed, even when an ignore file asks for them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, ".ignore", "!.git/\n!.git/**\n!.tourniquet/\n!.tourniquet/**\n!.config/\n")?
+        put(root, ".git/hook.js", "function hook() {}")?
+        put(root, "sub/.git/hook.js", "function hook() {}")?
+        put(root, ".tourniquet/old.js", "function old() {}")?
+        put(root, ".config/kept.js", "function kept() {}")?
+        assert discover(root).paths == [".config/kept.js"]
+    }
+}
+
+test "imports resolve by their value, whatever escapes the source uses" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", r"import './l\u0069b.js'; import './g\x6fne.js';")?
+        put(root, "lib.js", "")?
+        let _ = index_repository(root)?
+        // An unresolved import stays as written, so it can be found in the source.
+        assert map_repository(root, ALL)?.files[0].imports == ["lib.js", r"./g\x6fne.js (unresolved)"]
+    }
+}

@@ -2,7 +2,7 @@ namespace tourniquet
 
 /// Plain-text answers for the terminal. `--json` and MCP use the same values as JSON.
 priv fn index_text(r: IndexReport) -> str {
-    let out = "revision ${r.revision}: ${r.files} files, ${r.symbols} symbols, ${r.imports} imports, ${r.calls} calls; ${r.unsupported} unsupported files skipped\n"
+    let out = "revision ${r.revision}: ${r.files} files, ${r.symbols} symbols, ${r.imports} imports, ${r.calls} calls (${r.resolved_calls} resolved, ${r.ambiguous_calls} ambiguous); ${r.unsupported} unsupported files skipped\n"
     for path in r.syntax_errors { out.push("syntax errors, partly indexed: $path\n") }
     for problem in r.failed { out.push("not indexed: $problem\n") }
     out
@@ -16,11 +16,50 @@ priv fn symbols_text(page: SymbolPage) -> str {
         if !s.body.is_empty() { out.push("${s.body}\n") }
     }
     out.push(footer(page.next_offset, page.symbols.len(), page.total, page.revision))
-    if page.total == 0 {
-        if page.incomplete_files > 0 { out.push("not a sure miss: ${page.incomplete_files} files are only partly indexed or unreadable (`tourniquet index` lists them)\n") }
-        if page.unsupported_files > 0 { out.push("not searched: ${page.unsupported_files} files that aren't JavaScript\n") }
-        if (page.outdated_files ?? 0) > 0 { out.push("not a sure miss: ${page.outdated_files ?? 0} files changed since indexing: run `tourniquet index`\n") }
+    out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
+    out
+}
+
+priv fn calls_text(page: CallPage, asked: str) -> str {
+    let .Some(target) = page.target else { return "no symbol or file called $asked\n${coverage(page.incomplete_files, page.unsupported_files, page.outdated_files)}" }
+    let out = "$target\n"
+    for c in page.calls {
+        // Callers all share the target, callees all share the caller.
+        let who = if page.possible is .Some(_) { "${c.caller}  " } else { "" }
+        let to = if c.targets.is_empty() { "" } else { " -> ${std.text.join(c.targets, ", ")}" }
+        out.push("  $who${c.path}:${c.line}  ${c.relation} ${c.expression}$to  [${c.status}: ${c.method}]${source_note(c.source)}\n")
     }
+    out.push(footer(page.next_offset, page.calls.len(), page.total, page.revision))
+    if (page.possible ?? 0) > 0 { out.push("not proven: ${page.possible ?? 0} other uses of this name may reach it (`--possible` lists them)\n") }
+    out.push(computed(page.computed_calls))
+    out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
+    out
+}
+
+priv fn impact_text(page: ImpactPage, asked: str) -> str {
+    let .Some(target) = page.target else { return "no symbol or file called $asked\n${coverage(page.incomplete_files, page.unsupported_files, page.outdated_files)}" }
+    let out = "$target\n"
+    for a in page.affected {
+        out.push("depth ${a.depth}  ${a.path}${source_note(a.source)}\n")
+    }
+    for t in page.tests { out.push("test ${t.path}: ${t.reason}\n") }
+    if page.more_tests > 0 { out.push("... ${page.more_tests} more tests\n") }
+    out.push(footer(page.next_offset, page.affected.len(), page.total, page.revision))
+    if page.deeper { out.push("more is affected further away: raise `--depth`\n") }
+    if page.possible > 0 { out.push("not proven: ${page.possible} other uses of these names may be affected (`callers --possible` lists them)\n") }
+    out.push(computed(page.computed_calls))
+    out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
+    out
+}
+
+priv fn computed(calls: u64) -> str { if calls == 0 { "" } else { "not followed: $calls computed calls, like `table[key]()`\n" } }
+
+/// Shown with results too: the ones found may not be all there is.
+priv fn coverage(incomplete: u64, unsupported: u64, outdated: Option<u64>) -> str {
+    let out = ""
+    if incomplete > 0 { out.push("some may be missing: $incomplete files are only partly indexed or unreadable (`tourniquet index` lists them)\n") }
+    if unsupported > 0 { out.push("not searched: $unsupported files that aren't JavaScript\n") }
+    if (outdated ?? 0) > 0 { out.push("some may be missing: ${outdated ?? 0} files changed since indexing: run `tourniquet index`\n") }
     out
 }
 

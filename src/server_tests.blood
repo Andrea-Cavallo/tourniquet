@@ -10,7 +10,7 @@ test "MCP answers match the engine, with only protocol on stdout" {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
-        std.sys.write_text(std.path.join(root, "a.js"), "function area(w, h) { return w * h }\n")?
+        std.sys.write_text(std.path.join(root, "a.js"), "function area(w, h) { return w * h }\nfunction use(x) { area(1, 2); x.area(); }\n")?
         provide { std.sys.Stdio.Capture } {
             feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
             feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
@@ -19,15 +19,21 @@ test "MCP answers match the engine, with only protocol on stdout" {
             feed(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"ara","limit":3}}}"#)
             feed(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"map","arguments":{}}}"#)
             feed(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area","limit":0}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"callers","arguments":{"target":"area","possible":true}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"callees","arguments":{"target":"a.js#use"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"impact","arguments":{"target":"area","depth":2}}}"#)
             serve(root)?
             let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
-            assert lines.len() == 6
-            assert lines[1].contains("\"symbols\":1")
+            assert lines.len() == 9
+            assert lines[1].contains("\"symbols\":2")
             let page = Page { limit: DEFAULT_LIMIT, offset: 0 }
             assert lines[2].contains(std.json.encode(lookup_symbol(root, "area", true, page)?))
             assert lines[3].contains(std.json.encode(search_symbols(root, "ara", Page { limit: 3, offset: 0 })?))
             assert lines[4].contains(std.json.encode(map_repository(root, page)?))
             assert lines[5].contains("\"isError\":true")
+            assert lines[6].contains(std.json.encode(find_callers(root, "area", true, page)?))
+            assert lines[7].contains(std.json.encode(find_callees(root, "a.js#use", page)?))
+            assert lines[8].contains(std.json.encode(find_impact(root, "area", 2, page)?))
             assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
         }
     }

@@ -21,3 +21,56 @@ test "the CLI prints text or JSON and keeps its exit codes" {
         }
     }
 }
+
+test "text answers warn about incomplete files even when something was found" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.write_text(std.path.join(root, "a.js"), "function same() {}\n")?
+        std.sys.write_text(std.path.join(root, "b.js"), "class Lost {\n  same() { let = = ; }\n}\n")?
+        std.sys.write_text(std.path.join(root, "c.ts"), "function same() {}\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            let before = std.sys.Stdio.Capture.stdout_text()?.len()
+            assert run(root, ["symbol", "same"])? == 0
+            let all = std.sys.Stdio.Capture.stdout_text()?
+            let answer = all[before..all.len()]
+            assert answer.contains("1 of 1")
+            assert answer.contains("may be missing: 1 files")
+            assert answer.contains("not searched: 1 files")
+        }
+    }
+}
+
+test "the CLI explains callers, callees and impact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.write_text(std.path.join(root, "a.js"), "function area() {}\nfunction use(x) { area(); x.area(); t[x](); }\n")?
+        std.sys.write_text(std.path.join(root, "a.test.js"), "")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            assert run(root, ["callers", "area"])? == 0
+            let callers = std.sys.Stdio.Capture.stdout_text()?
+            assert callers.contains("3 calls (1 resolved, 0 ambiguous)")
+            assert callers.contains("a.js#area\n  a.js#use  a.js:2  call area  [resolved: scope]\n1 of 1")
+            assert callers.contains("not proven: 1 other uses")
+            assert callers.contains("not followed: 1 computed calls")
+            assert run(root, ["callees", "use"])? == 0
+            let callees = std.sys.Stdio.Capture.stdout_text()?
+            assert callees.contains("  a.js:2  call area -> a.js#area  [resolved: scope]\n")
+            assert callees.contains("  a.js:2  call x.area  [unresolved: unknown_receiver]\n")
+            assert run(root, ["impact", "area", "--depth", "2"])? == 0
+            let impact = std.sys.Stdio.Capture.stdout_text()?
+            assert impact.contains("depth 1  a.js#use:2 calls a.js#area\ntest a.test.js: named after a.js\n1 of 1")
+            assert run(root, ["impact", "area", "--json"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"certain\":true")
+            assert run(root, ["callers", "nope"])? == 1
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("no symbol or file called nope")
+            assert run(root, ["callers", "use"])? == 1
+            assert run(root, ["impact", "area", "--depth", "0"])? == 2
+        }
+    }
+}

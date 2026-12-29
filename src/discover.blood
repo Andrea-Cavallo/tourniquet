@@ -15,8 +15,8 @@ priv const JAVASCRIPT_EXTENSIONS: [str; 4] = [".js", ".jsx", ".mjs", ".cjs"]
 pub fn discover(root: str) -> Discovery needs { std.sys.Env, std.sys.Fs } {
     let options = walk.Options.new([root.clone()])
     options.global_ignore = walk.resolve_global_ignore_env()
-    // Hidden already, but an ignore file could re-include it.
-    options.excludes.push(walk.Glob.parse(INDEX_DIR))
+    // Hidden already, but an ignore file could re-include them.
+    for name in [".git", INDEX_DIR] { options.excludes.push(walk.Glob.parse(name)) }
     let walker = walk.Walk.new(options)
     let found = Discovery { paths: [], unsupported: 0, errors: [] }
     while walk.Walk.next(mut walker) is .Some(entry) {

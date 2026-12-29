@@ -15,6 +15,9 @@ pub struct IndexReport {
     pub symbols: u64
     pub imports: u64
     pub calls: u64
+    /// Calls tied to one definition of this repository, and calls with several candidates.
+    pub resolved_calls: u64
+    pub ambiguous_calls: u64
     /// Files in languages this version can't index.
     pub unsupported: u64
     /// Indexed, but parts of these files may be missing.
@@ -38,7 +41,7 @@ pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys
         let found = discover(root)
         let extractor = Extractor.new()?
         let report = IndexReport {
-            revision: 0, files: 0, symbols: 0, imports: 0, calls: 0,
+            revision: 0, files: 0, symbols: 0, imports: 0, calls: 0, resolved_calls: 0, ambiguous_calls: 0,
             unsupported: found.unsupported, syntax_errors: [], failed: found.errors.clone(),
         }
         let files: Vec<IndexedFile> = []
@@ -57,7 +60,10 @@ pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys
             }
             files.push(move file)
         }
-        report.revision = save_index(root, files.view_of(), found)?
+        let saved = save_index(root, move files, found)?
+        report.revision = saved.revision
+        report.resolved_calls = saved.resolved_calls
+        report.ambiguous_calls = saved.ambiguous_calls
         report
     } catch {
         BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" }
@@ -67,15 +73,14 @@ pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys
 }
 
 priv fn index_one(root: str, path: str, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
-    let empty = FileFacts { symbols: [], imports: [], calls: [], syntax_errors: false }
     let full = std.path.join(root, path)
     let source = try {
         if std.sys.Fs.stat(full)?.len > MAX_FILE_BYTES {
-            return IndexedFile { path: path.clone(), status: "too_large", fingerprint: "", facts: empty }
+            return IndexedFile { path: path.clone(), status: "too_large", fingerprint: "", facts: FileFacts.none() }
         }
         std.sys.Fs.read(full)?
     } catch {
-        std.sys.IoError { .. } => return IndexedFile { path: path.clone(), status: "unreadable", fingerprint: "", facts: empty }
+        std.sys.IoError { .. } => return IndexedFile { path: path.clone(), status: "unreadable", fingerprint: "", facts: FileFacts.none() }
     }
     let facts = extractor.extract(path, source.view_of())
     let status = if facts.syntax_errors { "syntax_errors" } else { "ok" }
