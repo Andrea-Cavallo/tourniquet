@@ -1,36 +1,120 @@
 namespace tourniquet
 
 /// One definition found in a source file. Lines are 1-based and inclusive; bytes are half-open.
-@derive(Eq, Show, std.Json)
 pub struct Symbol {
+    /// `path#Outer.name`, with `~2`, `~3`... when the file defines the same qualified name again.
+    pub id: str
     pub name: str
+    pub qualified: str
     pub kind: str
+    pub signature: str
     pub path: str
+    /// Defined inside a function or method, so callers elsewhere can't name it directly.
+    pub nested: bool
+    /// Found by restarting after a syntax error, perhaps inside a comment or a string.
+    pub recovered: bool
     pub start_line: i64
     pub end_line: i64
     pub start_byte: i64
     pub end_byte: i64
 }
 
-/// The capture on the whole definition names its kind; `@name` is its identifier.
-priv const JAVASCRIPT_DEFINITIONS: str = r#"
-(function_declaration name: (identifier) @name) @function
-(generator_function_declaration name: (identifier) @name) @function
-(class_declaration name: (identifier) @name) @class
-(method_definition name: (property_identifier) @name) @method
-(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @function
-(pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @function
-(assignment_expression
-  left: (member_expression property: (property_identifier) @name)
-  right: [(arrow_function) (function_expression)]) @function
-"#
+/// One declared dependency, as written in the source.
+pub struct Import {
+    pub kind: str
+    pub source: str
+    pub line: i64
+    pub start_byte: i64
+}
+
+/// One call site. `caller` is the innermost enclosing symbol's id, or empty at the top level.
+/// `receiver` is what stands before the last dot, or empty.
+pub struct CallSite {
+    pub caller: str
+    pub callee: str
+    pub receiver: str
+    pub line: i64
+    pub start_byte: i64
+    pub end_byte: i64
+}
+
+pub struct FileFacts {
+    pub symbols: Vec<Symbol>
+    pub imports: Vec<Import>
+    pub calls: Vec<CallSite>
+    pub syntax_errors: bool
+}
 
 /// Raised when the grammar built into this executable can't be used.
 pub struct BadGrammar {
     pub reason: str
 }
 
-pub fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
+priv const MAX_SIGNATURE: u64 = 200
+priv const MAX_RECEIVER: u64 = 80
+/// Each resume parses the rest of the file again, so a hopeless file has to stop somewhere.
+priv const MAX_RESUMES: u64 = 50
+
+/// `@function`, `@class`, `@method` and `@variable` mark whole definitions and name their kind.
+priv const JAVASCRIPT_QUERY: str = r#"
+(function_declaration name: (identifier) @name body: (_) @body) @function
+(generator_function_declaration name: (identifier) @name body: (_) @body) @function
+(function_expression name: (identifier) @name body: (_) @body) @function
+(class_declaration name: (identifier) @name body: (_) @body) @class
+(method_definition name: (_) @name body: (_) @body) @method
+(field_definition property: (_) @name
+  value: [(arrow_function body: (_) @body) (function_expression body: (_) @body)]) @method
+(variable_declarator name: (identifier) @name
+  value: [(arrow_function body: (_) @body) (function_expression body: (_) @body) (generator_function body: (_) @body)]) @function
+(variable_declarator name: (identifier) @name value: (class body: (_) @body)) @class
+(pair key: (property_identifier) @name
+  value: [(arrow_function body: (_) @body) (function_expression body: (_) @body)]) @function
+(assignment_expression
+  left: (member_expression property: (property_identifier) @name)
+  right: [(arrow_function body: (_) @body) (function_expression body: (_) @body)]) @function
+(program (lexical_declaration (variable_declarator name: (identifier) @name) @variable))
+(program (variable_declaration (variable_declarator name: (identifier) @name) @variable))
+(program (export_statement (lexical_declaration (variable_declarator name: (identifier) @name) @variable)))
+(program (export_statement (variable_declaration (variable_declarator name: (identifier) @name) @variable)))
+(variable_declarator value: (call_expression function: (identifier) @bound_by)) @binding
+
+(import_statement source: (string) @import)
+(export_statement source: (string) @export)
+(call_expression function: (import) arguments: (arguments . (string) @dynamic))
+(call_expression function: (identifier) @loader arguments: (arguments . (string) @require))
+
+(call_expression function: (identifier) @callee) @call
+(call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call
+(new_expression constructor: (identifier) @callee) @call
+(new_expression constructor: (member_expression object: (_) @receiver property: (_) @callee)) @call
+
+(ERROR) @error
+(MISSING) @error
+"#
+
+/// A parser and its compiled query, reused for every file of one indexing run.
+pub struct Extractor {
+    priv language: tree_sitter.Language
+    priv query: tree_sitter.Query
+    priv parser: tree_sitter.Parser
+}
+
+pub fn Extractor.new() -> Extractor needs { std.sys.Random } fails { BadGrammar } {
+    let language = javascript_language()?
+    let parser = tree_sitter.parser_new()
+    if !tree_sitter.parser_set_scanner(mut parser, language) {
+        fail BadGrammar { reason: "no external scanner for JavaScript" }
+    }
+    let query = try {
+        tree_sitter.query_new(language, JAVASCRIPT_QUERY)?
+    } catch {
+        tree_sitter.BadQuery { offset, .. } => fail BadGrammar { reason: "bad query at byte $offset" }
+        std.sys.IoError { .. } => fail BadGrammar { reason: "no random source for the query" }
+    }
+    Extractor { language, query, parser }
+}
+
+priv fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
     try {
         let table = std.compress.deflate.inflate_raw(JAVASCRIPT_DEFLATED, JAVASCRIPT_LEN)?
         tree_sitter.load_language(table.view_of())?
@@ -40,54 +124,196 @@ pub fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
     }
 }
 
-/// The definitions in one JavaScript file, in source order.
-pub fn extract_javascript(path: str, source: [u8]) -> Vec<Symbol> needs { std.sys.Random } fails { BadGrammar } {
-    let lang = javascript_language()?
-    let parser = tree_sitter.parser_new()
-    if !tree_sitter.parser_set_scanner(mut parser, lang) {
-        fail BadGrammar { reason: "no external scanner for JavaScript" }
+/// Everything the index stores about one JavaScript file, in source order.
+///
+/// The Blood runtime gives up at the first syntax error, so the rest of the file is parsed again
+/// from the next line that can start a statement. What came before is blanked, which keeps every
+/// offset and line number true.
+pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts {
+    let facts = FileFacts { symbols: [], imports: [], calls: [], syntax_errors: false }
+    let required: Set<i64> = Set.new<i64>()
+    let stopped = x.scan(path, source, mut facts, mut required)
+    let resumes: u64 = 0
+    let rest: Vec<u8> = []
+    while stopped is .Some(at) && resumes < MAX_RESUMES {
+        let .Some(from) = next_statement(source, at) else { break }
+        let before = facts.symbols.len()
+        if rest.is_empty() { rest = source.to_vec() }
+        for i in 0..from { if rest[i] != 10 { rest[i] = 32 } }
+        stopped = x.scan(path, rest.view_of(), mut facts, mut required)
+        for i in before..facts.symbols.len() { facts.symbols[i].recovered = true }
+        resumes = resumes + 1
     }
-    let tree = tree_sitter.parse_fresh(mut parser, lang, source)
-    let query = try {
-        tree_sitter.query_new(lang, JAVASCRIPT_DEFINITIONS)?
-    } catch {
-        tree_sitter.BadQuery { offset, .. } => fail BadGrammar { reason: "bad query at byte $offset" }
-        std.sys.IoError { .. } => fail BadGrammar { reason: "no random source for the query" }
-    }
-    let cursor = tree_sitter.query_cursor_new()
-    tree_sitter.query_cursor_exec_root(mut cursor, tree)
-    let symbols: Vec<Symbol> = []
-    while tree_sitter.query_cursor_next_match(mut cursor, query, tree, lang) is .Some(m) {
-        let captures = tree_sitter.query_cursor_captures(cursor, m)
-        if symbol_from(path, source, query, captures) is .Some(symbol) { symbols.push(symbol.clone()) }
-    }
-    symbols
+    // `const fs = require("fs")` is an import, not a variable of this module.
+    facts.symbols.retain() { s => s.kind != "variable" || !required.contains(s.start_byte) }
+    name_symbols(mut facts.symbols)
+    facts.imports.sort_by() { (a: Import, b: Import) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
+    facts.calls.sort_by() { (a: CallSite, b: CallSite) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
+    find_callers(facts.symbols.view_of(), mut facts.calls)
+    facts
 }
 
-priv fn symbol_from(
-    path: str,
-    source: [u8],
-    query: tree_sitter.Query,
-    captures: [tree_sitter.QueryCapture],
-) -> Option<Symbol> {
-    let symbol = Symbol { name: "", kind: "", path: path.clone(), start_line: 0, end_line: 0, start_byte: 0, end_byte: 0 }
-    for c in captures {
-        let label = text_of(tree_sitter.query_capture_name(query, c.capture))
-        if label == "name" {
-            symbol.name = text_of(source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()])
-        } else {
-            symbol.kind = label
-            symbol.start_line = c.node.start_point.row.to_i64() + 1
-            symbol.end_line = c.node.end_point.row.to_i64() + 1
-            symbol.start_byte = c.node.start_byte.to_i64()
-            symbol.end_byte = c.node.end_byte.to_i64()
+/// Adds one parse's findings to `facts`. Returns the byte where the parser gave up, if it did.
+priv fn Extractor.scan(mut x: Extractor, path: str, source: [u8], mut facts: FileFacts, mut required: Set<i64>) -> Option<u64> {
+    let tree = tree_sitter.parse_fresh(mut x.parser, x.language, source)
+    let cursor = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_exec_root(mut cursor, tree)
+    let stopped: Option<u64> = .None
+    while tree_sitter.query_cursor_next_match(mut cursor, x.query, tree, x.language) is .Some(m) {
+        let found = Match.read(x.query, source, tree_sitter.query_cursor_captures(cursor, m))
+        match found.kind {
+            "function" | "class" | "method" | "variable" => facts.symbols.push(found.symbol(path, source))
+            "import" | "export" | "dynamic" => facts.imports.push(found.dependency())
+            "require" => if found.name == "require" { facts.imports.push(found.dependency()) }
+            "binding" => if found.name == "require" { let _ = required.insert(found.start_byte) }
+            "call" => if found.name != "require" || !found.receiver.is_empty() { facts.calls.push(found.call_site()) }
+            "error" => {
+                facts.syntax_errors = true
+                // The unread tail is the innermost error that reaches the end of the file.
+                if found.end_byte.to_u64() == source.len { stopped = .Some(std.num.max(stopped ?? 0, found.start_byte.to_u64())) }
+            }
+            _ => ()
         }
     }
-    if symbol.name.is_empty() || symbol.kind.is_empty() { .None } else { .Some(symbol) }
+    stopped
+}
+
+/// The first line after `at` that starts at column 0 with a letter, `$`, `_`, `(` or a comment.
+priv fn next_statement(source: [u8], at: u64) -> Option<u64> {
+    for i in at + 1..source.len {
+        if source[i - 1] != 10 { continue }
+        let b = source[i]
+        if std.text.is_ascii_lower(b | 32) || b == 36 || b == 95 || b == 40 || b == 47 { return .Some(i) }
+    }
+    .None
+}
+
+/// One query match, read out of its captures.
+priv struct Match {
+    kind: str = ""
+    name: str = ""
+    receiver: str = ""
+    body_byte: i64 = -1
+    start_line: i64 = 0
+    end_line: i64 = 0
+    start_byte: i64 = 0
+    end_byte: i64 = 0
+}
+
+priv fn Match.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitter.QueryCapture]) -> Match {
+    let m = Match {}
+    for c in captures {
+        let label = text_of(tree_sitter.query_capture_name(query, c.capture))
+        let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
+        match label {
+            "name" | "callee" | "loader" | "bound_by" => m.name = text_of(text)
+            "receiver" => m.receiver = if text.len > MAX_RECEIVER { "(expression)" } else { one_line(text_of(text)) }
+            "body" => m.body_byte = c.node.start_byte.to_i64()
+            _ => {
+                m.start_line = c.node.start_point.row.to_i64() + 1
+                m.end_line = c.node.end_point.row.to_i64() + 1
+                m.start_byte = c.node.start_byte.to_i64()
+                m.end_byte = c.node.end_byte.to_i64()
+                if label is "import" | "export" | "dynamic" | "require" { m.receiver = unquoted(text) }
+                m.kind = label
+            }
+        }
+    }
+    m
+}
+
+priv fn Match.symbol(m: Match, path: str, source: [u8]) -> Symbol {
+    let signature_end = if m.body_byte < 0 { m.end_byte } else { m.body_byte }
+    let signature = one_line(text_of(source[m.start_byte.to_u64()..signature_end.to_u64()]))
+    Symbol {
+        id: "", name: m.name.clone(), qualified: "", kind: m.kind.clone(), signature: shortened(signature),
+        path: path.clone(), nested: false, recovered: false, start_line: m.start_line, end_line: m.end_line,
+        start_byte: m.start_byte, end_byte: m.end_byte,
+    }
+}
+
+priv fn Match.dependency(m: Match) -> Import {
+    Import { kind: m.kind.clone(), source: m.receiver.clone(), line: m.start_line, start_byte: m.start_byte }
+}
+
+priv fn Match.call_site(m: Match) -> CallSite {
+    CallSite {
+        caller: "", callee: m.name.clone(), receiver: m.receiver.clone(),
+        line: m.start_line, start_byte: m.start_byte, end_byte: m.end_byte,
+    }
+}
+
+/// Sorts outer definitions before inner ones, then fills in `qualified`, `nested` and `id`.
+priv fn name_symbols(mut symbols: Vec<Symbol>) {
+    symbols.sort_by() { (a: Symbol, b: Symbol) -> std.Ordering =>
+        if a.start_byte != b.start_byte { a.start_byte.cmp(b.start_byte) }
+        else if a.end_byte != b.end_byte { b.end_byte.cmp(a.end_byte) }
+        else { a.kind.cmp(b.kind) }
+    }
+    // A top-level `const go = function go() {}` matches three times. `variable` sorts after every
+    // other kind, and all three end together.
+    let unique: Vec<Symbol> = []
+    for s in symbols {
+        let repeated = if unique.len() == 0 { false } else {
+            let last = unique[unique.len() - 1]
+            last.end_byte == s.end_byte && last.name == s.name
+        }
+        if !repeated { unique.push(s.clone()) }
+    }
+    symbols = move unique
+    let open: Vec<u64> = []
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for at in 0..symbols.len() {
+        close_ended(mut open, symbols.view_of(), symbols[at].start_byte)
+        let qualified = symbols[at].name.clone()
+        let nested = false
+        if open.len() > 0 {
+            let outer = symbols[open[open.len() - 1]]
+            qualified = "${outer.qualified}.$qualified"
+            nested = outer.nested || outer.kind is "function" | "method"
+        }
+        let count = (seen.lookup(qualified) ?? 0) + 1
+        seen.insert(qualified.clone(), count)
+        let suffix = if count == 1 { "" } else { "~$count" }
+        symbols[at].id = "${symbols[at].path}#$qualified$suffix"
+        symbols[at].qualified = qualified
+        symbols[at].nested = nested
+        open.push(at)
+    }
+}
+
+/// Both lists are in source order, so one pass finds every call's innermost symbol.
+priv fn find_callers(symbols: [Symbol], mut calls: Vec<CallSite>) {
+    let open: Vec<u64> = []
+    let next: u64 = 0
+    for call in mut calls {
+        while next < symbols.len && symbols[next].start_byte <= call.start_byte {
+            close_ended(mut open, symbols, symbols[next].start_byte)
+            open.push(next)
+            next = next + 1
+        }
+        close_ended(mut open, symbols, call.start_byte)
+        if open.len() > 0 { call.caller = symbols[open[open.len() - 1]].id.clone() }
+    }
+}
+
+priv fn close_ended(mut open: Vec<u64>, symbols: [Symbol], at_byte: i64) {
+    while open.len() > 0 && symbols[open[open.len() - 1]].end_byte <= at_byte { open.truncate(open.len() - 1) }
 }
 
 priv fn text_of(bytes: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     out.push_bytes(bytes)
     out.into_str_lossy()
+}
+
+priv fn unquoted(literal: [u8]) -> str {
+    if literal.len < 2 { "" } else { text_of(literal[1..literal.len - 1]) }
+}
+
+priv fn one_line(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+priv fn shortened(text: str) -> str {
+    if text.len() <= MAX_SIGNATURE { return text.clone() }
+    "${text[0..text.floor_char_boundary(MAX_SIGNATURE)]}…"
 }

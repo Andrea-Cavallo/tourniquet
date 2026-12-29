@@ -1,0 +1,44 @@
+namespace tourniquet
+
+/// Where an import leads. `target` is the indexed file, or empty.
+pub struct Resolution {
+    /// `resolved`, `external` (a package or built-in) or `unresolved` (a path with no indexed file).
+    pub status: str
+    pub target: str
+}
+
+priv const SUFFIXES: [str; 9] = ["", ".js", ".jsx", ".mjs", ".cjs", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"]
+
+/// The indexed paths, also findable without regard to case.
+pub struct KnownFiles {
+    priv exact: Set<str>
+    priv folded: Map<str, str>
+}
+
+pub fn KnownFiles.new(files: [IndexedFile]) -> KnownFiles {
+    let known = KnownFiles { exact: Set.new<str>(), folded: Map.new<str, str>() }
+    for f in files {
+        let _ = known.exact.insert(f.path.clone())
+        known.folded.insert(std.text.lower(f.path), f.path.clone())
+    }
+    known
+}
+
+/// Follows relative imports the way Node and bundlers do. Package names and aliases from
+/// `package.json` or a bundler config count as external.
+pub fn resolve_import(root: str, importer: str, source: str, known: KnownFiles) -> Resolution needs { std.sys.Fs } {
+    if !(source == "." || source == ".." || source.starts_with("./") || source.starts_with("../")) {
+        return Resolution { status: "external", target: "" }
+    }
+    let folder = std.path.parent(importer) ?? ""
+    let base = std.path.normalize(if folder.is_empty() { source.clone() } else { "$folder/$source" }).replace("\\", "/")
+    for suffix in SUFFIXES {
+        let target = if base == "." { suffix.replace("/", "") } else { "$base$suffix" }
+        if known.exact.contains(target) { return Resolution { status: "resolved", target } }
+        // Only the filesystem knows whether another case names the same file.
+        if known.folded.lookup(std.text.lower(target)) is .Some(actual) && (std.sys.Fs.exists(std.path.join(root, target)) ?? false) {
+            return Resolution { status: "resolved", target: actual }
+        }
+    }
+    Resolution { status: "unresolved", target: "" }
+}

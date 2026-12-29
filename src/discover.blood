@@ -1,0 +1,35 @@
+namespace tourniquet
+
+/// The files worth indexing, chosen like `rg` does: ignore files apply and hidden entries are
+/// skipped. To exclude more, list it in `.ignore`.
+pub struct Discovery {
+    /// Relative to the root, with `/` separators, sorted.
+    pub paths: Vec<str>
+    pub unsupported: u64
+    /// Folders and ignore files that couldn't be read.
+    pub errors: Vec<str>
+}
+
+priv const JAVASCRIPT_EXTENSIONS: [str; 4] = [".js", ".jsx", ".mjs", ".cjs"]
+
+pub fn discover(root: str) -> Discovery needs { std.sys.Env, std.sys.Fs } {
+    let options = walk.Options.new([root.clone()])
+    options.global_ignore = walk.resolve_global_ignore_env()
+    // Hidden already, but an ignore file could re-include it.
+    options.excludes.push(walk.Glob.parse(INDEX_DIR))
+    let walker = walk.Walk.new(options)
+    let found = Discovery { paths: [], unsupported: 0, errors: [] }
+    while walk.Walk.next(mut walker) is .Some(entry) {
+        if entry.kind != .File { continue }
+        let path = entry.rel.replace("\\", "/")
+        if is_javascript(path) { found.paths.push(path) } else { found.unsupported = found.unsupported + 1 }
+    }
+    for e in walker.all_errors() { found.errors.push(e.clone()) }
+    found.paths.sort()
+    found
+}
+
+pub fn is_javascript(path: str) -> bool {
+    for ext in JAVASCRIPT_EXTENSIONS { if path.ends_with(ext) { return true } }
+    false
+}

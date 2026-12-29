@@ -2,73 +2,194 @@ namespace tourniquet
 
 pub const INDEX_DIR: str = ".tourniquet"
 
+/// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
+/// `index` rebuilds them.
+pub const SCHEMA_VERSION: str = "3"
+
+/// How long to wait for another process that is using the index.
+priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)
+
+priv const PARSER_VERSION: str = "tree-sitter-javascript 58404d8c"
+
 priv const SCHEMA: str = r#"
-CREATE TABLE IF NOT EXISTS symbols (
-    id INTEGER PRIMARY KEY,
+DROP TABLE IF EXISTS files;
+DROP TABLE IF EXISTS symbols;
+DROP TABLE IF EXISTS imports;
+DROP TABLE IF EXISTS calls;
+DROP TABLE IF EXISTS metadata;
+CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE files (
+    path TEXT PRIMARY KEY,
+    language TEXT NOT NULL,
+    status TEXT NOT NULL,
+    fingerprint TEXT NOT NULL
+);
+CREATE TABLE symbols (
+    id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    qualified TEXT NOT NULL,
     kind TEXT NOT NULL,
+    signature TEXT NOT NULL,
     path TEXT NOT NULL,
+    nested INTEGER NOT NULL,
+    recovered INTEGER NOT NULL,
     start_line INTEGER NOT NULL,
     end_line INTEGER NOT NULL,
     start_byte INTEGER NOT NULL,
     end_byte INTEGER NOT NULL
 );
+CREATE TABLE imports (
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    target TEXT NOT NULL
+);
+CREATE TABLE calls (
+    path TEXT NOT NULL,
+    caller TEXT,
+    callee TEXT NOT NULL,
+    receiver TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    start_byte INTEGER NOT NULL,
+    end_byte INTEGER NOT NULL,
+    target TEXT,
+    method TEXT NOT NULL
+);
+"#
+
+/// Built after the rows: cheaper than keeping them sorted during the inserts.
+priv const INDEXES: str = r#"
+CREATE INDEX symbols_name ON symbols (name);
+CREATE INDEX symbols_qualified ON symbols (qualified);
+CREATE INDEX symbols_path ON symbols (path, start_byte);
+CREATE INDEX imports_path ON imports (path);
+CREATE INDEX calls_path ON calls (path);
 "#
 
 pub fn index_path(root: str) -> str { std.path.join(std.path.join(root, INDEX_DIR), "index.db") }
 
-/// Replaces everything stored for `path` in one transaction. The connection closes on return:
-/// on Windows a writer locks out every reader until then.
-pub fn save_symbols(root: str, path: str, symbols: [Symbol]) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
-    let db = bsqlite.Database.open_rw(index_path(root))?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec(SCHEMA)?
-    db.transaction_immediate() { mut tx =>
-        let _ = tx.exec_params("DELETE FROM symbols WHERE path = ?", [bsqlite.OwnedVal.text(path)])?
-        for s in symbols {
-            let _ = tx.exec_params(
-                "INSERT INTO symbols (name, kind, path, start_line, end_line, start_byte, end_byte) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                    bsqlite.OwnedVal.text(s.name), bsqlite.OwnedVal.text(s.kind), bsqlite.OwnedVal.text(s.path),
-                    bsqlite.OwnedVal.Int(s.start_line), bsqlite.OwnedVal.Int(s.end_line),
-                    bsqlite.OwnedVal.Int(s.start_byte), bsqlite.OwnedVal.Int(s.end_byte),
-                ],
-            )?
+/// Opens the index, waiting up to `timeout` for another process to finish with it. SQLite's own busy
+/// timeout can't do this: on Windows opening is what fails while someone writes.
+pub fn open_index(path: str, writable: bool, timeout: std.time.Duration) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let limit = std.sys.Clock.now() + timeout.ns.to_u64()
+    while true {
+        try {
+            return if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+        } catch {
+            bsqlite.Error.Busy => if std.sys.Clock.now() >= limit { fail bsqlite.Error.Busy }
+            _ => ?
         }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail bsqlite.Error.Busy
+}
+
+/// Replaces the whole index in one transaction and returns its new revision. The connection
+/// closes on return: on Windows a writer locks out every reader until then.
+pub fn save_index(root: str, files: [IndexedFile], found: Discovery) -> i64 needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
+    let known = KnownFiles.new(files)
+    let db = open_index(index_path(root), true, LOCK_TIMEOUT)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate() { mut tx =>
+        let revision = (match stored_metadata(mut tx)? { .Some(m) => m.revision, .None => 0 }) + 1
+        let _ = tx.exec(SCHEMA)?
+        for f in files { insert_file(mut tx, root, f, known)? }
+        let _ = tx.exec(INDEXES)?
+        for entry in [
+            ("schema", SCHEMA_VERSION.clone()), ("revision", "$revision"),
+            ("parser.javascript", PARSER_VERSION.clone()), ("config", "max_file_bytes=$MAX_FILE_BYTES"),
+            ("unsupported", "${found.unsupported}"), ("unread", "${found.errors.len()}"),
+        ] {
+            let _ = tx.exec_params("INSERT INTO metadata VALUES (?, ?)", [text(entry.0), text(entry.1)])?
+        }
+        revision
     }?
 }
 
-/// The stored definitions with exactly this name.
-pub fn find_symbols(root: str, name: str) -> Vec<Symbol> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(index_path(root))?
-    defer bsqlite.Database.close(move db)
-    let rows = db.query_params(
-        "SELECT name, kind, path, start_line, end_line, start_byte, end_byte FROM symbols WHERE name = ? ORDER BY path, start_byte",
-        [bsqlite.OwnedVal.text(name)],
-    )?
-    let symbols: Vec<Symbol> = []
-    for row in 0..rows.len() {
-        symbols.push(Symbol {
-            name: text_cell(rows, row, 0)?
-            kind: text_cell(rows, row, 1)?
-            path: text_cell(rows, row, 2)?
-            start_line: int_cell(rows, row, 3)?
-            end_line: int_cell(rows, row, 4)?
-            start_byte: int_cell(rows, row, 5)?
-            end_byte: int_cell(rows, row, 6)?
-        })
+priv fn insert_file(mut tx: bsqlite.Database, root: str, f: IndexedFile, known: KnownFiles) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params("INSERT INTO files VALUES (?, 'javascript', ?, ?)", [text(f.path), text(f.status), text(f.fingerprint)])?
+    for s in f.facts.symbols {
+        let _ = tx.exec_params("INSERT INTO symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            text(s.id), text(s.name), text(s.qualified), text(s.kind), text(s.signature), text(s.path),
+            int(if s.nested { 1 } else { 0 }), int(if s.recovered { 1 } else { 0 }), int(s.start_line), int(s.end_line), int(s.start_byte), int(s.end_byte),
+        ])?
     }
-    symbols
+    for i in f.facts.imports {
+        let to = resolve_import(root, f.path, i.source, known)
+        let _ = tx.exec_params("INSERT INTO imports VALUES (?, ?, ?, ?, ?, ?)", [
+            text(f.path), text(i.kind), text(i.source), int(i.line), text(to.status), text(to.target),
+        ])?
+    }
+    for c in f.facts.calls {
+        // Phase 2 fills in `target` and `method`. Until then a matching name is not a known call.
+        let _ = tx.exec_params("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'unresolved')", [
+            text(f.path), if c.caller.is_empty() { .Null } else { text(c.caller) }, text(c.callee), text(c.receiver),
+            int(c.line), int(c.start_byte), int(c.end_byte),
+        ])?
+    }
 }
 
-priv fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { bsqlite.Error } {
+/// What the last indexing run left on record.
+@derive(Copy)
+pub struct Metadata {
+    pub revision: i64
+    pub unsupported: u64
+    /// Folders and ignore files the scan couldn't read.
+    pub unread: u64
+}
+
+/// `None` for a new database or one from another version.
+priv fn stored_metadata(mut db: bsqlite.Database) -> Option<Metadata> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tables = db.query("SELECT count(*) FROM sqlite_schema WHERE name = 'metadata'")?
+    if int_cell(tables, 0, 0)? == 0 { return .None }
+    let rows = db.query("SELECT key, value FROM metadata")?
+    let values = Map.new<str, str>()
+    for row in 0..rows.len() { values.insert(text_cell(rows, row, 0)?, text_cell(rows, row, 1)?) }
+    if (values.lookup("schema") ?? "") != SCHEMA_VERSION { return .None }
+    .Some(Metadata {
+        revision: std.num.parse_i64(values.lookup("revision") ?? "") ?? 0
+        unsupported: std.num.parse_u64(values.lookup("unsupported") ?? "") ?? 0
+        unread: std.num.parse_u64(values.lookup("unread") ?? "") ?? 0
+    })
+}
+
+/// Runs `body` on one snapshot of the index.
+pub fn with_index<T>(
+    root: str,
+    body: |mut bsqlite.Database, Metadata| -> Result<T, bsqlite.Error> from { body },
+) -> T needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    try {
+        if !std.sys.Fs.exists(index_path(root))? {
+            fail Failure { message: "no index here: run `tourniquet index` first" }
+        }
+        let db = open_index(index_path(root), false, LOCK_TIMEOUT)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        let .Some(metadata) = stored_metadata(mut db)? else {
+            fail Failure { message: "this index comes from another version: run `tourniquet index` to rebuild it" }
+        }
+        body(mut db, metadata)?
+    } catch {
+        Failure { message } => fail Failure { message }
+        std.sys.IoError { path, .. } => fail Failure { message: "can't access $path" }
+        e => fail index_failure(e)
+    }
+}
+
+pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+pub fn int(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+
+pub fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { bsqlite.Error } {
     let .Some(cell) = rows.cell(row, column) else { fail bsqlite.Error.Corrupt }
     let .Some(text) = cell.as_str() else { fail bsqlite.Error.Corrupt }
     text
 }
 
-priv fn int_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { bsqlite.Error } {
+pub fn int_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { bsqlite.Error } {
     let .Some(cell) = rows.cell(row, column) else { fail bsqlite.Error.Corrupt }
     let .Some(value) = cell.as_i64() else { fail bsqlite.Error.Corrupt }
     value

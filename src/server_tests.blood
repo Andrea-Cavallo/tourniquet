@@ -5,7 +5,7 @@ priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
     std.sys.Stdio.Capture.feed_text("\n")
 }
 
-test "MCP indexes a file and returns its symbol, with only protocol on stdout" {
+test "MCP answers match the engine, with only protocol on stdout" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
         defer std.r#test.TempDir.close(move dir)?
@@ -14,15 +14,20 @@ test "MCP indexes a file and returns its symbol, with only protocol on stdout" {
         provide { std.sys.Stdio.Capture } {
             feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
             feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
-            feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"index","arguments":{"path":"a.js"}}}"#)
-            feed(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area"}}}"#)
-            feed(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"index","arguments":{"path":"../a.js"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"index","arguments":{}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area","body":true}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"ara","limit":3}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"map","arguments":{}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area","limit":0}}}"#)
             serve(root)?
             let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
-            assert lines.len() == 4
+            assert lines.len() == 6
             assert lines[1].contains("\"symbols\":1")
-            assert lines[2].contains("\"start_line\":1")
-            assert lines[3].contains("\"isError\":true")
+            let page = Page { limit: DEFAULT_LIMIT, offset: 0 }
+            assert lines[2].contains(std.json.encode(lookup_symbol(root, "area", true, page)?))
+            assert lines[3].contains(std.json.encode(search_symbols(root, "ara", Page { limit: 3, offset: 0 })?))
+            assert lines[4].contains(std.json.encode(map_repository(root, page)?))
+            assert lines[5].contains("\"isError\":true")
             assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
         }
     }

@@ -1,0 +1,122 @@
+namespace tourniquet
+
+priv const SHAPES: str = r#"// The word area in this comment is not a symbol.
+import { round } from "./math.js";
+const fs = require('node:fs');
+export * from "../shared";
+
+export function area(w, h) {
+  return round(w * h);
+}
+
+const città = (nome) => `area di ${nome}`;
+
+class Shape extends Base {
+  scale(factor) {
+    const inner = () => area(1, 2);
+    return new Shape(this.w.toFixed(factor));
+  }
+}
+const LIMIT = 10;
+"#
+
+priv fn facts_of(source: str) -> FileFacts needs { std.sys.Random } fails { BadGrammar } {
+    let extractor = Extractor.new()?
+    extractor.extract("a.js", std.bytes.of_str(source).view_of())
+}
+
+priv fn names(symbols: [Symbol]) -> Vec<str> {
+    ["${s.kind} ${s.qualified} ${s.start_line}-${s.end_line}" for s in symbols]
+}
+
+test "definitions get kinds, qualified names and line ranges" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of(SHAPES)?
+        assert names(facts.symbols.view_of()) == [
+            "function area 6-8", "function città 10-10", "class Shape 12-17",
+            "method Shape.scale 13-16", "function Shape.scale.inner 14-14", "variable LIMIT 18-18",
+        ]
+        assert !facts.syntax_errors
+        assert [s.nested for s in facts.symbols] == [false, false, false, false, true, false]
+    }
+}
+
+test "signatures stop before the body" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of("${SHAPES}\nfunction wide(\n  a,\n  b\n) { return a }\n")?
+        assert [s.signature.clone() for s in facts.symbols] == [
+            "function area(w, h)", "città = (nome) =>", "class Shape extends Base",
+            "scale(factor)", "inner = () =>", "LIMIT = 10", "function wide( a, b )",
+        ]
+    }
+}
+
+test "stored byte ranges cut the exact definition, Unicode included" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of(SHAPES)?
+        let s = facts.symbols[1].clone()
+        assert SHAPES[s.start_byte.to_u64()..s.end_byte.to_u64()] == "città = (nome) => `area di $${nome}`"
+    }
+}
+
+test "duplicate names and overloads get distinct identifiers" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of("function f(a) {}\nfunction f(a, b) {}\nclass A { f() {} }\nclass B { f() {} #p() {} }\n")?
+        assert [s.id.clone() for s in facts.symbols] == ["a.js#f", "a.js#f~2", "a.js#A", "a.js#A.f", "a.js#B", "a.js#B.f", "a.js#B.#p"]
+    }
+}
+
+test "imports are declared dependencies, whatever their syntax" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of("${SHAPES}const lazy = () => import('./lazy.js');\n")?
+        assert ["${i.kind} ${i.source} ${i.line}" for i in facts.imports] == [
+            "import ./math.js 2", "require node:fs 3", "export ../shared 4", "dynamic ./lazy.js 19",
+        ]
+    }
+}
+
+test "call sites record their caller, name and receiver" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of("${SHAPES}area(3, 4);\n")?
+        assert ["${c.caller}|${c.receiver}|${c.callee}|${c.line}" for c in facts.calls] == [
+            "a.js#area||round|7", "a.js#Shape.scale.inner||area|14", "a.js#Shape.scale||Shape|15",
+            "a.js#Shape.scale|this.w|toFixed|15", "||area|19",
+        ]
+    }
+}
+
+test "functions assigned to properties are definitions" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of("x.extend({ build: function(a) {}, run: () => 1, size: 3 });\nx.fn.init = function() {};\nx.go = () => 2;\nx.n = 4;\n")?
+        assert names(facts.symbols.view_of()) == ["function build 1-1", "function run 1-1", "function init 2-2", "function go 3-3"]
+    }
+}
+
+test "named function expressions are definitions, but not twice under one name" {
+    provide { std.sys.Random.Fixed } {
+        let facts = facts_of("module.exports = function createApp() {};\nconst go = function go() {};\nrun(function later() {});\n")?
+        assert [s.id.clone() for s in facts.symbols] == ["a.js#exports", "a.js#exports.createApp", "a.js#go", "a.js#later"]
+    }
+}
+
+test "syntax errors are flagged and definitions around them kept, with exact ranges" {
+    provide { std.sys.Random.Fixed } {
+        let source = "function ok() {}\nconst x = ;\n// è\nfunction after() { ok() }\nfoo(;\n\nclass Last {\n  m() {}\n}\n"
+        let facts = facts_of(source)?
+        assert facts.syntax_errors
+        assert names(facts.symbols.view_of()) == ["function ok 1-1", "function after 4-4", "class Last 7-9", "method Last.m 8-8"]
+        let after = facts.symbols[1].clone()
+        assert source[after.start_byte.to_u64()..after.end_byte.to_u64()] == "function after() { ok() }"
+        assert facts.calls.len() == 1
+        assert facts.calls[0].caller == "a.js#after"
+    }
+}
+
+test "a file that is broken everywhere still ends" {
+    provide { std.sys.Random.Fixed } {
+        assert facts_of("const x = ;\n".repeat(500))?.syntax_errors
+        assert facts_of(")")?.syntax_errors
+        assert facts_of("\0\0\nfunction f() {}")?.syntax_errors
+        assert !facts_of("")?.syntax_errors
+    }
+}

@@ -1,0 +1,48 @@
+namespace tourniquet
+
+/// Plain-text answers for the terminal. `--json` and MCP use the same values as JSON.
+priv fn index_text(r: IndexReport) -> str {
+    let out = "revision ${r.revision}: ${r.files} files, ${r.symbols} symbols, ${r.imports} imports, ${r.calls} calls; ${r.unsupported} unsupported files skipped\n"
+    for path in r.syntax_errors { out.push("syntax errors, partly indexed: $path\n") }
+    for problem in r.failed { out.push("not indexed: $problem\n") }
+    out
+}
+
+priv fn symbols_text(page: SymbolPage) -> str {
+    let out = ""
+    for s in page.symbols {
+        out.push("${s.id}  ${s.path}:${s.start_line}-${s.end_line}  ${s.kind}  ${s.signature}${source_note(s.source)}\n")
+        if !s.note.is_empty() { out.push("  ${s.note}\n") }
+        if !s.body.is_empty() { out.push("${s.body}\n") }
+    }
+    out.push(footer(page.next_offset, page.symbols.len(), page.total, page.revision))
+    if page.total == 0 {
+        if page.incomplete_files > 0 { out.push("not a sure miss: ${page.incomplete_files} files are only partly indexed or unreadable (`tourniquet index` lists them)\n") }
+        if page.unsupported_files > 0 { out.push("not searched: ${page.unsupported_files} files that aren't JavaScript\n") }
+        if (page.outdated_files ?? 0) > 0 { out.push("not a sure miss: ${page.outdated_files ?? 0} files changed since indexing: run `tourniquet index`\n") }
+    }
+    out
+}
+
+priv fn map_text(page: MapPage) -> str {
+    let out = ""
+    for f in page.files {
+        let status = if f.status == "ok" { "" } else { "  [${f.status}]" }
+        out.push("${f.path}$status${source_note(f.source)}\n")
+        if !f.imports.is_empty() { out.push("  imports ${std.text.join(f.imports, ", ")}\n") }
+        for s in f.symbols { out.push("  $s\n") }
+        if f.more_symbols > 0 { out.push("  ... ${f.more_symbols} more\n") }
+    }
+    out.push(footer(page.next_offset, page.files.len(), page.total, page.revision))
+    out
+}
+
+priv fn source_note(source: str) -> str { if source is "changed" | "missing" { "  [$source since indexing]" } else { "" } }
+
+priv fn footer(next: Option<u64>, shown: u64, total: u64, revision: i64) -> str {
+    let more = match next {
+        .Some(offset) => "; next page: --offset $offset"
+        .None => ""
+    }
+    "$shown of $total, index revision $revision$more\n"
+}

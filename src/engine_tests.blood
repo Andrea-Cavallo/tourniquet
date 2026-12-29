@@ -1,71 +1,230 @@
 namespace tourniquet
 
-priv const SHAPES: str = r#"// The word area in this comment is not a symbol.
-import { round } from "./math.js";
-
-export function area(w, h) {
-  return round(w * h);
+priv fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, path)
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? root)?
+    std.sys.write_text(full, text)?
 }
 
-const città = (nome) => `area di ${nome}`;
+priv fn ids(symbols: [Hit]) -> Vec<str> { [s.id.clone() for s in symbols] }
 
-class Shape {
-  scale(factor) {
-    return area(this.w * factor, this.h * factor);
-  }
-}
-"#
+priv const ALL: Page = Page { limit: 100, offset: 0 }
 
-priv fn summary(symbols: [Symbol]) -> Vec<str> {
-    ["${s.kind} ${s.name} ${s.start_line}-${s.end_line}" for s in symbols]
-}
-
-test "extracts JavaScript definitions and ignores comments, strings and calls" {
-    provide { std.sys.Random.Fixed } {
-        let symbols = extract_javascript("shapes.js", std.bytes.of_str(SHAPES).view_of())?
-        assert summary(symbols.view_of()) == ["function area 4-6", "function città 8-8", "class Shape 10-14", "method scale 11-13"]
-        let area = symbols[0].clone()
-        let excerpt = SHAPES[area.start_byte.to_u64()..area.end_byte.to_u64()]
-        assert excerpt.starts_with("function area(w, h) {")
-        assert excerpt.ends_with("}")
-    }
-}
-
-test "definitions around a syntax error are still found" {
-    provide { std.sys.Random.Fixed } {
-        let symbols = extract_javascript("bad.js", std.bytes.of_str("function ok() {}\nlet = = ;\nfunction after() {}\n").view_of())?
-        assert symbols[0].name == "ok"
-    }
-}
-
-test "symbols survive reopening the index and reindexing replaces them" {
+test "indexing covers the repository and reports what it skipped" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
-        std.sys.write_text(std.path.join(root, "a.js"), SHAPES)?
-        assert index_file(root, "a.js")? == 4
-        assert index_file(root, "./a.js")? == 4
-        let found = lookup_symbol(root, "area")?
-        assert found.len() == 1
-        assert found[0].path == "a.js"
-        assert found[0].start_line == 4
-        assert lookup_symbol(root, "città")?.len() == 1
-        assert lookup_symbol(root, "missing")?.is_empty()
+        put(root, ".git/HEAD", "ref: refs/heads/main\n")?
+        put(root, ".git/hook.js", "function hook() {}")?
+        put(root, ".tourniquet/old.js", "function old() {}")?
+        put(root, ".gitignore", "dist/\n")?
+        put(root, ".ignore", "vendor/\n")?
+        put(root, "dist/out.js", "function out() {}")?
+        put(root, "vendor/lib.js", "function lib() {}")?
+        put(root, "src/a.js", "import { b } from './b';\nimport 'react';\nimport './gone.js';\nexport function a() { b() }\n")?
+        put(root, "src/b.mjs", "export function b() {}\n")?
+        put(root, "src/broken.jsx", "function ok() {}\nlet = = ;\n")?
+        put(root, "src/big.js", "//${"x".repeat(MAX_FILE_BYTES)}")?
+        put(root, "main.ts", "function ts() {}")?
+        put(root, "README.md", "# hi")?
+        let report = index_repository(root)?
+        assert report.revision == 1
+        assert report.files == 3
+        assert report.symbols == 3
+        assert report.syntax_errors == ["src/broken.jsx"]
+        assert report.failed == ["src/big.js: larger than ${MAX_FILE_BYTES} bytes"]
+        assert report.unsupported == 2
+        let map = map_repository(root, ALL)?
+        assert [f.path.clone() for f in map.files] == ["src/a.js", "src/b.mjs", "src/big.js", "src/broken.jsx"]
+        assert map.files[0].imports == ["src/b.mjs", "react (external)", "./gone.js (unresolved)"]
+        assert map.files[0].symbols == ["function a:4"]
+        assert map.files[2].status == "too_large"
+        assert map.files[2].source == "not_indexed"
+        // `ts` is defined in a language that isn't indexed, and the miss says so.
+        assert lookup_symbol(root, "ts", false, ALL)?.unsupported_files == 2
+        assert map.files[3].status == "syntax_errors"
     }
 }
 
-test "paths outside the repository are refused" {
-    for bad in ["", "..", "../a.js", "x/../../a.js", "/etc/a.js", "C:/a.js", "..\\a.js"] {
-        assert (try repository_path(bad)).is_err()
+test "queries survive reopening, and reindexing drops deleted files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function same() {}\n")?
+        put(root, "b.js", "class B { same() {} }\n")?
+        let _ = index_repository(root)?
+        let first = lookup_symbol(root, "same", false, ALL)?
+        assert ids(first.symbols.view_of()) == ["a.js#same", "b.js#B.same"]
+        assert lookup_symbol(root, "same", false, ALL)? == first
+        assert ids(lookup_symbol(root, "b.js#B.same", false, ALL)?.symbols.view_of()) == ["b.js#B.same"]
+        assert ids(lookup_symbol(root, "B.same", false, ALL)?.symbols.view_of()) == ["b.js#B.same"]
+        assert lookup_symbol(root, "missing", false, ALL)?.symbols.is_empty()
+        std.sys.Fs.remove(std.path.join(root, "a.js"))?
+        assert index_repository(root)?.revision == 2
+        let after = lookup_symbol(root, "same", false, ALL)?
+        assert after.revision == 2
+        assert ids(after.symbols.view_of()) == ["b.js#B.same"]
     }
-    assert repository_path("src\\.\\a.js")? == "src/a.js"
 }
 
-test "functions assigned to properties are definitions" {
-    provide { std.sys.Random.Fixed } {
-        let source = "x.extend({ build: function(a) {}, run: () => 1, size: 3 });\nx.fn.init = function() {};\nx.go = () => 2;\nx.n = 4;\n"
-        let symbols = extract_javascript("props.js", std.bytes.of_str(source).view_of())?
-        assert summary(symbols.view_of()) == ["function build 1-1", "function run 1-1", "function init 2-2", "function go 3-3"]
+test "bodies match the source, and changed files are flagged instead of quoted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "// è\nfunction area(w) {\n  return `à${"$$"}{w}`;\n}\n")?
+        let _ = index_repository(root)?
+        let hit = lookup_symbol(root, "area", true, ALL)?.symbols[0].clone()
+        assert hit.source == "current"
+        assert hit.body == "function area(w) {\n  return `à${"$$"}{w}`;\n}"
+        assert (hit.start_line, hit.end_line) == (2, 4)
+        assert lookup_symbol(root, "area", false, ALL)?.symbols[0].body == ""
+        put(root, "a.js", "// moved\n\nfunction area(w) { return w }\n")?
+        let changed = lookup_symbol(root, "area", true, ALL)?.symbols[0].clone()
+        assert changed.source == "changed"
+        assert changed.body == ""
+        assert map_repository(root, ALL)?.files[0].source == "changed"
+        std.sys.Fs.remove(std.path.join(root, "a.js"))?
+        assert search_symbols(root, "area", ALL)?.symbols[0].source == "missing"
+    }
+}
+
+test "results are paginated and limits are checked" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function f() {}\nfunction f(a) {}\nfunction f(a, b) {}\n")?
+        put(root, "b.js", "")?
+        let _ = index_repository(root)?
+        let first = lookup_symbol(root, "f", false, Page { limit: 2, offset: 0 })?
+        assert first.total == 3
+        assert first.next_offset == .Some(2)
+        assert ids(first.symbols.view_of()) == ["a.js#f", "a.js#f~2"]
+        let last = lookup_symbol(root, "f", false, Page { limit: 2, offset: 2 })?
+        assert ids(last.symbols.view_of()) == ["a.js#f~3"]
+        assert last.next_offset == .None
+        assert search_symbols(root, "f", Page { limit: 1, offset: 1 })?.symbols.len() == 1
+        assert map_repository(root, Page { limit: 1, offset: 0 })?.next_offset == .Some(1)
+        assert lookup_symbol(root, "f", false, Page { limit: 2, offset: 9 })?.symbols.is_empty()
+        for limit in [0u64, MAX_LIMIT + 1] {
+            assert (try lookup_symbol(root, "f", false, Page { limit, offset: 0 })).is_err()
+        }
+    }
+}
+
+test "search ranks fuzzy name matches and takes names literally" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function parseHtmlDocument() {}\nfunction parseHTML() {}\nfunction other() {}\nconst user$$ = 1;\n")?
+        let _ = index_repository(root)?
+        assert ids(search_symbols(root, "parsehtml", ALL)?.symbols.view_of())[0] == "a.js#parseHTML"
+        assert search_symbols(root, "prshtml", ALL)?.total == 2
+        assert ids(search_symbols(root, "ParseHtml", ALL)?.symbols.view_of())[0] == "a.js#parseHTML"
+        assert ids(search_symbols(root, "user$$", ALL)?.symbols.view_of()) == ["a.js#user$$"]
+        assert search_symbols(root, "zzz", ALL)?.total == 0
+        assert (try search_symbols(root, " ", ALL)).is_err()
+    }
+}
+
+priv fn make_old_index(root: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(index_path(root))?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE symbols (id INTEGER PRIMARY KEY, name TEXT)")?
+}
+
+test "an index from another version is refused by queries and rebuilt by index" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function f() {}\n")?
+        assert (try lookup_symbol(root, "f", false, ALL)).is_err()
+        std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
+        make_old_index(root)?
+        match try lookup_symbol(root, "f", false, ALL) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("tourniquet index")
+        }
+        let _ = index_repository(root)?
+        assert lookup_symbol(root, "f", false, ALL)?.total == 1
+    }
+}
+
+test "a miss says when the analysis was incomplete" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function ok() {}\nlet = = ;\nfunction afterError() {}\n")?
+        put(root, "b.js", "class Lost {\n  m() { let = = ; }\n}\n")?
+        let _ = index_repository(root)?
+        // The parser restarts after an error, where it can mistake a comment for code.
+        assert lookup_symbol(root, "afterError", false, ALL)?.symbols[0].note == RECOVERED_NOTE
+        assert lookup_symbol(root, "ok", false, ALL)?.symbols[0].note == ""
+        let miss = lookup_symbol(root, "Lost", false, ALL)?
+        assert miss.total == 0
+        assert miss.incomplete_files == 2
+        assert miss.outdated_files == .Some(0)
+        assert search_symbols(root, "zzz", ALL)?.incomplete_files == 2
+    }
+}
+
+test "a miss says when the sources changed since indexing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function before() {}\n")?
+        put(root, "gone.js", "")?
+        put(root, "same.js", "")?
+        let _ = index_repository(root)?
+        put(root, "a.js", "function after() {}\n")?
+        put(root, "new.js", "function fresh() {}\n")?
+        std.sys.Fs.remove(std.path.join(root, "gone.js"))?
+        assert lookup_symbol(root, "after", false, ALL)?.outdated_files == .Some(3)
+        assert search_symbols(root, "fresh", ALL)?.outdated_files == .Some(3)
+        let hit = lookup_symbol(root, "before", false, ALL)?
+        assert hit.symbols[0].source == "changed"
+        assert hit.outdated_files == .None
+    }
+}
+
+test "one file is indexed once, under its name on disk, whatever its case" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "import './Lib';\nfunction f() {}\n")?
+        put(root, "lib.js", "")?
+        let _ = index_repository(root)?
+        // Whether `./Lib` finds `lib.js` is up to the filesystem, as it is for Node.
+        let same_file = std.sys.Fs.exists(std.path.join(root, "Lib.js"))?
+        assert map_repository(root, ALL)?.files[0].imports == [if same_file { "lib.js" } else { "./Lib (unresolved)" }]
+        std.sys.Fs.rename(std.path.join(root, "a.js"), std.path.join(root, "A.js"))?
+        let _ = index_repository(root)?
+        assert ids(lookup_symbol(root, "f", false, ALL)?.symbols.view_of()) == ["A.js#f"]
+    }
+}
+
+@target(os: "windows")
+test "opening waits for a writer before giving up" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = std.path.join(dir.path(), "index.db")
+        let writer = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move writer)
+        let _ = writer.exec("CREATE TABLE t (x)")?
+        let started = std.sys.Clock.now()
+        match try open_index(path, false, std.time.millis(60)) {
+            .Ok(db) => { bsqlite.Database.close(move db); assert false }
+            .Err(e) => assert e == bsqlite.Error.Busy
+        }
+        assert std.sys.Clock.now() - started >= std.time.millis(60).ns.to_u64()
     }
 }

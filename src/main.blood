@@ -2,42 +2,92 @@ namespace tourniquet
 
 pub const VERSION: str = "0.1.0"
 
-priv const USAGE: str = r#"usage: tourniquet <command>
+/// Local code index for AI coding agents.
+@derive(cli.Command)
+@cli.Command(name: "tourniquet", after_help: "Exit status: 0 found or done, 1 nothing found, 2 error.")
+pub enum Cli {
+    /// Create or update the index of the repository in this folder.
+    Index {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    /// List files with their imports and definitions.
+    Map {
+        @cli.Command(help: "Files per page, 1 to 200", default: "20", value_name: "N")
+        limit: u64,
+        @cli.Command(help: "Files to skip", default: "0", value_name: "N")
+        offset: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    /// Show where a symbol is defined.
+    Symbol {
+        @cli.Command(positional, help: "Name, qualified name or identifier")
+        name: str,
+        @cli.Command(help: "Include the source of each definition")
+        body: bool,
+        @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
+        limit: u64,
+        @cli.Command(help: "Results to skip", default: "0", value_name: "N")
+        offset: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    /// Search symbols by approximate name.
+    Search {
+        @cli.Command(positional, help: "Letters of the name, in order")
+        query: str,
+        @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
+        limit: u64,
+        @cli.Command(help: "Results to skip", default: "0", value_name: "N")
+        offset: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    /// Serve the same commands over MCP on stdio.
+    Mcp,
+}
 
-  index <file.js>   index the definitions in one JavaScript file
-  symbol <name>     show where a symbol is defined
-  mcp               serve the same commands over MCP on stdio
-"#
-
-/// Exit status: 0 found or done, 1 nothing found, 2 error.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    let args = std.os.args()
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try {
-        run(".", args.view_of())?
+        run(".", std.os.args())?
     } catch {
-        Failure { message } => { std.sys.Stdio.eprintln("tourniquet: $message"); 2 }
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tourniquet: can't write to $path"); 2 }
-        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("tourniquet: $message"); 2 }
-        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("tourniquet: $message"); 2 }
     }
 }
 
-pub fn run(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failure, std.sys.IoError, mcp.Error, mcp.stdio.Error } {
-    if args.len() == 2 && args[0] == "index" {
-        let count = index_file(root, args[1])?
-        std.sys.Stdio.write_out("${args[1]}: $count symbols\n")?
-        return 0
-    }
-    if args.len() == 2 && args[0] == "symbol" {
-        let symbols = lookup_symbol(root, args[1])?
-        for s in symbols {
-            std.sys.Stdio.write_out("${s.path}:${s.start_line}-${s.end_line} ${s.kind} ${s.name}\n")?
+/// Runs one command line on the repository at `root` and returns the exit status.
+pub fn run(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        match cli.parse_versioned<Cli>("tourniquet", VERSION, args)? {
+            .Index { json } => {
+                let report = index_repository(root)?
+                print(if json { std.json.encode(report) } else { index_text(report) })?
+                if report.files == 0 { 1 } else { 0 }
+            }
+            .Map { limit, offset, json } => {
+                let map = map_repository(root, Page { limit, offset })?
+                print(if json { std.json.encode(map) } else { map_text(map) })?
+                if map.files.is_empty() { 1 } else { 0 }
+            }
+            .Symbol { name, body, limit, offset, json } => print_symbols(lookup_symbol(root, name, body, Page { limit, offset })?, json)?
+            .Search { query, limit, offset, json } => print_symbols(search_symbols(root, query, Page { limit, offset })?, json)?
+            .Mcp => { serve(root)?; 0 }
         }
-        return if symbols.is_empty() { 1 } else { 0 }
+    } catch {
+        cli.Usage { message, usage, code, kind } => cli.report(cli.Usage { message, usage, code, kind })
+        Failure { message } => { std.sys.Stdio.eprintln("tourniquet: $message"); 2 }
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("tourniquet: $message"); 2 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("tourniquet: $message"); 2 }
+        _ => ?
     }
-    if args.len() == 1 && args[0] == "mcp" {
-        serve(root)?
-        return 0
-    }
-    fail Failure { message: USAGE }
+}
+
+priv fn print_symbols(page: SymbolPage, json: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print(if json { std.json.encode(page) } else { symbols_text(page) })?
+    if page.symbols.is_empty() { 1 } else { 0 }
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !text.is_empty() { std.sys.Stdio.write_out(if text.ends_with("\n") { text } else { "$text\n" })? }
 }

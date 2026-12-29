@@ -1,21 +1,23 @@
 namespace tourniquet
 
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IndexArgs {}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MapArgs { limit: u64 = DEFAULT_LIMIT, offset: u64 = 0 }
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct IndexArgs { path: str }
+priv struct SymbolArgs { name: str, body: bool = false, limit: u64 = DEFAULT_LIMIT, offset: u64 = 0 }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct SymbolArgs { name: str }
-
-@derive(std.Json)
-priv struct IndexReply { path: str, symbols: u64 }
-
-@derive(std.Json)
-priv struct SymbolReply { symbols: Vec<Symbol> }
+priv struct SearchArgs { query: str, limit: u64 = DEFAULT_LIMIT, offset: u64 = 0 }
 
 /// Serves MCP on stdio until the client closes stdin. Only protocol messages go to stdout.
-pub fn serve(root: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+pub fn serve(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
     let session = mcp.Session.new(mcp.Session.Config.new("tourniquet", VERSION.clone()), tool_catalog()?)?
     let runner = mcp.stdio.Runner.new()
     while runner.next(mut session)? is .Some(event) {
@@ -30,29 +32,42 @@ pub fn serve(root: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fail
 }
 
 priv fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
-    let index_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"path":{"type":"string","description":"JavaScript file, relative to the repository root"}},"required":["path"],"additionalProperties":false}"#,
+    let index_schema = mcp.Schema.parse(r#"{"type":"object","properties":{},"additionalProperties":false}"#)?
+    let map_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Results per page, 20 by default"},"offset":{"type":"integer","minimum":0,"description":"Results to skip: pass the last answer's next_offset"}},"additionalProperties":false}"#,
     )?
     let symbol_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact symbol name"}},"required":["name"],"additionalProperties":false}"#,
+        r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact name, qualified name (Class.method) or identifier (path#name)"},"body":{"type":"boolean","description":"Include the source of each definition"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Results per page, 20 by default"},"offset":{"type":"integer","minimum":0,"description":"Results to skip: pass the last answer's next_offset"}},"required":["name"],"additionalProperties":false}"#,
+    )?
+    let search_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"query":{"type":"string","description":"Letters of the name, in order"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Results per page, 20 by default"},"offset":{"type":"integer","minimum":0,"description":"Results to skip: pass the last answer's next_offset"}},"required":["query"],"additionalProperties":false}"#,
     )?
     mcp.Catalog.new(tools: [
-        mcp.Tool.new("index", "Index the definitions in one JavaScript file.", move index_schema),
-        mcp.Tool.new("symbol", "Find where a symbol is defined in the indexed files.", move symbol_schema),
+        mcp.Tool.new("index", "Create or update the index of this repository. Run it first, and again when answers say their source changed.", move index_schema),
+        mcp.Tool.new("map", "List the repository's files with their imports and definitions.", move map_schema),
+        mcp.Tool.new("symbol", "Find where a symbol is defined, optionally with its source.", move symbol_schema),
+        mcp.Tool.new("search", "Find symbols by approximate name.", move search_schema),
     ])?
 }
 
-priv fn call_tool(root: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Random } fails { mcp.Error } {
+priv fn call_tool(root: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { mcp.Error } {
     try {
         match call.name {
             "index" => {
-                let args = decode_args<IndexArgs>(call)?
-                let count = index_file(root, args.path)?
-                mcp.Tool.Result.structured(IndexReply { path: args.path.clone(), symbols: count })?
+                let _ = decode_args<IndexArgs>(call)?
+                mcp.Tool.Result.structured(index_repository(root)?)?
+            }
+            "map" => {
+                let args = decode_args<MapArgs>(call)?
+                mcp.Tool.Result.structured(map_repository(root, Page { limit: args.limit, offset: args.offset })?)?
             }
             "symbol" => {
                 let args = decode_args<SymbolArgs>(call)?
-                mcp.Tool.Result.structured(SymbolReply { symbols: lookup_symbol(root, args.name)? })?
+                mcp.Tool.Result.structured(lookup_symbol(root, args.name, args.body, Page { limit: args.limit, offset: args.offset })?)?
+            }
+            "search" => {
+                let args = decode_args<SearchArgs>(call)?
+                mcp.Tool.Result.structured(search_symbols(root, args.query, Page { limit: args.limit, offset: args.offset })?)?
             }
             _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
         }

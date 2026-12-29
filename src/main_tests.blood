@@ -1,0 +1,23 @@
+namespace tourniquet
+
+test "the CLI prints text or JSON and keeps its exit codes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.write_text(std.path.join(root, "a.js"), "function area(w, h) { return w * h }\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("revision 1: 1 files, 1 symbols")
+            assert run(root, ["symbol", "area"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("a.js#area  a.js:1-1  function  function area(w, h)")
+            assert run(root, ["search", "ara", "--json", "--limit", "5"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"id\":\"a.js#area\"")
+            assert run(root, ["map"])? == 0
+            assert run(root, ["symbol", "nope"])? == 1
+            assert run(root, ["symbol", "area", "--limit", "0"])? == 2
+            assert run(root, ["symbol"])? == 2
+            assert run(root, ["--version"])? == 0
+        }
+    }
+}
