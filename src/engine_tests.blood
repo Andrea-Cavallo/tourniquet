@@ -1,0 +1,71 @@
+namespace tourniquet
+
+priv const SHAPES: str = r#"// The word area in this comment is not a symbol.
+import { round } from "./math.js";
+
+export function area(w, h) {
+  return round(w * h);
+}
+
+const città = (nome) => `area di ${nome}`;
+
+class Shape {
+  scale(factor) {
+    return area(this.w * factor, this.h * factor);
+  }
+}
+"#
+
+priv fn summary(symbols: [Symbol]) -> Vec<str> {
+    ["${s.kind} ${s.name} ${s.start_line}-${s.end_line}" for s in symbols]
+}
+
+test "extracts JavaScript definitions and ignores comments, strings and calls" {
+    provide { std.sys.Random.Fixed } {
+        let symbols = extract_javascript("shapes.js", std.bytes.of_str(SHAPES).view_of())?
+        assert summary(symbols.view_of()) == ["function area 4-6", "function città 8-8", "class Shape 10-14", "method scale 11-13"]
+        let area = symbols[0].clone()
+        let excerpt = SHAPES[area.start_byte.to_u64()..area.end_byte.to_u64()]
+        assert excerpt.starts_with("function area(w, h) {")
+        assert excerpt.ends_with("}")
+    }
+}
+
+test "definitions around a syntax error are still found" {
+    provide { std.sys.Random.Fixed } {
+        let symbols = extract_javascript("bad.js", std.bytes.of_str("function ok() {}\nlet = = ;\nfunction after() {}\n").view_of())?
+        assert symbols[0].name == "ok"
+    }
+}
+
+test "symbols survive reopening the index and reindexing replaces them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.write_text(std.path.join(root, "a.js"), SHAPES)?
+        assert index_file(root, "a.js")? == 4
+        assert index_file(root, "./a.js")? == 4
+        let found = lookup_symbol(root, "area")?
+        assert found.len() == 1
+        assert found[0].path == "a.js"
+        assert found[0].start_line == 4
+        assert lookup_symbol(root, "città")?.len() == 1
+        assert lookup_symbol(root, "missing")?.is_empty()
+    }
+}
+
+test "paths outside the repository are refused" {
+    for bad in ["", "..", "../a.js", "x/../../a.js", "/etc/a.js", "C:/a.js", "..\\a.js"] {
+        assert (try repository_path(bad)).is_err()
+    }
+    assert repository_path("src\\.\\a.js")? == "src/a.js"
+}
+
+test "functions assigned to properties are definitions" {
+    provide { std.sys.Random.Fixed } {
+        let source = "x.extend({ build: function(a) {}, run: () => 1, size: 3 });\nx.fn.init = function() {};\nx.go = () => 2;\nx.n = 4;\n"
+        let symbols = extract_javascript("props.js", std.bytes.of_str(source).view_of())?
+        assert summary(symbols.view_of()) == ["function build 1-1", "function run 1-1", "function init 2-2", "function go 3-3"]
+    }
+}

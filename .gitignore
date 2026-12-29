@@ -1,0 +1,58 @@
+# Agent files: never pushed
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+AGENTS.override.md
+GEMINI.md
+SKILL.md
+.claude/
+.agents/
+.codex/
+.gemini/
+.cursor/
+.cursorrules
+.cursorignore
+.opencode/
+opencode.json
+.windsurf/
+.windsurfrules
+.clinerules
+.aider*
+.kimi*/
+.superpowers/
+docs/superpowers/
+graphify-out/
+.tokensave/
+.mcp.json
+.github/copilot-instructions.md
+.github/instructions/
+
+# Internal spec and plans: never pushed
+vein.md
+tourniquet.md
+plans/
+docs/plans/
+docs/specs/
+PLAN.md
+*.plan.md
+
+# Blood (package.lock is committed)
+.blood/
+/tourniquet
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Local index
+.tourniquet/
+
+# Secrets and OS
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

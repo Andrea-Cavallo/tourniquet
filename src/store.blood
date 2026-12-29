@@ -1,0 +1,75 @@
+namespace tourniquet
+
+pub const INDEX_DIR: str = ".tourniquet"
+
+priv const SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS symbols (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    start_byte INTEGER NOT NULL,
+    end_byte INTEGER NOT NULL
+);
+"#
+
+pub fn index_path(root: str) -> str { std.path.join(std.path.join(root, INDEX_DIR), "index.db") }
+
+/// Replaces everything stored for `path` in one transaction. The connection closes on return:
+/// on Windows a writer locks out every reader until then.
+pub fn save_symbols(root: str, path: str, symbols: [Symbol]) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
+    let db = bsqlite.Database.open_rw(index_path(root))?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(SCHEMA)?
+    db.transaction_immediate() { mut tx =>
+        let _ = tx.exec_params("DELETE FROM symbols WHERE path = ?", [bsqlite.OwnedVal.text(path)])?
+        for s in symbols {
+            let _ = tx.exec_params(
+                "INSERT INTO symbols (name, kind, path, start_line, end_line, start_byte, end_byte) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    bsqlite.OwnedVal.text(s.name), bsqlite.OwnedVal.text(s.kind), bsqlite.OwnedVal.text(s.path),
+                    bsqlite.OwnedVal.Int(s.start_line), bsqlite.OwnedVal.Int(s.end_line),
+                    bsqlite.OwnedVal.Int(s.start_byte), bsqlite.OwnedVal.Int(s.end_byte),
+                ],
+            )?
+        }
+    }?
+}
+
+/// The stored definitions with exactly this name.
+pub fn find_symbols(root: str, name: str) -> Vec<Symbol> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(index_path(root))?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params(
+        "SELECT name, kind, path, start_line, end_line, start_byte, end_byte FROM symbols WHERE name = ? ORDER BY path, start_byte",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    let symbols: Vec<Symbol> = []
+    for row in 0..rows.len() {
+        symbols.push(Symbol {
+            name: text_cell(rows, row, 0)?
+            kind: text_cell(rows, row, 1)?
+            path: text_cell(rows, row, 2)?
+            start_line: int_cell(rows, row, 3)?
+            end_line: int_cell(rows, row, 4)?
+            start_byte: int_cell(rows, row, 5)?
+            end_byte: int_cell(rows, row, 6)?
+        })
+    }
+    symbols
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail bsqlite.Error.Corrupt }
+    let .Some(text) = cell.as_str() else { fail bsqlite.Error.Corrupt }
+    text
+}
+
+priv fn int_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(cell) = rows.cell(row, column) else { fail bsqlite.Error.Corrupt }
+    let .Some(value) = cell.as_i64() else { fail bsqlite.Error.Corrupt }
+    value
+}

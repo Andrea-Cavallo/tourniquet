@@ -1,0 +1,29 @@
+namespace tourniquet
+
+priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed_text(line)
+    std.sys.Stdio.Capture.feed_text("\n")
+}
+
+test "MCP indexes a file and returns its symbol, with only protocol on stdout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.write_text(std.path.join(root, "a.js"), "function area(w, h) { return w * h }\n")?
+        provide { std.sys.Stdio.Capture } {
+            feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"index","arguments":{"path":"a.js"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"index","arguments":{"path":"../a.js"}}}"#)
+            serve(root)?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 4
+            assert lines[1].contains("\"symbols\":1")
+            assert lines[2].contains("\"start_line\":1")
+            assert lines[3].contains("\"isError\":true")
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}

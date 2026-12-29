@@ -1,0 +1,70 @@
+namespace tourniquet
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IndexArgs { path: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SymbolArgs { name: str }
+
+@derive(std.Json)
+priv struct IndexReply { path: str, symbols: u64 }
+
+@derive(std.Json)
+priv struct SymbolReply { symbols: Vec<Symbol> }
+
+/// Serves MCP on stdio until the client closes stdin. Only protocol messages go to stdout.
+pub fn serve(root: str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+    let session = mcp.Session.new(mcp.Session.Config.new("tourniquet", VERSION.clone()), tool_catalog()?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let result = call_tool(root, call)?
+                let _ = session.reply_tool(call.id, move result)
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let index_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"JavaScript file, relative to the repository root"}},"required":["path"],"additionalProperties":false}"#,
+    )?
+    let symbol_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"name":{"type":"string","description":"Exact symbol name"}},"required":["name"],"additionalProperties":false}"#,
+    )?
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new("index", "Index the definitions in one JavaScript file.", move index_schema),
+        mcp.Tool.new("symbol", "Find where a symbol is defined in the indexed files.", move symbol_schema),
+    ])?
+}
+
+priv fn call_tool(root: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Random } fails { mcp.Error } {
+    try {
+        match call.name {
+            "index" => {
+                let args = decode_args<IndexArgs>(call)?
+                let count = index_file(root, args.path)?
+                mcp.Tool.Result.structured(IndexReply { path: args.path.clone(), symbols: count })?
+            }
+            "symbol" => {
+                let args = decode_args<SymbolArgs>(call)?
+                mcp.Tool.Result.structured(SymbolReply { symbols: lookup_symbol(root, args.name)? })?
+            }
+            _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
+        }
+    } catch {
+        Failure { message } => mcp.Tool.Result.error(message)
+        _ => ?
+    }
+}
+
+priv fn decode_args<T: std.Json>(call: mcp.Tool.Call) -> T fails { Failure } {
+    match try call.decode<T>() {
+        .Ok(args) => args,
+        .Err(bad) => fail Failure { message: bad.format() },
+    }
+}

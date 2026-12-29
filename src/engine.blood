@@ -1,0 +1,50 @@
+namespace tourniquet
+
+/// What went wrong, in words a user or an agent can act on.
+pub struct Failure {
+    pub message: str
+}
+
+/// The services behind both the CLI and the MCP server. `root` is the repository folder.
+/// Phase 0 indexes one JavaScript file at a time.
+pub fn index_file(root: str, path: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    let file = repository_path(path)?
+    if !file.ends_with(".js") { fail Failure { message: "$file: only .js files are supported" } }
+    try {
+        let source = std.sys.Fs.read(std.path.join(root, file))?
+        let symbols = extract_javascript(file, source.view_of())?
+        save_symbols(root, file, symbols.view_of())?
+        symbols.len()
+    } catch {
+        std.sys.IoError { path: at, .. } => fail Failure { message: "can't access $at" }
+        BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" }
+        e => fail index_failure(e)
+    }
+}
+
+pub fn lookup_symbol(root: str, name: str) -> Vec<Symbol> needs { std.sys.Fs } fails { Failure } {
+    try {
+        if !std.sys.Fs.exists(index_path(root))? {
+            fail Failure { message: "no index here: run `tourniquet index <file.js>` first" }
+        }
+        find_symbols(root, name)?
+    } catch {
+        Failure { message } => fail Failure { message }
+        std.sys.IoError { path, .. } => fail Failure { message: "can't access $path" }
+        e => fail index_failure(e)
+    }
+}
+
+priv fn index_failure(e: bsqlite.Error) -> Failure {
+    let message = if e == .Busy { "the index is in use by another process: try again" } else { "index database: $e" }
+    Failure { message }
+}
+
+/// `path` relative to the repository with `/` separators. Refuses paths that leave it.
+pub fn repository_path(path: str) -> str fails { Failure } {
+    let file = std.path.normalize(path.replace("\\", "/")).replace("\\", "/")
+    if file.is_empty() || file == "." || file.starts_with("/") || file.contains(":") || file == ".." || file.starts_with("../") {
+        fail Failure { message: "$path: give a path inside the repository, relative to its root" }
+    }
+    file
+}

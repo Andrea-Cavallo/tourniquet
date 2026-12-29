@@ -1,0 +1,93 @@
+namespace tourniquet
+
+/// One definition found in a source file. Lines are 1-based and inclusive; bytes are half-open.
+@derive(Eq, Show, std.Json)
+pub struct Symbol {
+    pub name: str
+    pub kind: str
+    pub path: str
+    pub start_line: i64
+    pub end_line: i64
+    pub start_byte: i64
+    pub end_byte: i64
+}
+
+/// The capture on the whole definition names its kind; `@name` is its identifier.
+priv const JAVASCRIPT_DEFINITIONS: str = r#"
+(function_declaration name: (identifier) @name) @function
+(generator_function_declaration name: (identifier) @name) @function
+(class_declaration name: (identifier) @name) @class
+(method_definition name: (property_identifier) @name) @method
+(variable_declarator name: (identifier) @name value: [(arrow_function) (function_expression)]) @function
+(pair key: (property_identifier) @name value: [(arrow_function) (function_expression)]) @function
+(assignment_expression
+  left: (member_expression property: (property_identifier) @name)
+  right: [(arrow_function) (function_expression)]) @function
+"#
+
+/// Raised when the grammar built into this executable can't be used.
+pub struct BadGrammar {
+    pub reason: str
+}
+
+pub fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
+    try {
+        let table = std.compress.deflate.inflate_raw(JAVASCRIPT_DEFLATED, JAVASCRIPT_LEN)?
+        tree_sitter.load_language(table.view_of())?
+    } catch {
+        tree_sitter.BadTable { msg } => fail BadGrammar { reason: msg }
+        e => fail BadGrammar { reason: "$e" }
+    }
+}
+
+/// The definitions in one JavaScript file, in source order.
+pub fn extract_javascript(path: str, source: [u8]) -> Vec<Symbol> needs { std.sys.Random } fails { BadGrammar } {
+    let lang = javascript_language()?
+    let parser = tree_sitter.parser_new()
+    if !tree_sitter.parser_set_scanner(mut parser, lang) {
+        fail BadGrammar { reason: "no external scanner for JavaScript" }
+    }
+    let tree = tree_sitter.parse_fresh(mut parser, lang, source)
+    let query = try {
+        tree_sitter.query_new(lang, JAVASCRIPT_DEFINITIONS)?
+    } catch {
+        tree_sitter.BadQuery { offset, .. } => fail BadGrammar { reason: "bad query at byte $offset" }
+        std.sys.IoError { .. } => fail BadGrammar { reason: "no random source for the query" }
+    }
+    let cursor = tree_sitter.query_cursor_new()
+    tree_sitter.query_cursor_exec_root(mut cursor, tree)
+    let symbols: Vec<Symbol> = []
+    while tree_sitter.query_cursor_next_match(mut cursor, query, tree, lang) is .Some(m) {
+        let captures = tree_sitter.query_cursor_captures(cursor, m)
+        if symbol_from(path, source, query, captures) is .Some(symbol) { symbols.push(symbol.clone()) }
+    }
+    symbols
+}
+
+priv fn symbol_from(
+    path: str,
+    source: [u8],
+    query: tree_sitter.Query,
+    captures: [tree_sitter.QueryCapture],
+) -> Option<Symbol> {
+    let symbol = Symbol { name: "", kind: "", path: path.clone(), start_line: 0, end_line: 0, start_byte: 0, end_byte: 0 }
+    for c in captures {
+        let label = text_of(tree_sitter.query_capture_name(query, c.capture))
+        if label == "name" {
+            symbol.name = text_of(source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()])
+        } else {
+            symbol.kind = label
+            symbol.start_line = c.node.start_point.row.to_i64() + 1
+            symbol.end_line = c.node.end_point.row.to_i64() + 1
+            symbol.start_byte = c.node.start_byte.to_i64()
+            symbol.end_byte = c.node.end_byte.to_i64()
+        }
+    }
+    if symbol.name.is_empty() || symbol.kind.is_empty() { .None } else { .Some(symbol) }
+}
+
+priv fn text_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes)
+    out.into_str_lossy()
+}
