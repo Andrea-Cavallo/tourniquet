@@ -161,3 +161,34 @@ test "map reports coverage warnings and symbol --body separates blocks" {
         }
     }
 }
+
+test "map caps symbols per file by default and honors --max-symbols" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-map-cap")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let src = ""
+        for i in 1..13 { src.push("function f$i() {}\n") }
+        put(root, "dense.js", src)?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            let seen = std.sys.Stdio.Capture.stdout_text()?.len()
+            assert run(root, ["map"])? == 0
+            let all1 = std.sys.Stdio.Capture.stdout_text()?
+            let def_out = all1[seen..all1.len()].clone()
+            seen = all1.len()
+            assert def_out.contains("function f10:10")
+            assert !def_out.contains("function f11:11")
+            assert def_out.contains("... 2 more")
+
+            assert run(root, ["map", "--max-symbols", "0"])? == 0
+            let all2 = std.sys.Stdio.Capture.stdout_text()?
+            let zero_out = all2[seen..all2.len()].clone()
+            seen = all2.len()
+            assert !zero_out.contains("function f1:1")
+            assert zero_out.contains("... 12 more")
+
+            assert run(root, ["map", "--max-symbols", "201"])? == 2
+        }
+    }
+}

@@ -9,7 +9,8 @@ pub const DEFAULT_BODY_LINES: u64 = 200
 pub const RECOVERED_NOTE: str = "found after a syntax error: may be inside a comment or string"
 
 /// How many symbols `map` lists per file before it only counts them.
-priv const MAP_SYMBOLS: u64 = 40
+pub const DEFAULT_MAP_SYMBOLS: u64 = 10
+priv const MAX_MAP_SYMBOLS: u64 = 200
 
 pub struct Page {
     pub limit: u64
@@ -234,12 +235,13 @@ priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: st
 priv struct Ranked { row: u64, score: i64, len: u64 }
 
 /// The files of the repository with what each imports and defines.
-pub fn map_repository(root: str, page: Page) -> MapPage needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+pub fn map_repository(root: str, page: Page, max_symbols: u64 = DEFAULT_MAP_SYMBOLS) -> MapPage needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
     check_page(page)?
-    with_index<MapPage>(root) { mut db, meta => try map_in(mut db, meta, root, page) }?
+    if max_symbols > MAX_MAP_SYMBOLS { fail Failure { message: "max symbols must be at most $MAX_MAP_SYMBOLS" } }
+    with_index<MapPage>(root) { mut db, meta => try map_in(mut db, meta, root, max_symbols, page) }?
 }
 
-priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, page: Page) -> MapPage needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, max_symbols: u64, page: Page) -> MapPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT path, status, fingerprint FROM files ORDER BY path")?
     let globs = page.globs()
     let matching: Vec<u64> = []
@@ -252,7 +254,7 @@ priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, page: Page) 
         let path = text_cell(rows, row, 0)?
         let source = sources.state(path, text_cell(rows, row, 2)?)
         let symbols = file_symbols(mut db, path)?
-        let shown = std.num.min(symbols.len(), MAP_SYMBOLS)
+        let shown = std.num.min(symbols.len(), max_symbols)
         files.push(FileMap {
             status: text_cell(rows, row, 1)?, source, imports: file_imports(mut db, path)?,
             more_symbols: symbols.len() - shown, symbols: symbols.slice(0, shown), path,

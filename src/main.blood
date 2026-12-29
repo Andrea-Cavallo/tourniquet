@@ -13,6 +13,8 @@ pub enum Cli {
     },
     /// List files with their imports and definitions.
     Map {
+        @cli.Command(help: "Symbols to include per file, 0 to 200", default: "10", value_name: "N")
+        max_symbols: u64,
         @cli.Command(help: "Only files matching this glob, or not matching it after `!`; repeatable", value_name: "GLOB")
         glob: Vec<str>,
         @cli.Command(help: "Files per page, 1 to 200", default: "20", value_name: "N")
@@ -116,8 +118,8 @@ pub fn run(root: str, args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Clock, 
                 print(if json { std.json.encode(report) } else { index_text(report) })?
                 if report.files == 0 { 1 } else { 0 }
             }
-            .Map { glob, limit, offset, json } => {
-                let map = map_repository(root, Page { limit, offset, glob })?
+            .Map { max_symbols, glob, limit, offset, json } => {
+                let map = map_repository(root, Page { limit, offset, glob }, max_symbols)?
                 print(if json { std.json.encode(map) } else { map_text(map) })?
                 if map.files.is_empty() { 1 } else { 0 }
             }

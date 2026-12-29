@@ -2,11 +2,11 @@
 
 # tourniquet
 
-**Local AST and call-graph indexing for AI coding agents.**  
-Built in [**Blood**](https://github.com/anomalyco/blood) (`0.0.25`), shipping as a single native executable with both a **CLI** and an **MCP server over `stdio`**.
+**Stop the token bleed for AI coding agents.**  
+Local AST and call-graph indexing written in [**Blood**](https://github.com/anomalyco/blood) (`0.0.25`), shipping as a single native executable with both a **CLI** and an **MCP server over `stdio`**.
 
 > **Status: In active development (`v0.1.0`).**  
-> JavaScript indexing, cross-file call-graph resolution, incremental updates with `watch`, CLI, and MCP are working today. Additional languages are planned.
+> JavaScript indexing, cross-file call-graph resolution, incremental updates with `watch`, CLI, and MCP are working today. Additional languages (TypeScript, Go, Python, Rust, Blood) are planned.
 
 ---
 
@@ -15,6 +15,13 @@ Built in [**Blood**](https://github.com/anomalyco/blood) (`0.0.25`), shipping as
 Text search (`rg`, `grep`) finds matching lines. To change a function safely, an AI coding agent needs its **definition**, its **callers**, its **callees**, and the **downstream impact** (including which tests to run).
 
 Getting there with text search takes a chain of tool calls and floods the context window with unrelated code. **tourniquet** indexes your repository locally into `.tourniquet/index.db` (SQLite) using Tree-sitter and answers structural questions directly — with file paths, line ranges, and only the relevant source.
+
+### Before vs After (measured on live MCP `stdio`, 120-file JS repo)
+
+| Approach | Task (definition + callers + impacted tests) | Calls | Payload | Token delta |
+| --- | --- | --- | --- | --- |
+| `rg` + reading matched files | Multi-step text search + full file reads | Several turns | ~57 KB (~14,248 tok) | baseline |
+| **`tourniquet` (MCP)** | `symbol --body` + `impact` | **2 calls** | **~17.6 KB (~4,392 tok)** | **−69.2%** |
 
 ### Design principles
 
@@ -64,8 +71,9 @@ tourniquet watch
 ### 3. Query from the CLI
 
 ```sh
-# Overview of files, imports, and definitions
+# Compact overview of files, imports, and definitions (10 symbols/file by default)
 tourniquet map
+tourniquet map --max-symbols 0          # files and imports only
 
 # Find where a symbol is defined (optionally with its source body)
 tourniquet symbol UserService.create --body
@@ -85,11 +93,11 @@ tourniquet callees src/auth.js#verifyToken
 tourniquet impact src/auth.js#verifyToken --depth 3
 ```
 
-Every query supports `--json` for structured output, `--limit <1..200>` / `--offset <N>` for pagination, and, except for `callees`, `--glob <GLOB>` to filter files as in `rg -g` (`!` excludes, repeatable). Source bodies stop at 200 lines unless `--max-lines` says otherwise, and the answer says how many lines were left out.
+Every query supports `--json` for structured output, `--limit <1..200>` / `--offset <N>` for pagination, and, except for `callees`, `--glob <GLOB>` to filter files as in `rg -g` (`!` excludes, repeatable). `map` caps symbols per file at 10 by default (`--max-symbols 0..200`) and reports how many remain; `symbol --body` stops at 200 lines unless `--max-lines` says otherwise, and reports how many lines were left out.
 
 ---
 
-## MCP server
+## Connect to your AI coding agent (30 seconds)
 
 Start the MCP server over `stdio` from your repository root (`stdout` carries protocol messages only; logs go to `stderr`):
 
@@ -97,7 +105,13 @@ Start the MCP server over `stdio` from your repository root (`stdout` carries pr
 tourniquet mcp
 ```
 
-Example MCP client configuration (Claude Code, Cursor, or any `stdio` MCP host):
+### Claude Code
+
+```sh
+claude mcp add tourniquet -- tourniquet mcp
+```
+
+### Cursor, OpenCode, or any `stdio` MCP host (`.mcp.json`)
 
 ```json
 {
@@ -110,13 +124,25 @@ Example MCP client configuration (Claude Code, Cursor, or any `stdio` MCP host):
 }
 ```
 
+### Recommended `CLAUDE.md` / `.cursor/rules` snippet
+
+Agents default to `rg` + reading whole files out of habit unless told otherwise. Drop this into your project instructions:
+
+```markdown
+## Code navigation
+Prefer `tourniquet` MCP tools over `rg`/full-file reads when exploring JS code:
+1. Start with `map` (`max_symbols: 0` or default `10`) to orient yourself.
+2. Use `symbol` with `body: true` and `max_lines` to read only the definition you need.
+3. Before refactoring, run `callers` and `impact` to check blast radius and affected tests.
+```
+
 ### Exposed MCP tools
 
 | Tool | Purpose |
 | --- | --- |
 | `index` | Create or update `.tourniquet/index.db` for the current repository. |
-| `map` | List repository files with their imports and definitions. |
-| `symbol` | Locate a symbol by exact name, `Class.method`, or `path#name` (optional `body: true`). |
+| `map` | List repository files with their imports and definitions (`max_symbols`: `0..200`, default `10`). |
+| `symbol` | Locate a symbol by exact name, `Class.method`, or `path#name` (optional `body: true`, `max_lines`). |
 | `search` | Fuzzy-search symbols by approximate name. |
 | `callers` | List what calls/uses a symbol or imports a file, with evidence (optional `possible: true`). |
 | `callees` | List what a symbol calls and uses, including unresolved calls and why. |
@@ -126,11 +152,12 @@ Example MCP client configuration (Claude Code, Cursor, or any `stdio` MCP host):
 
 ## Accuracy & performance (current JavaScript engine)
 
-Validated on a 381-file JavaScript corpus against TypeScript's type checker:
+Validated on a 381-file JavaScript corpus (Svelte 5 + jQuery) against TypeScript's type checker, plus live MCP `stdio` latency checks on Windows:
 
 - **Zero false positives on resolved edges:** TypeScript's checker contradicts **0 of 12,278 resolved calls** and **0 of 4,019 resolved references** (calls that require full type/inheritance info intentionally stay unresolved rather than guessing).
-- **Fast local rebuilds & queries:** Full rebuild of the 381-file corpus in **1.7 s**; heaviest transitive `impact` query measured in **0.25 s**.
-- **Incremental updates:** On the same corpus, with `watch` a new definition can be queried **0.27 s** after saving (median); a separate `tourniquet index` takes **1.1 s** after one edit and **0.55 s** with nothing new.
+- **Fast local rebuilds & incremental updates:** Full rebuild of the 381-file corpus in **1.7 s**; with `watch`, a new definition is queryable **0.27 s** after saving (median); a standalone `tourniquet index` takes **1.1 s** after one edit and **0.55 s** with nothing new.
+- **Low-latency MCP queries (live `stdio`, 120-file JS repo):** `symbol --body` **1.49 ms** p50, `search` **3.90 ms** p50, `map` **4.00 ms** p50, `callers` **10.36 ms** p50, `impact` **15.49 ms** p50 (heaviest transitive `impact` on the 381-file corpus: **0.25 s**).
+- **Compact `map` payloads:** Default `10` symbols/file cuts dense-file `map` size by **~46%** vs 40 symbols/file (and **−82%** with `max_symbols: 0`).
 - **Resilient parsing:** Files with syntax errors still yield recovered symbols marked as `recovered`.
 
 ---
@@ -142,10 +169,11 @@ Validated on a 381-file JavaScript corpus against TypeScript's type checker:
   - Full repository indexing into SQLite (`.tourniquet/index.db`)
   - `index`, `map`, `symbol`, `search`, `callers`, `callees`, `impact` via CLI and MCP `stdio`
   - Incremental re-indexing and `tourniquet watch` filesystem monitoring
-- **Planned:**
-  - `impact --diff`: what the current Git changes could affect
-  - Additional languages (Go, TypeScript, Python, Rust, Blood)
-  - End-to-end token and tool-call benchmarks against `ripgrep`
+- **Next up:**
+  - **Pre-Phase 4 hardening:** destructuring/local alias resolution, class inheritance & `super`, local static type inference, and lock-free concurrent reads on Windows
+  - **`impact --diff`:** map current Git changes directly to affected symbols and tests
+  - **Additional languages:** TypeScript, Go, Python, Rust, and Blood
+  - **Prebuilt binaries & public benchmark harness** for Windows, macOS, and Linux
 
 ---
 
