@@ -3,15 +3,41 @@ namespace tourniquet
 pub const DEFAULT_LIMIT: u64 = 20
 pub const MAX_LIMIT: u64 = 200
 
+/// How much of a definition an answer quotes unless asked for more.
+pub const DEFAULT_BODY_LINES: u64 = 200
+
 pub const RECOVERED_NOTE: str = "found after a syntax error: may be inside a comment or string"
 
 /// How many symbols `map` lists per file before it only counts them.
 priv const MAP_SYMBOLS: u64 = 40
 
-@derive(Copy)
 pub struct Page {
     pub limit: u64
     pub offset: u64
+    /// Which files to answer about, as `rg -g` takes them. The totals count only those.
+    pub glob: Vec<str> = []
+}
+
+/// The globs of a page, ready to be matched.
+pub struct Globs { priv globs: Vec<walk.Glob> }
+
+pub fn Page.globs(p: Page) -> Globs { Globs { globs: [walk.Glob.parse(g) for g in p.glob] } }
+
+/// Excluding a folder excludes all it holds, as in `rg`.
+pub fn Globs.allow(g: Globs, path: str) -> bool {
+    if g.globs.is_empty() { return true }
+    let bytes = std.bytes.of_str(path)
+    for at in 0..bytes.len() {
+        if bytes[at] == '/' && excludes(g.globs.view_of(), path[0..at]) { return false }
+    }
+    walk.allowed(g.globs, path, .File)
+}
+
+/// Whether the last glob that matches this folder is one with a `!`.
+priv fn excludes(globs: [walk.Glob], folder: str) -> bool {
+    let out = false
+    for g in globs { if g.matches(folder, .Dir) { out = g.negated } }
+    out
 }
 
 /// One definition in an answer. `source` compares the file on disk with the indexed one:
@@ -31,6 +57,9 @@ pub struct Hit {
     /// The exact definition, when asked for and `source` is `current`.
     @std.Json(omit_empty)
     pub body: str
+    /// Lines of the definition left out of `body`.
+    @std.Json(omit_empty)
+    pub more_lines: Option<u64>
 }
 
 @derive(Eq, Show, std.Json)
@@ -69,36 +98,41 @@ pub struct MapPage {
     pub total: u64
     @std.Json(omit_empty)
     pub next_offset: Option<u64>
+    pub incomplete_files: u64
+    pub unsupported_files: u64
     pub files: Vec<FileMap>
 }
 
-/// The definitions whose name, qualified name or identifier is exactly `name`.
-pub fn lookup_symbol(root: str, name: str, bodies: bool, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+/// The definitions whose name, qualified name or identifier is exactly `name`, with at most
+/// `body_lines` lines of source each when given.
+pub fn lookup_symbol(root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     check_page(page)?
-    explain_miss(root, with_index<SymbolPage>(root) { mut db, meta => try lookup_in(mut db, meta, root, name, bodies, page) }?)?
+    if body_lines == .Some(0) { fail Failure { message: "max lines must be at least 1" } }
+    with_misses(root) { mut db, meta => try lookup_in(mut db, meta, root, name, body_lines, page) }?
 }
 
-priv fn lookup_in(mut db: bsqlite.Database, meta: Metadata, root: str, name: str, bodies: bool, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn lookup_in(mut db: bsqlite.Database, meta: Metadata, root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let places: Vec<Place> = []
+    let globs = page.globs()
     // One query per column: joined with OR, bsqlite scans the whole table instead of using the indexes.
     for column in ["name", "qualified", "id"] {
         let rows = db.query_params("SELECT id, path, start_byte FROM symbols WHERE $column = ?", [text(name)])?
         for row in 0..rows.len() {
             let place = Place { path: text_cell(rows, row, 1)?, start_byte: int_cell(rows, row, 2)?, id: text_cell(rows, row, 0)? }
-            if !places.contains(place) { places.push(place) }
+            if globs.allow(place.path) && !places.contains(place) { places.push(place) }
         }
     }
     places.sort_by() { (a: Place, b: Place) -> std.Ordering =>
         if a.path != b.path { a.path.cmp(b.path) } else { a.start_byte.cmp(b.start_byte) }
     }
-    symbol_page(mut db, meta, root, [p.id.clone() for p in places], bodies, page)?
+    symbol_page(mut db, meta, root, [p.id.clone() for p in places], body_lines, page)?
 }
 
 @derive(Eq)
 priv struct Place { path: str, start_byte: i64, id: str }
 
 /// The page of definitions out of all the matching `ids`.
-priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Vec<str>, bodies: bool, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Vec<str>, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let total = ids.len()
     let sources = Sources.new(root)
     let symbols: Vec<Hit> = []
@@ -107,7 +141,7 @@ priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Ve
             "SELECT s.id, s.kind, s.signature, s.path, s.start_line, s.end_line, s.start_byte, s.end_byte, f.fingerprint, s.recovered FROM symbols s JOIN files f ON f.path = s.path WHERE s.id = ?",
             [text(ids[at])],
         )?
-        symbols.push(read_hit(rows, bodies, mut sources)?)
+        symbols.push(read_hit(rows, body_lines, mut sources)?)
     }
     SymbolPage {
         revision: meta.revision, total, next_offset: next_offset(page, total),
@@ -117,15 +151,19 @@ priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Ve
 
 /// An empty answer from an old index looks just like a missing symbol, so a miss is worth reading
 /// the repository once to tell them apart.
-priv fn explain_miss(root: str, move page: SymbolPage) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
-    if page.total == 0 { page.outdated_files = .Some(outdated_files(root, page.revision)?) }
+priv fn with_misses(root: str, body: |mut bsqlite.Database, Metadata| -> Result<SymbolPage, bsqlite.Error> from { body }) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let (page, indexed) = with_index<(SymbolPage, Map<str, str>)>(root) { mut db, meta => try {
+        let page = body(mut db, meta)?
+        let indexed = if page.total == 0 { fingerprints(mut db)? } else { Map.new<str, str>() }
+        (page, indexed)
+    } }?
+    if page.total == 0 { page.outdated_files = .Some(outdated_files(root, indexed)) }
     page
 }
 
-/// How many files were added, changed or removed since indexing.
-priv fn outdated_files(root: str, asked: i64) -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
-    let (revision, indexed) = with_index<(i64, Map<str, str>)>(root) { mut db, meta => try fingerprints(mut db, meta) }?
-    if revision != asked { fail Failure { message: "the index was updated meanwhile: try again" } }
+/// How many files were added, changed or removed since `indexed` was read from the index.
+/// ponytail: reads every file, 40 ms for 400 of them; compare sizes and times first if that hurts.
+pub fn outdated_files(root: str, indexed: Map<str, str>) -> u64 needs { std.sys.Env, std.sys.Fs } {
     let sources = Sources.new(root)
     let outdated: u64 = 0
     let present: u64 = 0
@@ -148,11 +186,11 @@ priv fn incomplete_files(mut db: bsqlite.Database, meta: Metadata) -> u64 needs 
     int_cell(rows, 0, 0)?.to_u64() + meta.unread
 }
 
-priv fn fingerprints(mut db: bsqlite.Database, meta: Metadata) -> (i64, Map<str, str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn fingerprints(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT path, fingerprint FROM files")?
     let out = Map.new<str, str>()
     for row in 0..rows.len() { out.insert(text_cell(rows, row, 0)?, text_cell(rows, row, 1)?) }
-    (meta.revision, out)
+    out
 }
 
 /// Definitions whose qualified name contains the letters of `query` in order. Whole names come
@@ -162,17 +200,18 @@ pub fn search_symbols(root: str, query: str, page: Page) -> SymbolPage needs { s
     check_page(page)?
     let needle = query.trim()
     if needle.is_empty() { fail Failure { message: "search needs at least one letter" } }
-    explain_miss(root, with_index<SymbolPage>(root) { mut db, meta => try search_in(mut db, meta, root, needle, page) }?)?
+    with_misses(root) { mut db, meta => try search_in(mut db, meta, root, needle, page) }?
 }
 
 priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    let names = db.query("SELECT id, qualified, name FROM symbols ORDER BY path, start_byte")?
+    let names = db.query("SELECT id, qualified, name, path FROM symbols ORDER BY path, start_byte, id")?
     let matcher = fuzzy.Matcher.new(.Insensitive)
     let needle = std.bytes.of_str(query)
     let ranked: Vec<Ranked> = []
+    let globs = page.globs()
     for row in 0..names.len() {
         let name = std.bytes.of_str(text_cell(names, row, 1)?)
-        if matcher.score_only(needle.view_of(), name.view_of()) is .Some(score) {
+        if matcher.score_only(needle.view_of(), name.view_of()) is .Some(score) && globs.allow(text_cell(names, row, 3)?) {
             let short = text_cell(names, row, 2)?
             let full = text_cell(names, row, 1)?
             let rank = if short == query || full == query { std.i64.MAX }
@@ -188,7 +227,7 @@ priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: st
     }
     let ids: Vec<str> = []
     for r in ranked { ids.push(text_cell(names, r.row, 0)?) }
-    symbol_page(mut db, meta, root, ids, false, page)?
+    symbol_page(mut db, meta, root, ids, .None, page)?
 }
 
 @derive(Copy)
@@ -201,15 +240,15 @@ pub fn map_repository(root: str, page: Page) -> MapPage needs { std.sys.Clock, s
 }
 
 priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, page: Page) -> MapPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    let count = db.query("SELECT count(*) FROM files")?
-    let total = int_cell(count, 0, 0)?.to_u64()
-    let rows = db.query_params(
-        "SELECT path, status, fingerprint FROM files ORDER BY path LIMIT ? OFFSET ?",
-        [int(page.limit.to_i64()), int(page.offset.to_i64())],
-    )?
+    let rows = db.query("SELECT path, status, fingerprint FROM files ORDER BY path")?
+    let globs = page.globs()
+    let matching: Vec<u64> = []
+    for row in 0..rows.len() { if globs.allow(text_cell(rows, row, 0)?) { matching.push(row) } }
+    let total = matching.len()
     let sources = Sources.new(root)
     let files: Vec<FileMap> = []
-    for row in 0..rows.len() {
+    for at in std.num.min(page.offset, total)..std.num.min(page.offset + page.limit, total) {
+        let row = matching[at]
         let path = text_cell(rows, row, 0)?
         let source = sources.state(path, text_cell(rows, row, 2)?)
         let symbols = file_symbols(mut db, path)?
@@ -219,7 +258,10 @@ priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, page: Page) 
             more_symbols: symbols.len() - shown, symbols: symbols.slice(0, shown), path,
         })
     }
-    MapPage { revision: meta.revision, total, next_offset: next_offset(page, total), files }
+    MapPage {
+        revision: meta.revision, total, next_offset: next_offset(page, total),
+        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, files,
+    }
 }
 
 priv fn file_symbols(mut db: bsqlite.Database, path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -240,15 +282,23 @@ priv fn file_imports(mut db: bsqlite.Database, path: str) -> Vec<str> needs { st
     out
 }
 
-priv fn read_hit(rows: bsqlite.RowSet, bodies: bool, mut sources: Sources) -> Hit needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn read_hit(rows: bsqlite.RowSet, body_lines: Option<u64>, mut sources: Sources) -> Hit needs { std.sys.Fs } fails { bsqlite.Error } {
     let path = text_cell(rows, 0, 3)?
     let source = sources.state(path, text_cell(rows, 0, 8)?)
-    let body = if bodies && source == "current" {
-        sources.excerpt(int_cell(rows, 0, 6)?.to_u64(), int_cell(rows, 0, 7)?.to_u64())
-    } else { "" }
+    let body = ""
+    let more_lines: Option<u64> = .None
+    if source == "current" && body_lines is .Some(most) {
+        body = sources.excerpt(int_cell(rows, 0, 6)?.to_u64(), int_cell(rows, 0, 7)?.to_u64())
+        // ponytail: a minified definition is one long line, quoted whole; cap bytes too if it matters.
+        let lines = body.split("\n")
+        if lines.len() > most {
+            more_lines = .Some(lines.len() - most)
+            body = std.text.join(lines.slice(0, most), "\n")
+        }
+    }
     Hit {
         id: text_cell(rows, 0, 0)?, kind: text_cell(rows, 0, 1)?, signature: text_cell(rows, 0, 2)?, path,
-        start_line: int_cell(rows, 0, 4)?, end_line: int_cell(rows, 0, 5)?, source, body,
+        start_line: int_cell(rows, 0, 4)?, end_line: int_cell(rows, 0, 5)?, source, body, more_lines,
         note: if int_cell(rows, 0, 9)? == 1 { RECOVERED_NOTE.clone() } else { "" },
     }
 }

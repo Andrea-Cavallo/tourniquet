@@ -2,7 +2,7 @@ namespace tourniquet
 
 /// Plain-text answers for the terminal. `--json` and MCP use the same values as JSON.
 priv fn index_text(r: IndexReport) -> str {
-    let out = "revision ${r.revision}: ${r.files} files, ${r.symbols} symbols, ${r.imports} imports, ${r.calls} calls (${r.resolved_calls} resolved, ${r.ambiguous_calls} ambiguous); ${r.unsupported} unsupported files skipped\n"
+    let out = "revision ${r.revision}: ${r.files} files, ${r.symbols} symbols, ${r.imports} imports, ${r.calls} calls (${r.resolved_calls} resolved, ${r.ambiguous_calls} ambiguous); ${r.unsupported} unsupported files skipped; ${r.updated} files updated\n"
     for path in r.syntax_errors { out.push("syntax errors, partly indexed: $path\n") }
     for problem in r.failed { out.push("not indexed: $problem\n") }
     out
@@ -10,11 +10,19 @@ priv fn index_text(r: IndexReport) -> str {
 
 priv fn symbols_text(page: SymbolPage) -> str {
     let out = ""
-    for s in page.symbols {
+    let has_body = false
+    for i in 0..page.symbols.len() {
+        let s = page.symbols[i]
+        if i > 0 && has_body { out.push("\n") }
         out.push("${s.id}  ${s.path}:${s.start_line}-${s.end_line}  ${s.kind}  ${s.signature}${source_note(s.source)}\n")
         if !s.note.is_empty() { out.push("  ${s.note}\n") }
-        if !s.body.is_empty() { out.push("${s.body}\n") }
+        if !s.body.is_empty() {
+            out.push("${s.body}\n")
+            has_body = true
+        }
+        if s.more_lines is .Some(more) { out.push("... $more more lines\n") }
     }
+    if has_body { out.push("\n") }
     out.push(footer(page.next_offset, page.symbols.len(), page.total, page.revision))
     out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
     out
@@ -59,7 +67,7 @@ priv fn coverage(incomplete: u64, unsupported: u64, outdated: Option<u64>) -> st
     let out = ""
     if incomplete > 0 { out.push("some may be missing: $incomplete files are only partly indexed or unreadable (`tourniquet index` lists them)\n") }
     if unsupported > 0 { out.push("not searched: $unsupported files that aren't JavaScript\n") }
-    if (outdated ?? 0) > 0 { out.push("some may be missing: ${outdated ?? 0} files changed since indexing: run `tourniquet index`\n") }
+    if (outdated ?? 0) > 0 { out.push("stale index: ${outdated ?? 0} files changed since indexing: run `tourniquet index`\n") }
     out
 }
 
@@ -73,6 +81,7 @@ priv fn map_text(page: MapPage) -> str {
         if f.more_symbols > 0 { out.push("  ... ${f.more_symbols} more\n") }
     }
     out.push(footer(page.next_offset, page.files.len(), page.total, page.revision))
+    out.push(coverage(page.incomplete_files, page.unsupported_files, .None))
     out
 }
 

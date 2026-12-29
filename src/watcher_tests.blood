@@ -1,0 +1,29 @@
+namespace tourniquet
+
+test "the watcher notices changes to sources, and not its own writes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-watch")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "src/a.js", "function a() {}\n")?
+        let watcher = open_watcher(root)?
+        defer watch.Watch.close(move watcher)
+        let indexer = Indexer.new(root)
+        let _ = indexer.update()?
+        put(root, "src/a.js", "function b() {}\n")?
+        put(root, "new/deep/c.js", "function c() {}\n")?
+        assert wait_for_change(mut watcher, 5000)?
+        // The rest of the burst, if it came apart.
+        while wait_for_change(mut watcher, 300)? {}
+        assert indexer.update()?.updated == 2
+        assert lookup_symbol(root, "c", .None, ALL)?.total == 1
+        assert !wait_for_change(mut watcher, 500)?
+        std.sys.Fs.remove(std.path.join(root, "src/a.js"))?
+        assert wait_for_change(mut watcher, 5000)?
+        assert indexer.update()?.updated == 1
+        // Indexed unless an ignore file says otherwise, so it is watched too.
+        while wait_for_change(mut watcher, 300)? {}
+        put(root, "node_modules/p/i.js", "function i() {}\n")?
+        assert wait_for_change(mut watcher, 5000)?
+    }
+}

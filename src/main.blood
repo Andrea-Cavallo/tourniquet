@@ -13,6 +13,8 @@ pub enum Cli {
     },
     /// List files with their imports and definitions.
     Map {
+        @cli.Command(help: "Only files matching this glob, or not matching it after `!`; repeatable", value_name: "GLOB")
+        glob: Vec<str>,
         @cli.Command(help: "Files per page, 1 to 200", default: "20", value_name: "N")
         limit: u64,
         @cli.Command(help: "Files to skip", default: "0", value_name: "N")
@@ -26,6 +28,10 @@ pub enum Cli {
         name: str,
         @cli.Command(help: "Include the source of each definition")
         body: bool,
+        @cli.Command(help: "Lines of source to include per definition, at least 1", default: "200", value_name: "N")
+        max_lines: u64,
+        @cli.Command(help: "Only files matching this glob, or not matching it after `!`; repeatable", value_name: "GLOB")
+        glob: Vec<str>,
         @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
         limit: u64,
         @cli.Command(help: "Results to skip", default: "0", value_name: "N")
@@ -37,6 +43,8 @@ pub enum Cli {
     Search {
         @cli.Command(positional, help: "Letters of the name, in order")
         query: str,
+        @cli.Command(help: "Only files matching this glob, or not matching it after `!`; repeatable", value_name: "GLOB")
+        glob: Vec<str>,
         @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
         limit: u64,
         @cli.Command(help: "Results to skip", default: "0", value_name: "N")
@@ -50,6 +58,8 @@ pub enum Cli {
         target: str,
         @cli.Command(help: "Also list uses that may reach it, without proof")
         possible: bool,
+        @cli.Command(help: "Only files matching this glob, or not matching it after `!`; repeatable", value_name: "GLOB")
+        glob: Vec<str>,
         @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
         limit: u64,
         @cli.Command(help: "Results to skip", default: "0", value_name: "N")
@@ -74,6 +84,8 @@ pub enum Cli {
         target: str,
         @cli.Command(help: "Steps to follow, 1 to 20", default: "3", value_name: "N")
         depth: u64,
+        @cli.Command(help: "Only files matching this glob, or not matching it after `!`; repeatable", value_name: "GLOB")
+        glob: Vec<str>,
         @cli.Command(help: "Results per page, 1 to 200", default: "20", value_name: "N")
         limit: u64,
         @cli.Command(help: "Results to skip", default: "0", value_name: "N")
@@ -81,20 +93,22 @@ pub enum Cli {
         @cli.Command(help: "Print JSON")
         json: bool,
     },
+    /// Keep the index up to date as files change, until stopped with Ctrl+C.
+    Watch,
     /// Serve the same commands over MCP on stdio.
     Mcp,
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try {
-        run(".", std.os.args())?
+        provide { std.os.Libc } { run(".", std.os.args())? }
     } catch {
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tourniquet: can't write to $path"); 2 }
     }
 }
 
 /// Runs one command line on the repository at `root` and returns the exit status.
-pub fn run(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run(root: str, args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
     try {
         match cli.parse_versioned<Cli>("tourniquet", VERSION, args)? {
             .Index { json } => {
@@ -102,20 +116,21 @@ pub fn run(root: str, args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, 
                 print(if json { std.json.encode(report) } else { index_text(report) })?
                 if report.files == 0 { 1 } else { 0 }
             }
-            .Map { limit, offset, json } => {
-                let map = map_repository(root, Page { limit, offset })?
+            .Map { glob, limit, offset, json } => {
+                let map = map_repository(root, Page { limit, offset, glob })?
                 print(if json { std.json.encode(map) } else { map_text(map) })?
                 if map.files.is_empty() { 1 } else { 0 }
             }
-            .Symbol { name, body, limit, offset, json } => print_symbols(lookup_symbol(root, name, body, Page { limit, offset })?, json)?
-            .Search { query, limit, offset, json } => print_symbols(search_symbols(root, query, Page { limit, offset })?, json)?
-            .Callers { target, possible, limit, offset, json } => print_calls(find_callers(root, target, possible, Page { limit, offset })?, target, json)?
+            .Symbol { name, body, max_lines, glob, limit, offset, json } => print_symbols(lookup_symbol(root, name, if body { .Some(max_lines) } else { .None }, Page { limit, offset, glob })?, json)?
+            .Search { query, glob, limit, offset, json } => print_symbols(search_symbols(root, query, Page { limit, offset, glob })?, json)?
+            .Callers { target, possible, glob, limit, offset, json } => print_calls(find_callers(root, target, possible, Page { limit, offset, glob })?, target, json)?
             .Callees { target, limit, offset, json } => print_calls(find_callees(root, target, Page { limit, offset })?, target, json)?
-            .Impact { target, depth, limit, offset, json } => {
-                let impact = find_impact(root, target, depth, Page { limit, offset })?
+            .Impact { target, depth, glob, limit, offset, json } => {
+                let impact = find_impact(root, target, depth, Page { limit, offset, glob })?
                 print(if json { std.json.encode(impact) } else { impact_text(impact, target) })?
                 if impact.affected.is_empty() { 1 } else { 0 }
             }
+            .Watch => { watch_repository(root)?; 0 }
             .Mcp => { serve(root)?; 0 }
         }
     } catch {
@@ -138,5 +153,6 @@ priv fn print_calls(page: CallPage, asked: str, json: bool) -> u8 needs { std.sy
 }
 
 priv fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if !text.is_empty() { std.sys.Stdio.write_out(if text.ends_with("\n") { text } else { "$text\n" })? }
+    // A reader that has enough, like `head`, closes the pipe: that is no error.
+    if !text.is_empty() { let _ = std.sys.Stdio.write_out_or_broken_pipe(if text.ends_with("\n") { text } else { "$text\n" })? }
 }

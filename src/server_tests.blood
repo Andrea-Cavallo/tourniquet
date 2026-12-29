@@ -27,7 +27,7 @@ test "MCP answers match the engine, with only protocol on stdout" {
             assert lines.len() == 9
             assert lines[1].contains("\"symbols\":2")
             let page = Page { limit: DEFAULT_LIMIT, offset: 0 }
-            assert lines[2].contains(std.json.encode(lookup_symbol(root, "area", true, page)?))
+            assert lines[2].contains(std.json.encode(lookup_symbol(root, "area", .Some(DEFAULT_BODY_LINES), page)?))
             assert lines[3].contains(std.json.encode(search_symbols(root, "ara", Page { limit: 3, offset: 0 })?))
             assert lines[4].contains(std.json.encode(map_repository(root, page)?))
             assert lines[5].contains("\"isError\":true")

@@ -1,0 +1,160 @@
+namespace tourniquet
+
+/// Everything the index says, in a fixed order, without the revision.
+priv fn contents(root: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(index_path(root))?
+    defer bsqlite.Database.close(move db)
+    let out: Vec<str> = []
+    for query in [
+        "SELECT * FROM files ORDER BY path", "SELECT * FROM symbols ORDER BY path, start_byte, id",
+        "SELECT * FROM imports ORDER BY path, line, rowid", "SELECT * FROM relations ORDER BY path, start_byte, end_byte, kind, rowid",
+        "SELECT * FROM metadata WHERE key <> 'revision' ORDER BY key",
+    ] {
+        let rows = db.query(query)?
+        for row in 0..rows.len() {
+            let line = ""
+            let column: u64 = 0
+            while rows.cell(row, column) is .Some(cell) {
+                line.push(if cell.as_str() is .Some(s) { s } else if cell.as_i64() is .Some(n) { "$n" } else { "NULL" })
+                line.push(" | ")
+                column = column + 1
+            }
+            out.push(line)
+        }
+    }
+    let check = db.query("PRAGMA integrity_check")?
+    out.push(text_cell(check, 0, 0)?)
+    out
+}
+
+priv fn who(page: CallPage) -> Vec<str> { [c.caller.clone() for c in page.calls] }
+
+/// Updates the index, and fails unless it then equals one built from nothing.
+priv fn update_like_new(root: str, mut indexer: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure, bsqlite.Error, std.sys.IoError } {
+    let report = indexer.update()?
+    let updated = contents(root)?
+    std.sys.Fs.rename(index_path(root), "${index_path(root)}.updated")?
+    let _ = index_repository(root)?
+    let rebuilt = contents(root)?
+    std.sys.Fs.remove(index_path(root))?
+    std.sys.Fs.rename("${index_path(root)}.updated", index_path(root))?
+    assert updated == rebuilt
+    report
+}
+
+test "an updated index equals a rebuilt one, whatever changed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "package.json", r##"{"imports":{"#core":"./core.js"}}"##)?
+        put(root, "core.js", "export function area(w) { return w }\nexport class Shape { size() { return area(1) } }\n")?
+        put(root, "app.js", "import { area, Shape } from './core.js';\nimport { extra } from './extra.js';\nimport * as core from '#core';\nfunction run(x) { area(2); extra(); core.area(3); x.fresh(); return new Shape() }\n")?
+        put(root, "other.js", "function alone() {}\nalone();\n")?
+        let indexer = Indexer.new(root)
+        assert update_like_new(root, mut indexer)?.updated == 4 - 1
+        assert who(find_callers(root, "core.js#area", false, ALL)?) == ["app.js#run", "app.js#run", "core.js#Shape.size"]
+
+        // Nothing changed: nothing is written.
+        let same = update_like_new(root, mut indexer)?
+        assert (same.updated, same.revision) == (0, 1)
+
+        // A changed signature, with every line moved: only that file's rows differ.
+        put(root, "core.js", "// moved\nexport function area(w, h) { return w * h }\nexport class Shape { size() { return area(1) } }\n")?
+        let edited = update_like_new(root, mut indexer)?
+        assert (edited.updated, edited.revision) == (1, 2)
+        assert lookup_symbol(root, "area", .None, ALL)?.symbols[0].signature == "function area(w, h)"
+
+        // A new file gives meaning to calls in a file that didn't change.
+        put(root, "extra.js", "export function extra() {}\n")?
+        assert update_like_new(root, mut indexer)?.updated == 2
+        assert who(find_callers(root, "extra", false, ALL)?) == ["app.js#run"]
+
+        // A renamed definition leaves its callers unresolved.
+        put(root, "core.js", "export function surface(w) { return w }\nexport class Shape { size() { return surface(1) } fresh() {} }\n")?
+        assert update_like_new(root, mut indexer)?.updated == 2
+        assert find_callers(root, "core.js#surface", false, ALL)?.total == 1
+        assert find_callers(root, "area", false, ALL)?.target == .None
+
+        // Imports: changed in the importer, then renamed and deleted underneath it.
+        put(root, "app.js", "import { surface } from './core.js';\nimport { extra } from './extra.js';\nfunction run() { surface(2); extra() }\n")?
+        assert update_like_new(root, mut indexer)?.updated == 1
+        std.sys.Fs.rename(std.path.join(root, "extra.js"), std.path.join(root, "more.js"))?
+        assert update_like_new(root, mut indexer)?.updated == 3
+        assert lookup_symbol(root, "extra", .None, ALL)?.symbols[0].id == "more.js#extra"
+        std.sys.Fs.remove(std.path.join(root, "core.js"))?
+        assert update_like_new(root, mut indexer)?.updated == 2
+        assert find_callers(root, "surface", false, ALL)?.target == .None
+
+        // What isn't JavaScript counts too: aliases, ignore files, unsupported files.
+        put(root, "app.js", "import { extra } from '#core';\nextra();\n")?
+        let _ = update_like_new(root, mut indexer)?
+        put(root, "package.json", r##"{"imports":{"#core":"./more.js"}}"##)?
+        assert update_like_new(root, mut indexer)?.updated == 1
+        assert who(find_callers(root, "extra", false, ALL)?) == ["app.js"]
+        put(root, ".ignore", "other.js\n")?
+        assert update_like_new(root, mut indexer)?.updated == 1
+        put(root, "notes.md", "")?
+        let unsupported = update_like_new(root, mut indexer)?
+        assert unsupported.updated == 0
+        assert lookup_symbol(root, "nothing", .None, ALL)?.unsupported_files == 2
+
+        // Syntax errors and files too large come and go.
+        put(root, "more.js", "export function extra() {}\nlet = = ;\n")?
+        assert update_like_new(root, mut indexer)?.syntax_errors == ["more.js"]
+        put(root, "more.js", "//${"x".repeat(MAX_FILE_BYTES)}")?
+        assert update_like_new(root, mut indexer)?.failed.len() == 1
+        put(root, "more.js", "export function extra() {}\n")?
+        assert update_like_new(root, mut indexer)?.failed.is_empty()
+    }
+}
+
+test "a second process updates what the first one left" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\n")?
+        put(root, "b.js", "function b() {}\n")?
+        let first = Indexer.new(root)
+        assert first.update()?.updated == 2
+        put(root, "a.js", "function changed() {}\n")?
+        let second = Indexer.new(root)
+        assert update_like_new(root, mut second)?.updated == 1
+        // What the first one remembers is older than the index by now.
+        put(root, "b.js", "function b2() {}\n")?
+        assert update_like_new(root, mut first)?.updated == 1
+        assert lookup_symbol(root, "changed", .None, ALL)?.total == 1
+    }
+}
+
+test "callers and impact say when files changed, even if they found something" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\nfunction b() { a() }\n")?
+        let _ = index_repository(root)?
+        assert find_callers(root, "a", false, ALL)?.outdated_files == .Some(0)
+        put(root, "c.js", "import { a } from './a.js';\na();\n")?
+        let callers = find_callers(root, "a", false, ALL)?
+        assert (callers.total, callers.outdated_files) == (1, .Some(1))
+        assert find_impact(root, "a", 2, ALL)?.outdated_files == .Some(1)
+    }
+}
+
+test "only an index this process checked is opened without checking it again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\n")?
+        let indexer = Indexer.new(root)
+        assert indexer.access() == .Write
+        let _ = indexer.update()?
+        assert indexer.access() == .WriteAgain
+        put(root, "a.js", "function other() {}\n")?
+        let _ = index_repository(root)?
+        assert indexer.access() == .Write
+    }
+}

@@ -1,0 +1,56 @@
+namespace tourniquet
+
+/// How long a burst of changes, like a checkout, is gathered before updating.
+priv const GATHER_MS: u64 = 100
+
+/// Updates without waiting for a change, in case one went unnoticed.
+priv const RECONCILE_MS: u64 = 60000
+
+/// After an update failed, for instance because the index was busy.
+priv const RETRY_MS: u64 = 2000
+
+/// Keeps the index of `root` up to date until the process is stopped. That can happen at any point:
+/// every update is one transaction, and starting again begins with a full comparison.
+pub fn watch_repository(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    // Watching starts first, so nothing that changes during the first update is missed.
+    let watcher = open_watcher(root)?
+    defer watch.Watch.close(move watcher)
+    let indexer = Indexer.new(root)
+    let shown: i64 = -1
+    while true {
+        let wait = RECONCILE_MS
+        try {
+            let report = indexer.update()?
+            // Whoever was reading has gone, and with them the reason to go on.
+            if report.revision != shown && !std.sys.Stdio.write_out_or_broken_pipe(index_text(report))? { return }
+            shown = report.revision
+        } catch {
+            Failure { message } => { std.sys.Stdio.eprintln("tourniquet: $message"); wait = RETRY_MS }
+            _ => ?
+        }
+        let _ = wait_for_change(mut watcher, wait)?
+    }
+}
+
+pub fn open_watcher(root: str) -> watch.Watch needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let config = watch.Config.new()
+    config.coalesce_ms = GATHER_MS
+    // Writing the index must not count as a change. Other ignored files only cost a needless
+    // look, and guessing which they are could miss some that count.
+    config.ignore = [".git", INDEX_DIR.clone()]
+    let watcher = watch.Watch.open(move config)?
+    if watcher.attach(root) is .None {
+        watch.Watch.close(move watcher)
+        fail Failure { message: "can't watch this folder for changes" }
+    }
+    watcher
+}
+
+/// Whether something changed within `wait_ms`. What changed doesn't matter, nor if some events were
+/// lost: an update compares every file.
+pub fn wait_for_change(mut watcher: watch.Watch, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let seen = watcher.next_batch(mut events, wait_ms)?
+    watcher.take_overflow(mut lost) + seen > 0
+}

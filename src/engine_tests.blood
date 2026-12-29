@@ -42,7 +42,7 @@ test "indexing covers the repository and reports what it skipped" {
         assert map.files[2].status == "too_large"
         assert map.files[2].source == "not_indexed"
         // `ts` is defined in a language that isn't indexed, and the miss says so.
-        assert lookup_symbol(root, "ts", false, ALL)?.unsupported_files == 2
+        assert lookup_symbol(root, "ts", .None, ALL)?.unsupported_files == 2
         assert map.files[3].status == "syntax_errors"
     }
 }
@@ -55,15 +55,15 @@ test "queries survive reopening, and reindexing drops deleted files" {
         put(root, "a.js", "function same() {}\n")?
         put(root, "b.js", "class B { same() {} }\n")?
         let _ = index_repository(root)?
-        let first = lookup_symbol(root, "same", false, ALL)?
+        let first = lookup_symbol(root, "same", .None, ALL)?
         assert ids(first.symbols.view_of()) == ["a.js#same", "b.js#B.same"]
-        assert lookup_symbol(root, "same", false, ALL)? == first
-        assert ids(lookup_symbol(root, "b.js#B.same", false, ALL)?.symbols.view_of()) == ["b.js#B.same"]
-        assert ids(lookup_symbol(root, "B.same", false, ALL)?.symbols.view_of()) == ["b.js#B.same"]
-        assert lookup_symbol(root, "missing", false, ALL)?.symbols.is_empty()
+        assert lookup_symbol(root, "same", .None, ALL)? == first
+        assert ids(lookup_symbol(root, "b.js#B.same", .None, ALL)?.symbols.view_of()) == ["b.js#B.same"]
+        assert ids(lookup_symbol(root, "B.same", .None, ALL)?.symbols.view_of()) == ["b.js#B.same"]
+        assert lookup_symbol(root, "missing", .None, ALL)?.symbols.is_empty()
         std.sys.Fs.remove(std.path.join(root, "a.js"))?
         assert index_repository(root)?.revision == 2
-        let after = lookup_symbol(root, "same", false, ALL)?
+        let after = lookup_symbol(root, "same", .None, ALL)?
         assert after.revision == 2
         assert ids(after.symbols.view_of()) == ["b.js#B.same"]
     }
@@ -76,13 +76,13 @@ test "bodies match the source, and changed files are flagged instead of quoted" 
         let root = dir.path().clone()
         put(root, "a.js", "// è\nfunction area(w) {\n  return `à${"$$"}{w}`;\n}\n")?
         let _ = index_repository(root)?
-        let hit = lookup_symbol(root, "area", true, ALL)?.symbols[0].clone()
+        let hit = lookup_symbol(root, "area", .Some(DEFAULT_BODY_LINES), ALL)?.symbols[0].clone()
         assert hit.source == "current"
         assert hit.body == "function area(w) {\n  return `à${"$$"}{w}`;\n}"
         assert (hit.start_line, hit.end_line) == (2, 4)
-        assert lookup_symbol(root, "area", false, ALL)?.symbols[0].body == ""
+        assert lookup_symbol(root, "area", .None, ALL)?.symbols[0].body == ""
         put(root, "a.js", "// moved\n\nfunction area(w) { return w }\n")?
-        let changed = lookup_symbol(root, "area", true, ALL)?.symbols[0].clone()
+        let changed = lookup_symbol(root, "area", .Some(DEFAULT_BODY_LINES), ALL)?.symbols[0].clone()
         assert changed.source == "changed"
         assert changed.body == ""
         assert map_repository(root, ALL)?.files[0].source == "changed"
@@ -99,18 +99,18 @@ test "results are paginated and limits are checked" {
         put(root, "a.js", "function f() {}\nfunction f(a) {}\nfunction f(a, b) {}\n")?
         put(root, "b.js", "")?
         let _ = index_repository(root)?
-        let first = lookup_symbol(root, "f", false, Page { limit: 2, offset: 0 })?
+        let first = lookup_symbol(root, "f", .None, Page { limit: 2, offset: 0 })?
         assert first.total == 3
         assert first.next_offset == .Some(2)
         assert ids(first.symbols.view_of()) == ["a.js#f", "a.js#f~2"]
-        let last = lookup_symbol(root, "f", false, Page { limit: 2, offset: 2 })?
+        let last = lookup_symbol(root, "f", .None, Page { limit: 2, offset: 2 })?
         assert ids(last.symbols.view_of()) == ["a.js#f~3"]
         assert last.next_offset == .None
         assert search_symbols(root, "f", Page { limit: 1, offset: 1 })?.symbols.len() == 1
         assert map_repository(root, Page { limit: 1, offset: 0 })?.next_offset == .Some(1)
-        assert lookup_symbol(root, "f", false, Page { limit: 2, offset: 9 })?.symbols.is_empty()
+        assert lookup_symbol(root, "f", .None, Page { limit: 2, offset: 9 })?.symbols.is_empty()
         for limit in [0u64, MAX_LIMIT + 1] {
-            assert (try lookup_symbol(root, "f", false, Page { limit, offset: 0 })).is_err()
+            assert (try lookup_symbol(root, "f", .None, Page { limit, offset: 0 })).is_err()
         }
     }
 }
@@ -143,15 +143,15 @@ test "an index from another version is refused by queries and rebuilt by index" 
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
         put(root, "a.js", "function f() {}\n")?
-        assert (try lookup_symbol(root, "f", false, ALL)).is_err()
+        assert (try lookup_symbol(root, "f", .None, ALL)).is_err()
         std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
         make_old_index(root)?
-        match try lookup_symbol(root, "f", false, ALL) {
+        match try lookup_symbol(root, "f", .None, ALL) {
             .Ok(_) => assert false
             .Err(e) => assert e.message.contains("tourniquet index")
         }
         let _ = index_repository(root)?
-        assert lookup_symbol(root, "f", false, ALL)?.total == 1
+        assert lookup_symbol(root, "f", .None, ALL)?.total == 1
     }
 }
 
@@ -164,9 +164,9 @@ test "a miss says when the analysis was incomplete" {
         put(root, "b.js", "class Lost {\n  m() { let = = ; }\n}\n")?
         let _ = index_repository(root)?
         // The parser restarts after an error, where it can mistake a comment for code.
-        assert lookup_symbol(root, "afterError", false, ALL)?.symbols[0].note == RECOVERED_NOTE
-        assert lookup_symbol(root, "ok", false, ALL)?.symbols[0].note == ""
-        let miss = lookup_symbol(root, "Lost", false, ALL)?
+        assert lookup_symbol(root, "afterError", .None, ALL)?.symbols[0].note == RECOVERED_NOTE
+        assert lookup_symbol(root, "ok", .None, ALL)?.symbols[0].note == ""
+        let miss = lookup_symbol(root, "Lost", .None, ALL)?
         assert miss.total == 0
         assert miss.incomplete_files == 2
         assert miss.outdated_files == .Some(0)
@@ -186,9 +186,9 @@ test "a miss says when the sources changed since indexing" {
         put(root, "a.js", "function after() {}\n")?
         put(root, "new.js", "function fresh() {}\n")?
         std.sys.Fs.remove(std.path.join(root, "gone.js"))?
-        assert lookup_symbol(root, "after", false, ALL)?.outdated_files == .Some(3)
+        assert lookup_symbol(root, "after", .None, ALL)?.outdated_files == .Some(3)
         assert search_symbols(root, "fresh", ALL)?.outdated_files == .Some(3)
-        let hit = lookup_symbol(root, "before", false, ALL)?
+        let hit = lookup_symbol(root, "before", .None, ALL)?
         assert hit.symbols[0].source == "changed"
         assert hit.outdated_files == .None
     }
@@ -207,7 +207,7 @@ test "one file is indexed once, under its name on disk, whatever its case" {
         assert map_repository(root, ALL)?.files[0].imports == [if same_file { "lib.js" } else { "./Lib (unresolved)" }]
         std.sys.Fs.rename(std.path.join(root, "a.js"), std.path.join(root, "A.js"))?
         let _ = index_repository(root)?
-        assert ids(lookup_symbol(root, "f", false, ALL)?.symbols.view_of()) == ["A.js#f"]
+        assert ids(lookup_symbol(root, "f", .None, ALL)?.symbols.view_of()) == ["A.js#f"]
     }
 }
 
@@ -221,7 +221,7 @@ test "opening waits for a writer before giving up" {
         defer bsqlite.Database.close(move writer)
         let _ = writer.exec("CREATE TABLE t (x)")?
         let started = std.sys.Clock.now()
-        match try open_index(path, false, std.time.millis(60)) {
+        match try open_index(path, .Read, std.time.millis(60)) {
             .Ok(db) => { bsqlite.Database.close(move db); assert false }
             .Err(e) => assert e == bsqlite.Error.Busy
         }

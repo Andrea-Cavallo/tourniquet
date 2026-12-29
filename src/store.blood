@@ -3,8 +3,8 @@ namespace tourniquet
 pub const INDEX_DIR: str = ".tourniquet"
 
 /// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
-/// `index` rebuilds them.
-pub const SCHEMA_VERSION: str = "5"
+/// `index` starts again from nothing.
+pub const SCHEMA_VERSION: str = "6"
 
 /// How long to wait for another process that is using the index.
 priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)
@@ -23,7 +23,8 @@ CREATE TABLE files (
     path TEXT PRIMARY KEY,
     language TEXT NOT NULL,
     status TEXT NOT NULL,
-    fingerprint TEXT NOT NULL
+    fingerprint TEXT NOT NULL,
+    digest TEXT NOT NULL
 );
 CREATE TABLE symbols (
     id TEXT PRIMARY KEY,
@@ -69,6 +70,7 @@ CREATE INDEX symbols_qualified ON symbols (qualified);
 CREATE INDEX symbols_path ON symbols (path, start_byte);
 CREATE INDEX imports_path ON imports (path);
 CREATE INDEX imports_target ON imports (target);
+CREATE INDEX relations_path ON relations (path);
 CREATE INDEX relations_caller ON relations (caller);
 CREATE INDEX relations_callee ON relations (callee);
 CREATE INDEX relations_target ON relations (target);
@@ -76,13 +78,23 @@ CREATE INDEX relations_target ON relations (target);
 
 pub fn index_path(root: str) -> str { std.path.join(std.path.join(root, INDEX_DIR), "index.db") }
 
+/// Opening to write checks the whole database first, which takes longer than most updates and keeps
+/// readers out meanwhile. `WriteAgain` skips that: only for a process that already did it, because an
+/// index can come with a repository someone else made.
+@derive(Copy, Eq)
+pub enum Access { Read, Write, WriteAgain }
+
 /// Opens the index, waiting up to `timeout` for another process to finish with it. SQLite's own busy
 /// timeout can't do this: on Windows opening is what fails while someone writes.
-pub fn open_index(path: str, writable: bool, timeout: std.time.Duration) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+pub fn open_index(path: str, access: Access, timeout: std.time.Duration) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let limit = std.sys.Clock.now() + timeout.ns.to_u64()
     while true {
         try {
-            return if writable { bsqlite.Database.open_rw(path)? } else { bsqlite.Database.open(path)? }
+            return match access {
+                .Read => bsqlite.Database.open(path)?
+                .Write => bsqlite.Database.open_rw(path)?
+                .WriteAgain => bsqlite.Database.open_rw_trusted(path)?
+            }
         } catch {
             bsqlite.Error.Busy => if std.sys.Clock.now() >= limit { fail bsqlite.Error.Busy }
             _ => ?
@@ -95,41 +107,117 @@ pub fn open_index(path: str, writable: bool, timeout: std.time.Duration) -> bsql
 @derive(Copy)
 pub struct Saved {
     pub revision: i64
+    pub updated: u64
     pub resolved_calls: u64
     pub ambiguous_calls: u64
 }
 
-/// Replaces the whole index in one transaction and returns its new revision. The connection
-/// closes on return: on Windows a writer locks out every reader until then.
-pub fn save_index(root: str, move files: Vec<IndexedFile>, found: Discovery) -> Saved needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+/// The rows of one file, in every table but `files`.
+priv struct Rows { symbols: Vec<bsqlite.OwnedVal>, imports: Vec<bsqlite.OwnedVal>, relations: Vec<bsqlite.OwnedVal>, digest: str }
+
+/// Past this many files, writing everything again beats replacing rows, if they are most of them.
+priv const MANY_FILES: u64 = 100
+
+/// What separates the index from what was just found.
+priv struct Changes {
+    old: Option<Metadata>
+    now: Metadata
+    /// Numbers of the files to write, and paths of those that are gone.
+    changed: Vec<u64>
+    gone: Vec<str>
+}
+
+/// Makes the index say what `linker` found, in one transaction, writing only the files whose rows
+/// differ. The connection closes on return: on Windows a writer locks out every reader until then.
+/// `access` is `.WriteAgain` if this process wrote the index last.
+pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -> Saved needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
-    let linker = Linker.new(root, move files)
     // Everything slow comes before the database is open, and with it locked.
-    let relations = [linker.relations(at) for at in 0..linker.files.len()]
-    let db = open_index(index_path(root), true, LOCK_TIMEOUT)?
+    let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
+    let rows = [file_rows(linker, at, mut count) for at in 0..linker.files.len()]
+    let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
+    let revision = unchanged_revision(root, linker, rows.view_of(), now)?
+    let updated: u64 = 0
+    if revision is .None {
+        let db = open_index(index_path(root), access, LOCK_TIMEOUT)?
+        defer bsqlite.Database.close(move db)
+        let (written, files) = db.transaction_immediate() { mut tx => write_changes(mut tx, linker, rows.view_of(), now)? }?
+        revision = .Some(written)
+        updated = files
+    }
+    Saved { revision: revision ?? 0, updated, resolved_calls: count.resolved, ambiguous_calls: count.ambiguous }
+}
+
+/// The revision of an index that already says all this.
+priv fn unchanged_revision(root: str, linker: Linker, rows: [Rows], now: Metadata) -> Option<i64> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if !std.sys.Fs.exists(index_path(root))? { return .None }
+    let db = open_index(index_path(root), .Read, LOCK_TIMEOUT)?
     defer bsqlite.Database.close(move db)
-    db.transaction_immediate() { mut tx =>
-        let revision = (match stored_metadata(mut tx)? { .Some(m) => m.revision, .None => 0 }) + 1
+    let _ = db.exec("BEGIN")?
+    let c = compare(mut db, linker, rows, now)?
+    let .Some(old) = c.old else { return .None }
+    if c.changed.is_empty() && c.gone.is_empty() && c.now == old { .Some(old.revision) } else { .None }
+}
+
+priv fn compare(mut db: bsqlite.Database, linker: Linker, rows: [Rows], now: Metadata) -> Changes needs { std.sys.Fs } fails { bsqlite.Error } {
+    let old = stored_metadata(mut db)?
+    let stored = if old is .None { Map.new<str, str>() } else { stored_digests(mut db)? }
+    let changed: Vec<u64> = []
+    for at in 0..rows.len {
+        let path = linker.files[at].path
+        if (stored.lookup(path) ?? "") != rows[at].digest { changed.push(at) }
+        let _ = stored.remove(path)
+    }
+    let revision: i64 = if old is .Some(m) { m.revision } else { 0 }
+    Changes { old, now: Metadata { revision, ..now }, changed, gone: [path.clone() for path in stored.keys()] }
+}
+
+/// Returns the new revision and how many files it touched.
+priv fn write_changes(mut tx: bsqlite.Database, linker: Linker, rows: [Rows], found: Metadata) -> (i64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let c = compare(mut tx, linker, rows, found)?
+    let changed = c.changed
+    let updated = changed.len() + c.gone.len()
+    let now = Metadata { revision: c.now.revision + 1, ..found }
+    let anew = c.old is .None || (updated > MANY_FILES && updated * 2 > rows.len)
+    if anew {
         let _ = tx.exec(SCHEMA)?
-        let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
-        let into = Batches {
-            files: Batch.new("files", 4), symbols: Batch.new("symbols", 12), imports: Batch.new("imports", 6), relations: Batch.new("relations", 11),
-        }
-        for at in 0..linker.files.len() { insert_file(mut tx, linker, at, relations[at].view_of(), mut into, mut count)? }
-        into.files.flush(mut tx)?
-        into.symbols.flush(mut tx)?
-        into.imports.flush(mut tx)?
-        into.relations.flush(mut tx)?
-        let _ = tx.exec(INDEXES)?
-        for entry in [
-            ("schema", SCHEMA_VERSION.clone()), ("revision", "$revision"),
-            ("parser.javascript", PARSER_VERSION.clone()), ("config", "max_file_bytes=$MAX_FILE_BYTES"),
-            ("unsupported", "${found.unsupported}"), ("unread", "${found.errors.len()}"), ("computed_calls", "${count.computed}"),
-        ] {
-            let _ = tx.exec_params("INSERT INTO metadata VALUES (?, ?)", [text(entry.0), text(entry.1)])?
-        }
-        Saved { revision, resolved_calls: count.resolved, ambiguous_calls: count.ambiguous }
-    }?
+        changed = [at for at in 0..rows.len]
+    } else {
+        for at in changed { delete_file(mut tx, linker.files[at].path)? }
+        for path in c.gone { delete_file(mut tx, path)? }
+    }
+    let into = [Batch.new("files", 5), Batch.new("symbols", 12), Batch.new("imports", 6), Batch.new("relations", 11)]
+    for at in changed {
+        let f = linker.files[at]
+        into[0].add(mut tx, [text(f.path), text("javascript"), text(f.status), text(f.fingerprint), text(rows[at].digest)])?
+        into[1].add(mut tx, rows[at].symbols.view_of())?
+        into[2].add(mut tx, rows[at].imports.view_of())?
+        into[3].add(mut tx, rows[at].relations.view_of())?
+    }
+    for at in 0..into.len() { into[at].flush(mut tx)? }
+    if anew { let _ = tx.exec(INDEXES)? }
+    let _ = tx.exec("DELETE FROM metadata")?
+    for (key, value) in [
+        ("schema", SCHEMA_VERSION.clone()), ("revision", "${now.revision}"),
+        ("parser.javascript", PARSER_VERSION.clone()), ("config", "max_file_bytes=$MAX_FILE_BYTES"),
+        ("unsupported", "${now.unsupported}"), ("unread", "${now.unread}"), ("computed_calls", "${now.computed_calls}"),
+    ] {
+        let _ = tx.exec_params("INSERT INTO metadata VALUES (?, ?)", [text(key), text(value)])?
+    }
+    (now.revision, updated)
+}
+
+priv fn stored_digests(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT path, digest FROM files")?
+    let out = Map.new<str, str>()
+    for row in 0..rows.len() { out.insert(text_cell(rows, row, 0)?, text_cell(rows, row, 1)?) }
+    out
+}
+
+priv fn delete_file(mut tx: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for table in ["files", "symbols", "imports", "relations"] {
+        let _ = tx.exec_params("DELETE FROM $table WHERE path = ?", [text(path)])?
+    }
 }
 
 @derive(Copy)
@@ -143,9 +231,12 @@ priv const MAX_VALUES: u64 = 990
 
 priv fn Batch.new(table: str, columns: u64) -> Batch { Batch { table: table.clone(), columns, values: [] } }
 
-priv fn Batch.add(mut b: Batch, mut tx: bsqlite.Database, row: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if b.values.len() + b.columns > MAX_VALUES { b.flush(mut tx)? }
-    for value in row { b.values.push(value.clone()) }
+/// Adds the values of any number of whole rows.
+priv fn Batch.add(mut b: Batch, mut tx: bsqlite.Database, rows: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for at in 0..rows.len {
+        if at % b.columns == 0 && b.values.len() + b.columns > MAX_VALUES { b.flush(mut tx)? }
+        b.values.push(rows[at].clone())
+    }
 }
 
 priv fn Batch.flush(mut b: Batch, mut tx: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -156,27 +247,25 @@ priv fn Batch.flush(mut b: Batch, mut tx: bsqlite.Database) needs { std.sys.Fs }
     b.values = []
 }
 
-priv struct Batches { files: Batch, symbols: Batch, imports: Batch, relations: Batch }
-
-priv fn insert_file(mut tx: bsqlite.Database, linker: Linker, at: u64, relations: [Relation], mut into: Batches, mut count: CallCount) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn file_rows(linker: Linker, at: u64, mut count: CallCount) -> Rows {
     let f = linker.files[at]
-    into.files.add(mut tx, [text(f.path), text("javascript"), text(f.status), text(f.fingerprint)])?
+    let rows = Rows { symbols: [], imports: [], relations: [], digest: "" }
     for s in f.facts.symbols {
-        into.symbols.add(mut tx, [
+        rows.symbols.append_move([
             text(s.id), text(s.name), text(s.qualified), text(s.kind), text(s.signature), text(s.path),
             int(if s.nested { 1 } else { 0 }), int(if s.recovered { 1 } else { 0 }), int(s.start_line), int(s.end_line), int(s.start_byte), int(s.end_byte),
-        ])?
+        ])
     }
     for i in f.facts.imports {
         let to = linker.import_target(at, i.source)
-        into.imports.add(mut tx, [text(f.path), text(i.kind), text(i.source), int(i.line), text(to.status), text(to.target)])?
+        rows.imports.append_move([text(f.path), text(i.kind), text(i.source), int(i.line), text(to.status), text(to.target)])
     }
     let last: i64 = -1
-    for r in relations {
-        into.relations.add(mut tx, [
+    for r in linker.relations(at) {
+        rows.relations.append_move([
             text(f.path), text(r.site.caller), text(r.site.callee), text(r.site.receiver), int(r.site.line), int(r.site.start_byte),
             int(r.site.end_byte), text(r.kind), text(r.status), text(r.method), if r.target.is_empty() { .Null } else { text(r.target) },
-        ])?
+        ])
         if r.kind != "call" { continue }
         if r.status == "resolved" { count.resolved = count.resolved + 1 }
         if r.method == "computed" { count.computed = count.computed + 1 }
@@ -184,10 +273,30 @@ priv fn insert_file(mut tx: bsqlite.Database, linker: Linker, at: u64, relations
         if r.status == "ambiguous" && r.site.callee_end != last { count.ambiguous = count.ambiguous + 1 }
         last = r.site.callee_end
     }
+    rows.digest = digest(f, rows)
+    rows
+}
+
+/// Changes whenever anything the index says about the file does.
+priv fn digest(f: IndexedFile, rows: Rows) -> str {
+    let all = std.bytes.Bytes.new()
+    all.push_str("${f.status} ${f.fingerprint}")
+    for table in [rows.symbols.view_of(), rows.imports.view_of(), rows.relations.view_of()] {
+        all.push_byte(1)
+        for value in table {
+            // Lengths keep `ab` + `c` apart from `a` + `bc`.
+            match value {
+                .Text(s) => { all.push_u64_le(s.len()); all.push_bytes(s) }
+                .Int(n) => { all.push_i64(n); all.push_byte(',') }
+                _ => all.push_byte(0)
+            }
+        }
+    }
+    fingerprint(all.view_of())
 }
 
 /// What the last indexing run left on record.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Metadata {
     pub revision: i64
     pub unsupported: u64
@@ -204,7 +313,9 @@ priv fn stored_metadata(mut db: bsqlite.Database) -> Option<Metadata> needs { st
     let rows = db.query("SELECT key, value FROM metadata")?
     let values = Map.new<str, str>()
     for row in 0..rows.len() { values.insert(text_cell(rows, row, 0)?, text_cell(rows, row, 1)?) }
-    if (values.lookup("schema") ?? "") != SCHEMA_VERSION { return .None }
+    let made_by = ["schema", "parser.javascript", "config"]
+    let expected = [SCHEMA_VERSION.clone(), PARSER_VERSION.clone(), "max_file_bytes=$MAX_FILE_BYTES"]
+    for at in 0..made_by.len() { if (values.lookup(made_by[at]) ?? "") != expected[at] { return .None } }
     .Some(Metadata {
         revision: std.num.parse_i64(values.lookup("revision") ?? "") ?? 0
         unsupported: std.num.parse_u64(values.lookup("unsupported") ?? "") ?? 0
@@ -216,13 +327,13 @@ priv fn stored_metadata(mut db: bsqlite.Database) -> Option<Metadata> needs { st
 /// Runs `body` on one snapshot of the index.
 pub fn with_index<T>(
     root: str,
-    body: |mut bsqlite.Database, Metadata| -> Result<T, bsqlite.Error> from { body },
+    body: |mut bsqlite.Database, Metadata| -> Result<T, bsqlite.Error> from {},
 ) -> T needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
     try {
         if !std.sys.Fs.exists(index_path(root))? {
             fail Failure { message: "no index here: run `tourniquet index` first" }
         }
-        let db = open_index(index_path(root), false, LOCK_TIMEOUT)?
+        let db = open_index(index_path(root), .Read, LOCK_TIMEOUT)?
         defer bsqlite.Database.close(move db)
         let _ = db.exec("BEGIN")?
         let .Some(metadata) = stored_metadata(mut db)? else {

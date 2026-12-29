@@ -42,6 +42,7 @@ pub struct CallPage {
     pub computed_calls: u64
     pub incomplete_files: u64
     pub unsupported_files: u64
+    /// Files added, changed or removed since indexing: uses in them may be missing here.
     @std.Json(omit_empty)
     pub outdated_files: Option<u64>
     pub calls: Vec<Call>
@@ -81,6 +82,7 @@ pub struct ImpactPage {
     pub computed_calls: u64
     pub incomplete_files: u64
     pub unsupported_files: u64
+    /// Files added, changed or removed since indexing: uses in them may be missing here.
     @std.Json(omit_empty)
     pub outdated_files: Option<u64>
     pub affected: Vec<Affected>
@@ -96,41 +98,41 @@ priv fn Target.id(t: Target) -> Option<str> { if t.ids.is_empty() { .None } else
 /// Who uses a symbol, or who imports a file. `possible` adds the calls that only may.
 pub fn find_callers(root: str, target: str, possible: bool, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     check_page(page)?
-    let asked = one_target(root, target)?
-    let answer = with_index<CallPage>(root) { mut db, meta => try callers_in(mut db, meta, root, asked, possible, page) }?
-    explain_no_calls(root, move answer)?
+    let (answer, outdated) = about<CallPage>(root, target) { mut db, meta, asked => try callers_in(mut db, meta, root, asked, possible, page) }?
+    answer.outdated_files = .Some(outdated)
+    answer
 }
 
 /// What a symbol, or a file's top-level code, calls and uses.
 pub fn find_callees(root: str, target: str, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     check_page(page)?
-    let asked = one_target(root, target)?
-    let answer = with_index<CallPage>(root) { mut db, meta => try callees_in(mut db, meta, root, asked, page) }?
-    explain_no_calls(root, move answer)?
+    let (answer, outdated) = about<CallPage>(root, target) { mut db, meta, asked => try callees_in(mut db, meta, root, asked, page) }?
+    answer.outdated_files = .Some(outdated)
+    answer
 }
 
 /// Everything that reaches a symbol or a file through calls, references and imports, nearest first.
 pub fn find_impact(root: str, target: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     check_page(page)?
     if depth == 0 || depth > MAX_DEPTH { fail Failure { message: "depth must be between 1 and $MAX_DEPTH" } }
-    let asked = one_target(root, target)?
-    let answer = with_index<ImpactPage>(root) { mut db, meta => try impact_in(mut db, meta, root, asked, depth, page) }?
-    if answer.total == 0 { answer.outdated_files = .Some(outdated_files(root, answer.revision)?) }
+    let (answer, outdated) = about<ImpactPage>(root, target) { mut db, meta, asked => try impact_in(mut db, meta, root, asked, depth, page) }?
+    answer.outdated_files = .Some(outdated)
     answer
 }
 
-priv fn explain_no_calls(root: str, move page: CallPage) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
-    if page.total == 0 { page.outdated_files = .Some(outdated_files(root, page.revision)?) }
-    page
-}
-
-priv fn one_target(root: str, name: str) -> Target needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
-    let target = with_index<Target>(root) { mut db, _ => try target_in(mut db, name) }?
-    if target.ids.len() > 1 {
-        let shown = std.text.join(target.ids.slice(0, std.num.min(target.ids.len(), DEFAULT_LIMIT)), ", ")
-        fail Failure { message: "${target.ids.len()} symbols are called $name: use an identifier: $shown" }
+/// Answers a question about the one thing called `name`, on one snapshot of the index, and counts the
+/// files that changed since: any of them could hold a use that the answer misses.
+priv fn about<T>(root: str, name: str, body: |mut bsqlite.Database, Metadata, Target| -> Result<T, bsqlite.Error> from {}) -> (T, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let (found, answer, indexed) = with_index<(Target, Option<T>, Map<str, str>)>(root) { mut db, meta => try {
+        let target = target_in(mut db, name)?
+        let answer: Option<T> = if target.ids.len() > 1 { .None } else { .Some(body(mut db, meta, target)?) }
+        (target, answer, fingerprints(mut db)?)
+    } }?
+    let .Some(answer) = answer else {
+        let shown = std.text.join(found.ids.slice(0, std.num.min(found.ids.len(), DEFAULT_LIMIT)), ", ")
+        fail Failure { message: "${found.ids.len()} symbols are called $name: use an identifier: $shown" }
     }
-    target
+    (answer, outdated_files(root, indexed))
 }
 
 priv fn target_in(mut db: bsqlite.Database, name: str) -> Target needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -184,7 +186,7 @@ priv fn read_sites(rows: bsqlite.RowSet) -> Vec<Site> fails { bsqlite.Error } {
 priv fn uses_of(mut db: bsqlite.Database, id: str, is_file: bool) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = if is_file {
         db.query_params(
-            "SELECT i.path, i.source, '', i.path, i.line, 'import', i.status, i.kind, i.target, f.fingerprint FROM imports i JOIN files f ON f.path = i.path WHERE i.target = ? ORDER BY i.path, i.line",
+            "SELECT i.path, i.source, '', i.path, i.line, 'import', i.status, i.kind, i.target, f.fingerprint FROM imports i JOIN files f ON f.path = i.path WHERE i.target = ? ORDER BY i.path, i.line, i.rowid",
             [text(id)],
         )?
     } else {
@@ -218,6 +220,9 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
         let _ = ids.insert(target.ids[0].clone())
         maybe = possible_uses(mut db, target.name, ids)?
     }
+    let globs = page.globs()
+    sites.retain() { s => globs.allow(s.call.path) }
+    maybe.retain() { s => globs.allow(s.call.path) }
     let count = maybe.len()
     if possible { for s in maybe { sites.push(s.clone()) } }
     let answer = call_page(mut db, meta, root, target, move sites, page)?
@@ -289,8 +294,10 @@ priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
         }
         next = next + 1
     }
-    answer.possible = count_possible(mut db, reached.view_of(), seen)?
-    let order: Vec<u64> = [at for at in starts..reached.len()]
+    // Applied last: a path to a wanted file can go through others.
+    let globs = page.globs()
+    answer.possible = count_possible(mut db, reached.view_of(), seen, globs)?
+    let order: Vec<u64> = [at for at in starts..reached.len() if globs.allow(reached[at].file)]
     order.sort_by() { (a: u64, b: u64) -> std.Ordering =>
         if reached[a].depth != reached[b].depth { reached[a].depth.cmp(reached[b].depth) } else { reached[a].id.cmp(reached[b].id) }
     }
@@ -351,12 +358,12 @@ priv fn path_to(reached: [Reached], at: u64) -> str {
     out
 }
 
-priv fn count_possible(mut db: bsqlite.Database, reached: [Reached], ids: Set<str>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn count_possible(mut db: bsqlite.Database, reached: [Reached], ids: Set<str>, globs: Globs) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let counted: Set<str> = Set.new<str>()
     let total: u64 = 0
     for r in reached {
         if r.name.is_empty() || !counted.insert(r.name.clone()) { continue }
-        total = total + possible_uses(mut db, r.name, ids)?.len()
+        for site in possible_uses(mut db, r.name, ids)? { if globs.allow(site.call.path) { total = total + 1 } }
     }
     total
 }

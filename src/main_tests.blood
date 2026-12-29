@@ -1,7 +1,7 @@
 namespace tourniquet
 
 test "the CLI prints text or JSON and keeps its exit codes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -23,7 +23,7 @@ test "the CLI prints text or JSON and keeps its exit codes" {
 }
 
 test "text answers warn about incomplete files even when something was found" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -44,7 +44,7 @@ test "text answers warn about incomplete files even when something was found" {
 }
 
 test "the CLI explains callers, callees and impact" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -71,6 +71,93 @@ test "the CLI explains callers, callees and impact" {
             assert std.sys.Stdio.Capture.stdout_text()?.contains("no symbol or file called nope")
             assert run(root, ["callers", "use"])? == 1
             assert run(root, ["impact", "area", "--depth", "0"])? == 2
+        }
+    }
+}
+
+test "globs narrow answers like `rg -g` does" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "src/a.js", "export function area() {}\n")?
+        put(root, "test/a.js", "import { area } from '../src/a.js';\nfunction same(x) { area(); x.area() }\n")?
+        put(root, "lib/b.js", "import { area } from '../src/a.js';\nfunction same() { area() }\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            let seen: u64 = 0
+            let cases: Vec<(Vec<str>, str, str)> = [
+                (["map", "--glob", "src/**"], "1 of 1", "lib/b.js"),
+                (["symbol", "same", "--glob", "!test/**"], "lib/b.js#same", "test/a.js"),
+                (["search", "same", "--glob", "test/**", "--glob", "lib/**"], "2 of 2", "src/a.js"),
+                (["callers", "area", "--glob", "!lib/**"], "test/a.js#same", "lib/b.js"),
+                (["impact", "area", "--glob", "lib/**"], "1 of 1", "calls test/a.js"),
+                (["map", "--glob", "!test"], "2 of 2", "test/a.js"),
+                (["map", "--glob", "!test/", "--glob", "!/lib/"], "1 of 1", "lib/b.js"),
+                (["impact", "area", "--glob", "src/**", "--glob", "lib/**"], "1 of 1", "not proven"),
+            ]
+            for (args, wanted, unwanted) in cases {
+                assert run(root, args)? == 0
+                let all = std.sys.Stdio.Capture.stdout_text()?
+                let answer = all[seen..all.len()].clone()
+                seen = all.len()
+                if !answer.contains(wanted) || answer.contains(unwanted) { assert "${std.text.join(args, " ")}: $answer" == "" }
+            }
+            assert run(root, ["symbol", "same", "--glob", "none/**"])? == 1
+        }
+    }
+}
+
+test "long bodies are cut, and the cut is declared" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function long() {\n  one();\n  two();\n}\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            assert run(root, ["symbol", "long", "--body", "--max-lines", "2"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("function long() {\n  one();\n... 2 more lines\n")
+            assert run(root, ["symbol", "long", "--body", "--max-lines", "2", "--json"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"body\":\"function long() {\\n  one();\",\"more_lines\":2")
+            assert run(root, ["symbol", "long", "--body", "--max-lines", "4", "--json"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("two();\\n}\"}")
+            assert run(root, ["symbol", "long", "--body", "--max-lines", "0"])? == 2
+        }
+    }
+}
+
+test "map reports coverage warnings and symbol --body separates blocks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-render")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function dup() { return 1 }\n")?
+        put(root, "b.js", "function dup() { return 2 }\n")?
+        put(root, "c.js", "class Broken {\n  bad() { let = = ; }\n}\n")?
+        put(root, "d.ts", "export const x = 1\n")?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            let seen = std.sys.Stdio.Capture.stdout_text()?.len()
+            assert run(root, ["map"])? == 0
+            let all1 = std.sys.Stdio.Capture.stdout_text()?
+            let map_out = all1[seen..all1.len()].clone()
+            seen = all1.len()
+            assert map_out.contains("some may be missing: 1 files")
+            assert map_out.contains("not searched: 1 files")
+
+            assert run(root, ["symbol", "dup", "--body"])? == 0
+            let all2 = std.sys.Stdio.Capture.stdout_text()?
+            let sym_out = all2[seen..all2.len()].clone()
+            seen = all2.len()
+            assert sym_out.contains("return 1 }\n\nb.js#dup")
+            assert sym_out.contains("return 2 }\n\n2 of 2")
+
+            put(root, "a.js", "function renamed() { return 1 }\n")?
+            assert run(root, ["symbol", "renamed"])? == 1
+            let all3 = std.sys.Stdio.Capture.stdout_text()?
+            let stale_out = all3[seen..all3.len()].clone()
+            assert stale_out.contains("stale index: 1 files changed since indexing")
         }
     }
 }

@@ -12,6 +12,9 @@ pub const MAX_FILE_BYTES: u64 = 4194304
 pub struct IndexReport {
     pub revision: i64
     pub files: u64
+    /// Files whose part of the index changed, removed ones included. With none, and nothing else new,
+    /// the revision stays the same.
+    pub updated: u64
     pub symbols: u64
     pub imports: u64
     pub calls: u64
@@ -26,7 +29,7 @@ pub struct IndexReport {
     pub failed: Vec<str>
 }
 
-/// What the index stores about one file. `facts` is empty unless `status` is `ok` or `syntax_errors`.
+/// What was found out about one file. `facts` is empty unless `status` is `ok` or `syntax_errors`.
 pub struct IndexedFile {
     pub path: str
     pub status: str
@@ -34,19 +37,55 @@ pub struct IndexedFile {
     pub facts: FileFacts
 }
 
-/// Rebuilds the index of the repository at `root` in one transaction.
-/// ponytail: every run parses every file; Phase 3 skips files whose fingerprint is unchanged.
+/// Brings the index of the repository at `root` up to date.
 pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+    let indexer = Indexer.new(root)
+    indexer.update()?
+}
+
+/// Keeps what it parsed, so that later updates parse only the files that changed.
+pub struct Indexer {
+    priv root: str
+    priv files: Vec<IndexedFile>
+    /// The index as this process last wrote it.
+    priv written: Option<str>
+}
+
+pub fn Indexer.new(root: str) -> Indexer { Indexer { root: root.clone(), files: [], written: .None } }
+
+/// An index that changed since this process wrote it could come from anywhere: it is checked again.
+pub fn Indexer.access(x: Indexer) -> Access needs { std.sys.Fs } {
+    if x.written is .Some(_) && index_stamp(x.root) == x.written { .WriteAgain } else { .Write }
+}
+
+/// Changes when the index file is written or replaced. `None` when it can't be read.
+priv fn index_stamp(root: str) -> Option<str> needs { std.sys.Fs } {
     try {
-        let found = discover(root)
+        let found = std.sys.Fs.stat(index_path(root))?
+        .Some("${found.len} ${found.modified} ${found.inode}")
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Brings the index up to date, in one transaction. Names are resolved again in every file, because
+/// a change in one can give another meaning to the calls of all the others; it is parsing and writing
+/// that take time.
+/// ponytail: a new process parses everything; share the work among threads if big repositories make
+/// that slow.
+pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+    try {
+        let found = discover(x.root)
         let extractor = Extractor.new()?
+        let known = Map.new<str, u64>()
+        for at in 0..x.files.len() { known.insert(x.files[at].path.clone(), at) }
         let report = IndexReport {
-            revision: 0, files: 0, symbols: 0, imports: 0, calls: 0, resolved_calls: 0, ambiguous_calls: 0,
+            revision: 0, files: 0, updated: 0, symbols: 0, imports: 0, calls: 0, resolved_calls: 0, ambiguous_calls: 0,
             unsupported: found.unsupported, syntax_errors: [], failed: found.errors.clone(),
         }
         let files: Vec<IndexedFile> = []
         for path in found.paths {
-            let file = index_one(root, path, mut extractor)
+            let file = x.read_file(path, known.lookup(path), mut extractor)
             match file.status {
                 "too_large" => report.failed.push("$path: larger than $MAX_FILE_BYTES bytes")
                 "unreadable" => report.failed.push("$path: can't be read")
@@ -60,8 +99,12 @@ pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys
             }
             files.push(move file)
         }
-        let saved = save_index(root, move files, found)?
+        let linker = Linker.new(x.root, move files)
+        let saved = save_index(x.root, linker, found, x.access())?
+        x.files = linker.files
+        if saved.updated > 0 { x.written = index_stamp(x.root) }
         report.revision = saved.revision
+        report.updated = saved.updated
         report.resolved_calls = saved.resolved_calls
         report.ambiguous_calls = saved.ambiguous_calls
         report
@@ -72,8 +115,9 @@ pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys
     }
 }
 
-priv fn index_one(root: str, path: str, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
-    let full = std.path.join(root, path)
+/// `known` is where the last update left this file.
+priv fn Indexer.read_file(x: Indexer, path: str, known: Option<u64>, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
+    let full = std.path.join(x.root, path)
     let source = try {
         if std.sys.Fs.stat(full)?.len > MAX_FILE_BYTES {
             return IndexedFile { path: path.clone(), status: "too_large", fingerprint: "", facts: FileFacts.none() }
@@ -82,9 +126,11 @@ priv fn index_one(root: str, path: str, mut extractor: Extractor) -> IndexedFile
     } catch {
         std.sys.IoError { .. } => return IndexedFile { path: path.clone(), status: "unreadable", fingerprint: "", facts: FileFacts.none() }
     }
+    let print = fingerprint(source.view_of())
+    if known is .Some(at) && x.files[at].fingerprint == print { return x.files[at].clone() }
     let facts = extractor.extract(path, source.view_of())
     let status = if facts.syntax_errors { "syntax_errors" } else { "ok" }
-    IndexedFile { path: path.clone(), status, fingerprint: fingerprint(source.view_of()), facts }
+    IndexedFile { path: path.clone(), status, fingerprint: print, facts }
 }
 
 pub fn fingerprint(source: [u8]) -> str {
