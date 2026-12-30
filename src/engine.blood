@@ -50,6 +50,8 @@ pub struct Indexer {
     priv found: Discovery
     /// One, once needed: making it takes longer than parsing a file.
     priv extractors: Vec<Extractor>
+    /// The content of `found.configs`, in short.
+    priv configs: Vec<str>
     /// The index as this process last wrote it.
     priv written: Option<str>
     /// `refresh` found changes that are not on disk, or that it could not put in memory.
@@ -59,8 +61,8 @@ pub struct Indexer {
 
 pub fn Indexer.new(root: str) -> Indexer {
     Indexer {
-        root: root.clone(), linker: Linker.unlinked([]), found: Discovery { paths: [], unsupported: 0, errors: [] },
-        extractors: [], written: .None, unsaved: false, unput: false,
+        root: root.clone(), linker: Linker.unlinked([]), found: Discovery { paths: [], unsupported: 0, configs: [], errors: [] },
+        extractors: [], configs: [], written: .None, unsaved: false, unput: false,
     }
 }
 
@@ -85,7 +87,7 @@ priv fn index_stamp(root: str) -> Option<str> needs { std.sys.Fs } {
 pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     try {
         let _ = x.scan()?
-        x.linker.link(x.root)
+        x.linker.link(x.root, x.found.configs)
         let saved = save_index(x.root, x.linker, x.found, x.access())?
         if saved.updated > 0 { x.written = index_stamp(x.root) }
         x.unsaved = false
@@ -99,12 +101,11 @@ pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.
 
 /// Makes the index in `db`, which only this process uses, follow the files. It costs a fraction of
 /// `update`, which copies the index and waits for the disk. `revision` is for a `db` still empty.
-/// ponytail: a change in `package.json` alone isn't noticed until some JavaScript file changes too.
 pub fn Indexer.refresh(mut x: Indexer, mut db: bsqlite.Database, revision: Option<i64>) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     try {
         if x.scan()? { x.unsaved = true; x.unput = true }
         if !x.unput && revision is .None { return }
-        x.linker.link(x.root)
+        x.linker.link(x.root, x.found.configs)
         put_index(mut db, x.linker, x.found, revision)?
         x.unput = false
     } catch {
@@ -172,8 +173,15 @@ priv fn Indexer.scan(mut x: Indexer) -> bool needs { std.sys.Env, std.sys.Fs, st
         x.linker = Linker.unlinked(move files)
         changed = true
     }
+    let configs = [config_print(x.root, path) for path in found.configs]
+    changed = changed || configs != x.configs
+    x.configs = move configs
     x.found = move found
     changed
+}
+
+priv fn config_print(root: str, path: str) -> str needs { std.sys.Fs } {
+    try { "$path ${fingerprint(std.sys.Fs.read(std.path.join(root, path))?.view_of())}" } catch { std.sys.IoError { .. } => path.clone() }
 }
 
 /// Reads and parses files, in the order given.

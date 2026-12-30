@@ -7,48 +7,122 @@ pub struct Resolution {
     pub target: str
 }
 
+priv const EXACT: [str; 1] = [""]
+
 priv const SUFFIXES: [str; 9] = ["", ".js", ".jsx", ".mjs", ".cjs", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"]
 
 /// The indexed paths, also findable without regard to case.
 pub struct KnownFiles {
     priv exact: Set<str>
     priv folded: Map<str, str>
+    /// Paths of the `package.json` and other files that say where names lead.
+    priv configs: Set<str>
     /// The nearest package above each folder, once looked up.
     priv packages: Map<str, Package>
+    /// The nearest `tsconfig.json` or `jsconfig.json` above each folder, once looked up.
+    priv aliases: Map<str, Vec<Alias>>
+    /// The aliases in `PROJECT_FILE`.
+    priv project: Vec<Alias>
 }
 
 /// What a `package.json` says about names used inside its own package.
-priv struct Package { folder: str, name: str, imports: Option<std.json.Value> }
+priv struct Package { folder: str, name: str, imports: Option<std.json.Value>, exports: Option<std.json.Value> }
 
-pub fn KnownFiles.new(files: [IndexedFile]) -> KnownFiles {
-    let known = KnownFiles { exact: Set.new<str>(), folded: Map.new<str, str>(), packages: Map.new<str, Package>() }
+/// `pattern` can have one `*`, whose text replaces the `*` of each target. Targets are tried in order,
+/// relative to `folder`.
+priv struct Alias {
+    pattern: str
+    targets: Vec<str>
+    folder: str
+}
+
+/// Written by the user, or by an agent that read a bundler's configuration:
+/// `{"resolver":{"aliases":{"@/*":"./src/*"}}}`, relative to the root.
+pub const PROJECT_FILE: str = ".tourniquet.json"
+
+/// Whether the file can say where imports lead.
+pub fn is_config(path: str) -> bool {
+    let name = std.path.file_name_in(.Posix, path) ?? ""
+    name == "package.json" || ((name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json"))
+}
+
+pub fn KnownFiles.new(root: str, files: [IndexedFile], configs: Vec<str>) -> KnownFiles needs { std.sys.Fs } {
+    let known = KnownFiles {
+        exact: Set.new<str>(), folded: Map.new<str, str>(), configs: Set.new<str>(), packages: Map.new<str, Package>(),
+        aliases: Map.new<str, Vec<Alias>>(), project: [],
+    }
     for f in files {
         let _ = known.exact.insert(f.path.clone())
         known.folded.insert(std.text.lower(f.path), f.path.clone())
     }
+    for path in configs { let _ = known.configs.insert(path.clone()) }
+    if known.configs.contains(PROJECT_FILE) && read_config(root, PROJECT_FILE) is .Some(json) && member_value(json, "resolver") is .Some(resolver) {
+        for a in alias_list(member_value(resolver, "aliases"), "") {
+            known.project.push(a.clone())
+            // Bundlers let `"@": "./src"` stand for `@/...` too.
+            if !a.pattern.contains("*") { known.project.push(Alias { pattern: below(a.pattern), targets: [below(t) for t in a.targets], folder: "" }) }
+        }
+    }
     known
 }
 
-/// Follows relative imports the way Node and bundlers do, and `#` aliases through `package.json`.
-/// Other names are external, aliases from a bundler config included.
-pub fn resolve_import(root: str, importer: str, source: str, mut known: KnownFiles) -> Resolution needs { std.sys.Fs } {
-    if !(source == "." || source == ".." || source.starts_with("./") || source.starts_with("../")) {
-        let package = known.package_of(root, std.path.parent(importer) ?? "")
-        if source.starts_with("#") {
-            if package.alias(source) is .Some(target) { return known.find(root, package.folder, target) }
-        } else if package.name.is_empty() || !(source == package.name || source.starts_with("${package.name}/")) {
-            return Resolution { status: "external", target: "" }
+priv fn below(path: str) -> str { if path.ends_with("/") { "$path*" } else { "$path/*" } }
+
+/// Follows relative imports the way bundlers do, and the names a package gives to itself the way Node
+/// does. `required` tells `require` from `import`, for which a package can have different files.
+/// Then come the aliases of `PROJECT_FILE`, `tsconfig.json` and `jsconfig.json`. Every other name is
+/// external, aliases from a bundler's own configuration included.
+pub fn resolve_import(root: str, importer: str, source: str, required: bool, mut known: KnownFiles) -> Resolution needs { std.sys.Fs } {
+    let folder = std.path.parent(importer) ?? ""
+    if source == "." || source == ".." || source.starts_with("./") || source.starts_with("../") { return known.find(root, folder, source, SUFFIXES) }
+    if known.follow_alias(root, known.project, source) is .Some(found) { return found }
+    let package = known.package_of(root, folder)
+    if source.starts_with("#") {
+        match package.imported(source, required) {
+            .Path(path) => return known.find(root, package.folder, path, EXACT)
+            .Bare(name) => return known.find_package(root, package, name, required) ?? Resolution.external()
+            .Undefined => ()
+            .Null | .Invalid | .Stop => return Resolution.none()
         }
-        // ponytail: a package importing itself by name goes through `exports`, which isn't read.
-        return Resolution { status: "unresolved", target: "" }
+    } else if known.find_package(root, package, source, required) is .Some(found) { return found }
+    if known.follow_alias(root, known.aliases_of(root, folder), source) is .Some(found) { return found }
+    if source.starts_with("#") || package.owns(source) { Resolution.none() } else { Resolution.external() }
+}
+
+priv fn Resolution.none() -> Resolution { Resolution { status: "unresolved", target: "" } }
+
+priv fn Resolution.external() -> Resolution { Resolution { status: "external", target: "" } }
+
+/// Node's own modules win over a package of the same name.
+priv const BUILTINS: str = " assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib assert/strict dns/promises fs/promises inspector/promises path/posix path/win32 readline/promises stream/consumers stream/promises stream/web timers/promises util/types "
+
+/// A package that imports itself by name, which needs `exports`. `None` for any other name.
+priv fn KnownFiles.find_package(known: KnownFiles, root: str, package: Package, source: str, required: bool) -> Option<Resolution> needs { std.sys.Fs } {
+    if BUILTINS.contains(" $source ") { return .Some(Resolution.external()) }
+    if !package.owns(source) || package.exports is .None { return .None }
+    .Some(match package.exported(".${source[package.name.len()..source.len()]}", required) {
+        .Path(path) => known.find(root, package.folder, path, EXACT)
+        .Bare(_) | .Undefined | .Null | .Invalid | .Stop => Resolution.none()
+    })
+}
+
+/// `None` when no alias matches.
+priv fn KnownFiles.follow_alias(known: KnownFiles, root: str, aliases: Vec<Alias>, source: str) -> Option<Resolution> needs { std.sys.Fs } {
+    let .Some((at, star)) = best_pattern([a.pattern.clone() for a in aliases], source) else { return .None }
+    let local = false
+    for target in aliases[at].targets {
+        let found = known.find(root, aliases[at].folder, target.replace("*", star), SUFFIXES)
+        if found.status == "resolved" { return .Some(found) }
+        local = local || !target.contains("node_modules")
     }
-    known.find(root, std.path.parent(importer) ?? "", source)
+    // `"*"` is asked about every name, those of packages too.
+    if local && aliases[at].pattern != "*" { .Some(Resolution.none()) } else { .None }
 }
 
 /// The indexed file that `path`, relative to `folder`, names.
-priv fn KnownFiles.find(known: KnownFiles, root: str, folder: str, path: str) -> Resolution needs { std.sys.Fs } {
+priv fn KnownFiles.find(known: KnownFiles, root: str, folder: str, path: str, suffixes: [str]) -> Resolution needs { std.sys.Fs } {
     let base = std.path.normalize(if folder.is_empty() { path.clone() } else { "$folder/$path" }).replace("\\", "/")
-    for suffix in SUFFIXES {
+    for suffix in suffixes {
         let target = if base == "." { suffix.replace("/", "") } else { "$base$suffix" }
         if known.exact.contains(target) { return Resolution { status: "resolved", target } }
         // Only the filesystem knows whether another case names the same file.
@@ -61,50 +135,225 @@ priv fn KnownFiles.find(known: KnownFiles, root: str, folder: str, path: str) ->
 
 priv fn KnownFiles.package_of(mut known: KnownFiles, root: str, folder: str) -> Package needs { std.sys.Fs } {
     if known.packages.lookup(folder) is .Some(package) { return package }
-    let package = match read_package(root, folder) {
-        .Some(package) => package
-        .None => if folder.is_empty() { Package { folder: "", name: "", imports: .None } }
-            else { known.package_of(root, std.path.parent(folder) ?? "") }
-    }
+    let path = path_in(folder, "package.json")
+    let package = Package { folder: folder.clone(), name: "", imports: .None, exports: .None }
+    if known.configs.contains(path) {
+        // One that can't be read says nothing, and still ends the search.
+        if read_config(root, path) is .Some(json) {
+            if member_value(json, "name") is .Some(name) { package.name = name.as_str() ?? "" }
+            package.imports = member_value(json, "imports")
+            package.exports = member_value(json, "exports")
+        }
+    } else if !folder.is_empty() { package = known.package_of(root, std.path.parent(folder) ?? "") }
     known.packages.insert(folder.clone(), package.clone())
     package
 }
 
-/// `None` when the folder has no `package.json`; one that can't be read says nothing.
-priv fn read_package(root: str, folder: str) -> Option<Package> needs { std.sys.Fs } {
-    let path = std.path.join(std.path.join(root, folder), "package.json")
-    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+priv fn KnownFiles.aliases_of(mut known: KnownFiles, root: str, folder: str) -> Vec<Alias> needs { std.sys.Fs } {
+    if known.aliases.lookup(folder) is .Some(aliases) { return aliases }
+    let config = [name.clone() for name in [path_in(folder, "tsconfig.json"), path_in(folder, "jsconfig.json")] if known.configs.contains(name)]
+    let aliases = if !config.is_empty() { path_aliases(root, config[0]) }
+        else if folder.is_empty() { [] }
+        else { known.aliases_of(root, std.path.parent(folder) ?? "") }
+    known.aliases.insert(folder.clone(), aliases.clone())
+    aliases
+}
+
+priv fn path_in(folder: str, name: str) -> str {
+    std.path.normalize(if folder.is_empty() { name.clone() } else { "$folder/$name" }).replace("\\", "/")
+}
+
+/// The JSON at `path`, comments and trailing commas allowed. `None` when it can't be read.
+priv fn read_config(root: str, path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
     try {
-        let json = std.json.Value.parse_bytes(std.sys.Fs.read(path)?.view_of())?
-        let name = match (try json.get("name")).ok() { .Some(value) => value.as_str() ?? "", .None => "" }
-        .Some(Package { folder: folder.clone(), name, imports: (try json.get("imports")).ok() })
+        let text = plain_json(std.sys.Fs.read(std.path.join(root, path))?.view_of())
+        .Some(std.json.Value.parse_bytes(text.view_of())?)
     } catch {
-        std.json.Bad { .. } | std.sys.IoError { .. } => .Some(Package { folder: folder.clone(), name: "", imports: .None })
+        std.json.Bad { .. } | std.sys.IoError { .. } => .None
     }
 }
 
-/// The path an alias stands for. The longest matching `#prefix/*` wins, as in Node.
-/// ponytail: patterns with text after the `*` aren't followed.
-priv fn Package.alias(p: Package, source: str) -> Option<str> {
-    let .Some(imports) = p.imports else { return .None }
-    if (try imports.get(source)).ok() is .Some(value) { return first_target(value) }
-    for cut in 1..source.len() {
-        let end = source.len() - cut
-        if !source.is_char_boundary(end) { continue }
-        if (try imports.get("${source[0..end]}*")).ok() is .Some(value) {
-            let .Some(target) = first_target(value) else { return .None }
-            return .Some(target.replace("*", source[end..source.len()]))
+/// Whether `PROJECT_FILE`, if there is one, can be read.
+pub fn has_bad_project_file(root: str) -> bool needs { std.sys.Fs } { read_config(root, PROJECT_FILE) is .None }
+
+/// Blanks what `tsconfig.json` allows and JSON doesn't: comments, and commas before a closing bracket.
+priv fn plain_json(source: [u8]) -> Vec<u8> {
+    let out = source.to_vec()
+    if source.len >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF { for i in 0..3 { out[i] = 32 } }
+    let at: u64 = 0
+    let comma: Option<u64> = .None
+    while at < source.len {
+        let b = source[at]
+        if b == 34 {
+            at = at + 1
+            while at < source.len && source[at] != 34 { at = at + if source[at] == 92 { 2 } else { 1 } }
+            comma = .None
+        } else if b == 47 && at + 1 < source.len && (source[at + 1] == 47 || source[at + 1] == 42) {
+            let block = source[at + 1] == 42
+            let end = at + 2
+            while end < source.len && (if block { end < at + 3 || source[end] != 47 || source[end - 1] != 42 } else { source[end] != 10 }) { end = end + 1 }
+            for i in at..std.num.min(end + 1, source.len) { out[i] = 32 }
+            at = end
+        } else if b == 44 { comma = .Some(at) }
+        else if b == 93 || b == 125 { if comma is .Some(last) { out[last] = 32 }; comma = .None }
+        else if b > 32 { comma = .None }
+        at = at + 1
+    }
+    out
+}
+
+/// `None` when it is missing or null.
+priv fn member_value(json: std.json.Value, name: str) -> Option<std.json.Value> {
+    match (try json.get(name)).ok() { .Some(value) => if value.is_null() { .None } else { .Some(value) }, .None => .None }
+}
+
+/// The keys of an object, in order.
+priv fn keys_of(value: std.json.Value) -> Vec<str> {
+    match value { .Object { keys, .. } => [keys.get(at).clone() for at in 0..keys.len()], _ => [] }
+}
+
+/// The strings of an array, or the one string.
+priv fn strings_of(value: std.json.Value) -> Vec<str> {
+    if value.as_str() is .Some(one) { return [one] }
+    let out: Vec<str> = []
+    if value.is_array() {
+        for at in 0..value.len() { if (try value.at(at)).ok() is .Some(item) && item.as_str() is .Some(text) { out.push(text) } }
+    }
+    out
+}
+
+priv fn alias_list(found: Option<std.json.Value>, folder: str) -> Vec<Alias> {
+    let out: Vec<Alias> = []
+    let .Some(json) = found else { return out }
+    for pattern in keys_of(json) {
+        let .Some(value) = member_value(json, pattern) else { continue }
+        out.push(Alias { pattern: pattern.clone(), targets: strings_of(value), folder: folder.clone() })
+    }
+    out
+}
+
+/// The `paths` that apply to a `tsconfig.json`, its own or inherited.
+/// ponytail: `extends` naming a package, `references` and `baseUrl` without `paths` aren't followed.
+priv fn path_aliases(root: str, config: str) -> Vec<Alias> needs { std.sys.Fs } {
+    let paths: Option<std.json.Value> = .None
+    let folder = ""
+    let base: Option<str> = .None
+    let left: Vec<str> = [config.clone()]
+    let read: Set<str> = Set.new<str>()
+    // What a file says wins over the ones it extends, and a later one over an earlier one.
+    while (try left.pop()).ok() is .Some(path) {
+        if !read.insert(path.clone()) { continue }
+        let .Some(json) = read_config(root, path) else { continue }
+        let here = std.path.parent(path) ?? ""
+        if member_value(json, "compilerOptions") is .Some(options) {
+            if base is .None && member_value(options, "baseUrl") is .Some(url) && url.as_str() is .Some(url) { base = .Some(path_in(here, url)) }
+            if paths is .None && member_value(options, "paths") is .Some(own) { paths = .Some(own); folder = here.clone() }
+        }
+        if member_value(json, "extends") is .Some(parents) {
+            for parent in strings_of(parents) {
+                if parent.starts_with("./") || parent.starts_with("../") { left.push(path_in(here, if parent.ends_with(".json") { parent } else { "$parent.json" })) }
+            }
         }
     }
-    .None
+    alias_list(paths, base ?? folder)
 }
 
-/// A target can depend on conditions: what runs matters here, not the types.
-priv fn first_target(value: std.json.Value) -> Option<str> {
-    if value.as_str() is .Some(path) { return .Some(path) }
-    if !value.is_object() { return .None }
-    for condition in ["default", "import", "node", "require", "browser"] {
-        if (try value.get(condition)).ok() is .Some(inner) && first_target(inner) is .Some(path) { return .Some(path) }
+/// What a `package.json` target comes to. `Undefined` lets the next condition try, `Null` forbids the
+/// name, `Invalid` lets only the next of a list try, and `Stop` is an error whatever follows.
+priv enum Lead { Path(str), Bare(str), Undefined, Null, Invalid, Stop }
+
+priv fn Package.owns(p: Package, source: str) -> bool { !p.name.is_empty() && (source == p.name || source.starts_with("${p.name}/")) }
+
+/// What `#name` stands for. `Undefined` when the package doesn't say.
+priv fn Package.imported(p: Package, source: str, required: bool) -> Lead {
+    let .Some(imports) = p.imports else { return .Undefined }
+    if source == "#" || source.ends_with("/") { return .Stop }
+    mapped(imports, source, true, required) ?? .Undefined
+}
+
+/// What the package offers under `.` or `./sub/path`.
+priv fn Package.exported(p: Package, subpath: str, required: bool) -> Lead {
+    let .Some(exports) = p.exports else { return .Undefined }
+    let keys = keys_of(exports)
+    let paths = [k.clone() for k in keys if k.starts_with(".")]
+    if !paths.is_empty() && paths.len() != keys.len() { return .Stop }
+    // One target, or conditions, for the package itself.
+    if paths.is_empty() && !(exports.is_object() && keys.is_empty()) {
+        return if subpath == "." { package_target(exports, .None, false, required) } else { .Undefined }
     }
-    .None
+    // Node no longer reads such a key as a folder, but a pattern can still match.
+    if subpath.ends_with("/") && keys.contains(subpath) { return .Undefined }
+    mapped(exports, subpath, false, required) ?? .Undefined
+}
+
+/// The target of the key that fits best. A key that fits and leads nowhere hides the others.
+priv fn mapped(map: std.json.Value, name: str, internal: bool, required: bool) -> Option<Lead> {
+    if name.contains("*") { return .None }
+    let keys = keys_of(map)
+    let (at, star) = best_pattern(keys, name)?
+    let value = (try map.get(keys[at])).ok()?
+    .Some(match package_target(value, if keys[at].contains("*") { .Some(star) } else { .None }, internal, required) { .Undefined => .Null, target => target })
+}
+
+/// Which pattern fits `name` best, and what its `*` stands for. The same name wins, then the one with
+/// most text before the `*`, then the longest.
+priv fn best_pattern(patterns: Vec<str>, name: str) -> Option<(u64, str)> {
+    let best: Option<(u64, str)> = .None
+    let most: (u64, u64) = (0, 0)
+    for at in 0..patterns.len() {
+        let pattern = patterns[at]
+        let .Some(star) = (try pattern.find("*")).ok() else {
+            if pattern == name { return .Some((at, "")) }
+            continue
+        }
+        let after = pattern[star + 1..pattern.len()]
+        if after.contains("*") || name.len() < pattern.len() || !name.starts_with(pattern[0..star]) || !name.ends_with(after) { continue }
+        if best is .Some(_) && (star, pattern.len()) <= most { continue }
+        most = (star, pattern.len())
+        best = .Some((at, name[star..name.len() - after.len()].clone()))
+    }
+    best
+}
+
+/// Follows conditions and lists down to a path, in the order written, as Node does.
+priv fn package_target(value: std.json.Value, star: Option<str>, internal: bool, required: bool) -> Lead {
+    if value.as_str() is .Some(text) {
+        let whole = if star is .Some(filled) { text.replace("*", filled) } else { text.clone() }
+        if !text.starts_with("./") {
+            // Only `imports` can lead to another package.
+            if !internal || text.starts_with("/") || text.starts_with("../") || text.contains(":") { return .Invalid }
+            return .Bare(whole)
+        }
+        if leaves_package(text[2..text.len()]) { return .Invalid }
+        // Node reads targets as URLs, where these mean something else.
+        if leaves_package(star ?? "") || whole.contains("%") || whole.contains("?") || whole.contains("#") { return .Stop }
+        return .Path(whole)
+    }
+    if value.is_null() { return .Null }
+    if value.is_array() {
+        let last: Lead = if value.len() == 0 { .Null } else { .Undefined }
+        for at in 0..value.len() {
+            let .Some(item) = (try value.at(at)).ok() else { continue }
+            match package_target(item, star, internal, required) {
+                .Undefined => ()
+                .Null => last = .Null
+                .Invalid => last = .Invalid
+                found => return found
+            }
+        }
+        return last
+    }
+    if !value.is_object() { return .Invalid }
+    let keys = keys_of(value)
+    if keys.any({ key => !key.is_empty() && std.bytes.of_str(key).view_of().all({ b => std.text.is_ascii_digit(b) }) }) { return .Stop }
+    for key in keys {
+        if !(key is "default" | "node" | "node-addons" | "module-sync") && key != (if required { "require" } else { "import" }) { continue }
+        let .Some(inner) = (try value.get(key)).ok() else { continue }
+        match package_target(inner, star, internal, required) { .Undefined => (), found => return found }
+    }
+    .Undefined
+}
+
+priv fn leaves_package(path: str) -> bool {
+    std.text.split(path.replace("\\", "/"), "/").any({ part => part is "." | ".." || std.text.lower(part) == "node_modules" })
 }

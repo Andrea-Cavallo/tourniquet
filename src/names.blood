@@ -40,6 +40,8 @@ pub struct Binding {
     /// for the whole module.
     pub source: str
     pub imported: str
+    /// Imported with `require`.
+    pub required: bool
 }
 
 /// A name read at `start`. With an `owner`, the use is `owner.name`.
@@ -229,7 +231,7 @@ priv struct NameMatch {
     wanted_start: i64 = -1
     owner: str = ""
     module: str = ""
-    loader: str = "require"
+    loader: str = ""
     from: str = ""
     part_end: i64 = -1
     value: str = ""
@@ -294,8 +296,8 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "declared" | "declared_outside" => names.declare(mut declared, m, m.end, "")
             "local" => names.declare(mut declared, m, -1, "")
             "import_default" => names.declare(mut declared, m, -1, "default")
-            "import_all" => if m.loader == "require" { names.declare(mut declared, m, -1, "*") }
-            "import_one" => if m.loader == "require" {
+            "import_all" => if m.loader is "" | "require" { names.declare(mut declared, m, -1, "*") }
+            "import_one" => if m.loader is "" | "require" {
                 names.declare(mut declared, m, -1, if m.wanted.is_empty() { m.name } else { m.wanted })
             }
             _ => {
@@ -315,7 +317,7 @@ priv fn Names.open_scope(mut names: Names, kind: ScopeKind, m: NameMatch) {
 priv fn Names.declare(mut names: Names, mut declared: Map<i64, u64>, m: NameMatch, end: i64, imported: str) {
     let _ = names.not_uses.insert(m.name_start)
     if m.wanted_start >= 0 { let _ = names.not_uses.insert(m.wanted_start) }
-    let binding = Binding { name: m.name.clone(), at: m.name_start, outside: m.kind == "declared_outside", end, source: m.from.clone(), imported: imported.clone() }
+    let binding = Binding { name: m.name.clone(), at: m.name_start, outside: m.kind == "declared_outside", end, source: m.from.clone(), imported: imported.clone(), required: m.loader == "require" }
     match declared.lookup(m.name_start) {
         .Some(known) => if !imported.is_empty() { names.bindings[known] = move binding }
         .None => {

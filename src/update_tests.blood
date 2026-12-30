@@ -245,6 +245,9 @@ test "the index in memory equals a rebuilt one, whatever changed" {
             ("extra.js", "", 12),
             ("big.js", "export function small() {}\n", 13),
             ("notes.md", "x", 14),
+            // Only what says where an import leads.
+            ("alias.js", "import { small } from '@/big.js';\nsmall();\n", 15),
+            ("jsconfig.json", r#"{"compilerOptions":{"paths":{"@/*":["./*"]}}}"#, 16),
         ]
         for (path, body, revision) in steps {
             if path != "none" { if body.is_empty() { std.sys.Fs.remove(std.path.join(root, path))? } else { put(root, path, body)? } }

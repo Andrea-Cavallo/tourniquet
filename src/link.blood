@@ -72,9 +72,9 @@ pub struct Linker {
     priv callables: Set<str>
 }
 
-pub fn Linker.new(root: str, move files: Vec<IndexedFile>) -> Linker needs { std.sys.Fs } {
+pub fn Linker.new(root: str, move files: Vec<IndexedFile>, configs: Vec<str>) -> Linker needs { std.sys.Fs } {
     let linker = Linker.unlinked(move files)
-    linker.link(root)
+    linker.link(root, configs)
     linker
 }
 
@@ -91,8 +91,8 @@ pub fn Linker.replace(mut l: Linker, at: u64, move file: IndexedFile) {
 }
 
 /// Works out again all that depends on more than one file, whatever changed.
-pub fn Linker.link(mut l: Linker, root: str) needs { std.sys.Fs } {
-    let known = KnownFiles.new(l.files.view_of())
+pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>) needs { std.sys.Fs } {
+    let known = KnownFiles.new(root, l.files.view_of(), configs)
     l.by_path = Map.new<str, u64>()
     l.members = Map.new<str, Vec<str>>()
     l.replaced = Set.new<str>()
@@ -107,10 +107,15 @@ pub fn Linker.link(mut l: Linker, root: str) needs { std.sys.Fs } {
 pub fn import_targets(root: str, file: IndexedFile, mut known: KnownFiles) -> Map<str, Resolution> needs { std.sys.Fs } {
     let out = Map.new<str, Resolution>()
     for i in file.facts.imports {
-        if out.lookup(i.source) is .None { out.insert(i.source.clone(), resolve_import(root, file.path, string_value(i.source), mut known)) }
+        let required = i.kind == "require"
+        let key = import_key(i.source, required)
+        if out.lookup(key) is .None { out.insert(move key, resolve_import(root, file.path, string_value(i.source), required, mut known)) }
     }
     out
 }
+
+/// `require` and `import` of the same name can lead to different files.
+priv fn import_key(source: str, required: bool) -> str { if required { "\n$source" } else { source.clone() } }
 
 /// Only what the file itself says: `imports` is left empty.
 pub fn Module.new(file: IndexedFile) -> Module {
@@ -209,8 +214,8 @@ priv fn Linker.add_members(mut l: Linker, file: u64) {
 }
 
 /// Where the import written as `source` in `file` leads.
-pub fn Linker.import_target(l: Linker, file: u64, source: str) -> Resolution {
-    l.modules[file].imports.lookup(source) ?? Resolution { status: "unresolved", target: "" }
+pub fn Linker.import_target(l: Linker, file: u64, source: str, required: bool) -> Resolution {
+    l.modules[file].imports.lookup(import_key(source, required)) ?? Resolution { status: "unresolved", target: "" }
 }
 
 /// Every call in one file, and every other use of a definition of this repository.
@@ -339,7 +344,7 @@ priv fn Linker.lookup(l: Linker, file: u64, name: str, at: i64, mut visited: Set
     for index in m.bindings.lookup(name_key(scope, number)) ?? [] {
         let b = names.bindings[index]
         if !b.imported.is_empty() {
-            out.add(l.imported(file, b.source, b.imported, mut visited))
+            out.add(l.imported(file, b.source, b.required, b.imported, mut visited))
         } else if m.definitions.lookup("${b.end} ${b.name}") is .Some(id) {
             out.method = "scope"
             if reassigned { if m.variables.contains(id) { out.rebound = true } else { out.unsure = true } }
@@ -352,8 +357,8 @@ priv fn Linker.lookup(l: Linker, file: u64, name: str, at: i64, mut visited: Set
 }
 
 /// What importing `wanted` from `source` gives.
-priv fn Linker.imported(l: Linker, file: u64, source: str, wanted: str, mut visited: Set<str>) -> Meanings {
-    let to = l.import_target(file, source)
+priv fn Linker.imported(l: Linker, file: u64, source: str, required: bool, wanted: str, mut visited: Set<str>) -> Meanings {
+    let to = l.import_target(file, source, required)
     if to.status == "external" { return Meanings.none("package") }
     let .Some(at) = l.by_path.lookup(to.target) else { return Meanings.none("missing_file") }
     if wanted == "*" { return Meanings { found: [Meaning.Module(at)], method: "import", unsure: false, rebound: false } }
@@ -369,7 +374,7 @@ priv fn Linker.exported(l: Linker, file: u64, name: str, mut visited: Set<str>) 
         let e = exports[index]
         if e.unknown { out.unsure = true; continue }
         if e.detachable && m.replaces_exports { out.unsure = true }
-        if e.local == "*" || !e.source.is_empty() { out.add(l.imported(file, e.source, e.local, mut visited)) }
+        if e.local == "*" || !e.source.is_empty() { out.add(l.imported(file, e.source, false, e.local, mut visited)) }
         else if e.end < 0 { out.add(l.lookup(file, e.local, e.at, mut visited)) }
         else if m.definitions.lookup("${e.end} ${if name == "=" { "exports" } else { name }}") is .Some(id) {
             out.add(Meanings { found: [Meaning.Symbol(id)], method: "import", unsure: false, rebound: false })
@@ -381,7 +386,7 @@ priv fn Linker.exported(l: Linker, file: u64, name: str, mut visited: Set<str>) 
             out.add(l.exported(file, "=", mut visited))
             if out.found.is_empty() && exports.any({ e => e.commonjs }) { out.found.push(Meaning.Module(file)) }
         } else {
-            for index in m.exports.lookup("*") ?? [] { out.add(l.imported(file, exports[index].source, name, mut visited)) }
+            for index in m.exports.lookup("*") ?? [] { out.add(l.imported(file, exports[index].source, false, name, mut visited)) }
             if out.found.is_empty() {
                 for whole in l.exported(file, "=", mut visited).found {
                     if whole is .Symbol(id) { out.add(l.member(id, name, false, "import")) }

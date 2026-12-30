@@ -1,0 +1,62 @@
+namespace tourniquet
+
+/// Where the imports of each file lead, as `map` shows them.
+priv fn leads(root: str, path: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    let _ = index_repository(root)?
+    for f in map_repository(root, ALL)?.files { if f.path == path { return f.imports.clone() } }
+    []
+}
+
+test "a package imports itself by name, as Node does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "package.json", r##"{"name":"@me/kit","exports":{".":{"import":"./src/index.mjs","require":"./src/index.cjs"},"./x/*.js":"./src/features/*.js","./x/secret/*.js":null,"./list":[7,"./src/one.js"],"./off":{"browser":"./src/one.js"}},"imports":{"#f/*.js":"./src/features/*.js","#f/secret/*":null,"#dep":"lodash"}}"##)?
+        for path in ["src/index.mjs", "src/index.cjs", "src/one.js", "src/features/a.js", "src/features/deep/b.js", "src/features/secret/c.js"] { put(root, path, "")? }
+        put(root, "use.js", r#"import '@me/kit';
+require('@me/kit');
+import '@me/kit/x/deep/b.js';
+import '@me/kit/x/secret/c.js';
+import '@me/kit/list';
+import '@me/kit/off';
+import '@me/kit/src/one.js';
+import '#f/a.js';
+import '#f/secret/c.js';
+import '#dep';
+import '@me/kitchen';
+"#)?
+        assert leads(root, "use.js")? == [
+            "src/index.mjs", "src/index.cjs", "src/features/deep/b.js", "@me/kit/x/secret/c.js (unresolved)", "src/one.js", "@me/kit/off (unresolved)",
+            "@me/kit/src/one.js (unresolved)", "src/features/a.js", "#f/secret/c.js (unresolved)", "#dep (external)", "@me/kitchen (external)",
+        ]
+        // Node's own modules win over a package that has their name.
+        put(root, "events/package.json", r#"{"name":"events","exports":"./main.js"}"#)?
+        put(root, "events/main.js", "")?
+        put(root, "events/use.js", "require('events');\n")?
+        assert leads(root, "events/use.js")? == ["events (external)"]
+    }
+}
+
+test "aliases come from tsconfig.json, jsconfig.json and .tourniquet.json" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "tsconfig.base.json", r#"{"compilerOptions":{"baseUrl":"./app","paths":{"@/*":["gone/*","src/*"],"@/ui/*":["src/widgets/*"],"*":["types/*"],"//x":["src/a"]}}}"#)?
+        put(root, "app/tsconfig.json", "{\n  // comment, with \"quotes\" and a comma,\n  \"extends\": \"../tsconfig.base\", /* { */\n  \"include\": [\"src\",],\n}\n")?
+        put(root, "lib/jsconfig.json", r#"{"compilerOptions":{"paths":{"~lib":["./main.js"]}}}"#)?
+        for path in ["app/src/a.js", "app/src/widgets/b.jsx", "lib/main.js", "shared/c.js"] { put(root, path, "export function f() {}\n")? }
+        put(root, "app/src/use.js", "import { f } from '@/a';\nimport '@/ui/b';\nimport '@/none';\nimport 'react';\nimport '~lib';\nimport '$$shared/c';\nf();\n")?
+        put(root, "lib/use.js", "import '~lib';\nimport '@/a';\n")?
+        assert leads(root, "app/src/use.js")? == ["app/src/a.js", "app/src/widgets/b.jsx", "@/none (unresolved)", "react (external)", "~lib (external)", "$$shared/c (external)"]
+        assert leads(root, "lib/use.js")? == ["lib/main.js", "@/a (external)"]
+        assert incoming(root, "app/src/a.js#f")? == ["app/src/use.js:7 call resolved"]
+        // Written by an agent that read the bundler's configuration. A name without `*` covers what is below it.
+        put(root, PROJECT_FILE, r#"{"resolver":{"aliases":{"$shared":"./shared","@/a":"lib/main"}}}"#)?
+        let found = leads(root, "app/src/use.js")?
+        assert (found[0].clone(), found[5].clone()) == ("lib/main.js", "shared/c.js")
+        put(root, PROJECT_FILE, "{")?
+        assert index_repository(root)?.failed == ["$PROJECT_FILE: not valid JSON, so its aliases are ignored"]
+    }
+}
