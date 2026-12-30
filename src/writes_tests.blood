@@ -1,0 +1,93 @@
+namespace tourniquet
+
+/// What `o` and `use` look like in every case below.
+priv const HELD: str = "const o = { go() {}, keep() {} };\nfunction use() { o.go(); o.keep() }\n"
+
+test "writes through another variable, a parameter or a result reach the object" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let long = std.text.join(["x" for _n in 0..300], "")
+        let writes = [
+            "let p; p = o; p.go = swap", "let p; if (c) p = c ? o : null; p.go = swap", "const p = c || o; p.go = swap", "const { p = o } = {}; p.go = swap", "function f(p = o) { p.go = swap }",
+            "const p = Object.freeze(o); p.go = swap", "const get = () => o; get().go = swap", "function get() { return o }\nconst p = get(); p['go'] = swap",
+            "function patch(x) { x.go = swap }\npatch(o)", "const patch = (a, x) => { const y = x; y.go = swap }; patch(1, o)", "function a(x) { b(x) }\nfunction b(y) { y.go = swap }\na(o)",
+            "const patch = x => { x.go = swap }; patch(o)", "const get = c => c ? o : null; get(1).go = swap", "function get() { return (o) }\nget().go = swap", "let p; p ||= o; p.go = swap",
+            "function patch(a, x) { x.go = swap }\npatch('$long', o)", "let p; p = c('$long') || o; p.go = swap", "class P { constructor(x) { x.go = swap } }\nnew P(o)",
+            "class P { constructor(x) { x.go = swap } }\nclass Q extends P { constructor() { super(o) } }", "function P(x) { x.go = swap }\nnew P(o)", "function patch(x) { x.go = swap }\npatch.call(null, o)",
+            "function patch(a, x) { x.go = swap }\npatch.apply(null, [1, o])", "function patch(x) { x.go = swap }\npatch.bind(null, o)()", "function patch(x) { x.go = swap }\nlet q; q = patch; q(o)",
+            "function same(x) { return x }\nsame(o).go = swap", "function put(x) { Object.assign(x, { go: swap }) }\nput(/* it */ o)",
+        ]
+        for at in 0..writes.len { put(root, "w$at.js", "function swap() {}\n$HELD${writes[at]}\n")? }
+        put(root, "patch.js", "exports.patch = function (n, x) { x.go = n }\n")?
+        put(root, "far.js", "const { patch } = require('./patch')\n${HELD}patch(null, o)\n")?
+        put(root, "every.js", "${HELD}function extend(a, b) { for (const k in b) a[k] = b[k]; return a }\nextend(o, {})\n")?
+        put(root, "none.js", "${HELD}function patch(x, y) { y.go = 1; x = {}; read(x.go) }\npatch(o, {}); patch(o, o.other)\nlet p; p = o.go; p.go = 1; const q = o.go(); q.go = 1; const r = { o }; r.go = 1\n")?
+        put(root, "typed.ts", "${HELD}function patch(this: any, x: any) { x.go = null }\npatch(o)\nfunction get(): any { return o as any }\nget().fly = 1\n")?
+        put(root, "copies.js", "${HELD}class W {}\nconst clone = x => ({ ...x }), mk = x => new W(x), p = clone(o), w = mk(o), e = query(o), c = Object.create(o)\np.go = 1; w.go = 1; e.go = 1; c.go = 1\n")?
+        let _ = index_repository(root)?
+        assert used(root, "typed.ts")? == ["o.go ambiguous", "o.keep resolved"]
+        assert used(root, "copies.js")? == ["o.go resolved", "o.keep resolved"]
+        for at in 0..writes.len { assert said(writes[at], used(root, "w$at.js")?) == said(writes[at], ["o.go ambiguous", "o.keep resolved"]) }
+        assert used(root, "far.js")? == ["o.go ambiguous", "o.keep resolved"]
+        assert used(root, "every.js")? == ["o.go ambiguous", "o.keep ambiguous"]
+        assert used(root, "none.js")? == ["o.go resolved", "o.keep resolved"]
+    }
+}
+
+test "a method put on one instance, or run with another this, is uncertain" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let class = "class A { go() {} keep() {} use() { this.go(); this.keep() } }"
+        put_cases(root, [
+            ("one.js", "$class\nconst a = new A(); a.go = swap"),
+            ("call.js", "$class\nA.prototype.use.call({ go() {} })"),
+            ("fresh.js", "$class\nnew A().use.apply(other)"),
+            ("bind.js", "$class\nconst later = A.prototype.use.bind(other)"),
+            ("same.js", "$class\nclass B extends A { use2() { A.prototype.use.call(this) } }\nconst a = new A(); a.use.call(a); A.prototype.use.call(a); A.prototype.use.call(null)\nfunction mk() { return new A() }\nA.prototype.use.call(mk()); A.prototype.use.call(new A())"),
+            ("slice.js", "class A { go() {} slice() { this.go() } }\nArray.prototype.slice.call(x)"),
+        ])?
+        let _ = index_repository(root)?
+        assert calls_with_status(root, "one.js#A.use")? == ["this.go ambiguous", "this.keep resolved"]
+        for name in ["call", "fresh", "bind"] { assert said(name, calls_with_status(root, "$name.js#A.use")?) == said(name, ["this.go ambiguous", "this.keep ambiguous"]) }
+        assert calls_with_status(root, "same.js#A.use")? == ["this.go resolved", "this.keep resolved"]
+        assert calls_with_status(root, "slice.js#A.slice")? == ["this.go resolved"]
+    }
+}
+
+test "eval can write to whatever it sees" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "text.js", "${HELD}eval('o.go = null')\n")?
+        put(root, "any.js", "${HELD}function f(x) { eval(x) }\n")?
+        put(root, "read.js", "${HELD}eval('require')('x'); eval('typeof window === \"object\"')\n")?
+        put(root, "call.js", "${HELD}eval('Object.assign(o, {})')\n")?
+        put(root, "own.js", "${HELD}function f(x) { const o = {}; eval(x) }\n")?
+        let _ = index_repository(root)?
+        for name in ["text", "any", "call"] { assert said(name, used(root, "$name.js")?) == said(name, ["o.go ambiguous", "o.keep ambiguous"]) }
+        assert used(root, "own.js")? == ["o.go resolved", "o.keep resolved"]
+        assert used(root, "read.js")? == ["o.go resolved", "o.keep resolved"]
+    }
+}
+
+test "thousands of writes, evals and calls take no more than their share" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let count: i64 = 3000
+        put(root, "evals.js", "$HELD${std.text.join(["function e$n(x) { eval(x) }" for n in 0..count], "\n")}\n")?
+        put(root, "chain.js", "$HELD${std.text.join(["function f$n(x) { f${n + 1}(x) }" for n in 0..count], "\n")}\nfunction f$count(x) { x.go = 1 }\nf0(o)\n")?
+        put(root, "given.js", "${HELD}function g() { ${std.text.join(["if (a) return o" for _n in 0..count], "\n")} }\nlet p\n${std.text.join(["p = o; p.x$n = 1; g().y$n = 1" for n in 0..count], "\n")}\n")?
+        let started = std.sys.Clock.now()
+        let _ = index_repository(root)?
+        assert std.sys.Clock.now() - started < std.time.seconds(10).ns.to_u64()
+        assert used(root, "chain.js")? == ["o.go ambiguous", "o.keep resolved"]
+        assert used(root, "given.js")? == ["o.go resolved", "o.keep resolved"]
+    }
+}

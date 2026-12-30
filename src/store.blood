@@ -4,7 +4,7 @@ pub const INDEX_DIR: str = ".tourniquet"
 
 /// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
 /// `index` starts again from nothing.
-pub const SCHEMA_VERSION: str = "14"
+pub const SCHEMA_VERSION: str = "15"
 
 /// How long to wait for another process that is using the index.
 priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)

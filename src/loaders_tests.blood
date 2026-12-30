@@ -28,13 +28,13 @@ test "loads of a symbol's file are counted, and every load is found" {
         put(root, "a.js", "function load(n) { return require(`./cmd/\x24{n}`) }\nfunction any(n) { return require(n) }\n")?
         put(root, "static.js", "const t = require(`./cmd/run`), d = import(/* webpackChunkName: \"x\" */ './cmd/run.js')\nfunction use() { t.go() }\nconst lazy = n => import(/* webpackChunkName: 'y' */ `./cmd/\x24{n}.js`)\n")?
         put(root, "esm.mjs", "import { createRequire } from 'node:module'\nconst require = createRequire(import.meta.url)\nconst lib = require('./cmd/run.js')\nfunction use() { lib.go() }\nfunction load(n) { return require('./cmd/' + n) }\n")?
-        put(root, "else.mjs", "import { createRequire } from 'node:module'\nconst require = createRequire('/elsewhere/')\nconst lib = require('./cmd/run.js')\nfunction use() { lib.go() }\n")?
+        put(root, "else.mjs", "import { createRequire } from 'node:module'\nconst require = createRequire('/elsewhere/')\nconst lib = require('./cmd/run.js'), dep = require('dep')\nfunction use() { lib.go() }\n")?
         let _ = index_repository(root)?
         let shown = find_callers(root, "cmd/run.js#go", true, ALL)?
-        assert (shown.possible, shown.unbounded_imports) == (.Some(4), 1)
-        assert who(shown) == ["esm.mjs#use", "static.js#use", "else.mjs#use", "a.js#load", "esm.mjs#load", "static.js#lazy"]
+        assert (shown.possible, shown.unbounded_imports) == (.Some(5), 1)
+        assert who(shown) == ["esm.mjs#use", "static.js#use", "else.mjs#use", "a.js#load", "else.mjs#lib", "esm.mjs#load", "static.js#lazy"]
         assert incoming(root, "cmd/run.js")? == ["esm.mjs:3 import resolved", "static.js:1 import resolved", "static.js:1 import resolved"]
-        assert find_impact(root, "cmd/run.js#go", 3, ALL)?.possible_imports.len() == 3
+        assert find_impact(root, "cmd/run.js#go", 3, ALL)?.possible_imports.len() == 4
     }
 }
 

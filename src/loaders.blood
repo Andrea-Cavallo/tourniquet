@@ -53,6 +53,24 @@ priv fn load_pattern(path: str, argument: str) -> LoadPattern {
     pattern
 }
 
+/// Stands for the unknown folder that a `require` made for another file starts from.
+priv const ELSEWHERE: str = "elsewhere + "
+
+/// What a `require` made by `createRequire` for another file loads can't be told, but the end of its path is known.
+pub fn FileFacts.keep_loads_from_elsewhere(mut facts: FileFacts) {
+    let names = facts.names
+    for i in facts.imports {
+        if i.kind != "require" || !names.shadows("createRequire", i.start_byte) || !i.source.starts_with(".") { continue }
+        facts.loaders.push(Loader { argument: "'${i.source}'", argument_start: i.start_byte, line: i.line, start_byte: i.start_byte, expression: "require('${i.source}')" })
+    }
+    for load in mut facts.loaders {
+        if !load.expression.starts_with("require") || !names.shadows("createRequire", load.start_byte) { continue }
+        let argument = load.argument.clone()
+        for quote in ["'", "\"", "`"] { for up in ["./", "../"] { while argument.starts_with("$quote$up") { argument = "$quote${argument[up.len() + 1..]}" } } }
+        load.argument = "$ELSEWHERE$argument"
+    }
+}
+
 /// Splits a template or a concatenation into its literal texts, with nothing for what is computed.
 /// `__dirname` is the folder that relative paths start from.
 priv fn load_pieces(argument: str) -> Vec<Option<str>> {

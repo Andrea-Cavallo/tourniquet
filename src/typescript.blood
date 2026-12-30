@@ -101,6 +101,7 @@ priv fn queries(dialect: Dialect) -> (str, str) {
     for (from, to) in TYPED_NODES { main = main.replace(from, to) }
     for (from, to) in TYPED_NAMES { names = names.replace(from, to) }
     names = names.replace("(field_definition", "(public_field_definition")
+    names = names.replace("(await_expression)] @owner", "(await_expression) (as_expression) (non_null_expression) (satisfies_expression)] @owner")
     if dialect == .TypeScript { for line in JSX_NAMES { names = names.replace(line, "") } }
     ("$main$TYPED_DEFINITIONS", names)
 }

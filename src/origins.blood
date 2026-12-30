@@ -62,31 +62,48 @@ priv fn read_origin(text: [u8], at: i64) -> Option<Origin> {
     .None
 }
 
-/// Where a value written as `text` may come from: every name in it, when it isn't a plain chain of them.
-/// Too many do no harm to what only looks for writes.
+/// Where a value written as `text` may come from: every name in it, when it isn't a plain chain of them,
+/// and what its calls make. Too many do no harm to what only looks for writes.
 priv fn possible_origins(text: [u8], at: i64) -> Vec<Origin> {
     if read_origin(text, at) is .Some(origin) { return [origin] }
     let out: Vec<Origin> = []
     let next: u64 = 0
+    let made = false
     while next < text.len {
         let b = text[next]
-        if b is 34 | 39 | 96 {
-            next = next + 1
-            while next < text.len && text[next] != b { next = next + if text[next] == 92 { 2 } else { 1 } }
-            next = next + 1
-            continue
-        }
+        if b is 34 | 39 | 96 { next = quoted_end(text, next); continue }
+        if b == 123 { next = nested_end(text, next); continue }
         let end = chain_end(text, next)
         if end == next { next = next + 1; continue }
-        // `.b` of something that isn't a name.
-        let after = skip_space(text, end)
-        // In `this.#list[0]` the value is something inside `this`.
-        let inside = after < text.len && (text[after] is 46 | 91 | 40 || (text[after] == 63 && after + 1 < text.len && text[after + 1] == 46))
-        if !inside && (next == 0 || text[next - 1] != 46) && read_origin(text[next..end], at + next.to_i64()) is .Some(origin) { out.push(origin) }
+        let from = next
         next = end
+        if text_of(text[from..end]) == "new" { made = true; continue }
+        let after = skip_space(text, end)
+        // `.b` of something that isn't a name.
+        let origin: Option<Origin> = if from == 0 || text[from - 1] != 46 { read_origin(text[from..end], at + from.to_i64()) } else { .None }
+        let call = after < text.len && text[after] == 40
+        if call || made {
+            let how: Made = if made { .Instance } else { .Result }
+            made = false
+            let close = if call { nested_end(text, after) } else { end }
+            if origin is .Some(o) && !is_inside(text, skip_space(text, close)) { o.how = how; out.push(o) }
+            // What a function of this repository returns is known. These return their first argument.
+            if call && how == .Result && last_name(text_of(text[from..end])) is "assign" | "freeze" | "seal" | "preventExtensions" | "defineProperty" | "defineProperties" | "setPrototypeOf" | "extend" | "merge" {
+                let first = skip_space(text, after + 1)
+                let last = chain_end(text, first)
+                if last > first && !is_inside(text, skip_space(text, close)) && !is_inside(text, skip_space(text, last)) && read_origin(text[first..last], at + first.to_i64()) is .Some(o) { out.push(o) }
+            }
+            next = close
+            continue
+        }
+        // In `this.#list[0]` the value is something inside `this`.
+        if !is_inside(text, after) && origin is .Some(o) { out.push(o) }
     }
     out
 }
+
+/// Whether what stands at byte `at` takes something out of the value before it.
+priv fn is_inside(text: [u8], at: u64) -> bool { at < text.len && (text[at] is 46 | 91 | 40 || (text[at] == 63 && at + 1 < text.len && text[at + 1] == 46)) }
 
 /// Where the names joined by dots that start at `from` end.
 priv fn chain_end(text: [u8], from: u64) -> u64 {
@@ -141,4 +158,10 @@ priv fn word_end(text: [u8], from: u64) -> u64 {
     let at = from
     while at < text.len && (std.text.is_ascii_lower(text[at] | 32) || std.text.is_ascii_digit(text[at]) || text[at] is 36 | 95 || text[at] >= 128) { at = at + 1 }
     at
+}
+
+/// What follows the last dot.
+priv fn last_name(text: str) -> str {
+    let parts = std.text.split(text, ".")
+    parts[parts.len() - 1].clone()
 }

@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - On Windows, MCP answers follow file events instead of reading every file.
-- A member that something may have overwritten is reported as ambiguous in more cases.
+- A member that something may have overwritten is reported as ambiguous in more cases, also when the write goes through another variable, a parameter, a function's result, an instance or `eval`.
+- Constructors are no longer ambiguous because of what is written to instances.
+- What a `require` made for another folder loads is reported as a possible import.
 - Requires Blood 0.0.28. Existing indexes are rebuilt by `index`.
 
 ## [0.1.0]

@@ -1,0 +1,331 @@
+namespace tourniquet
+
+/// How a value comes from what an `Origin` names.
+@derive(Copy, Eq, std.Show)
+pub enum Made { Read, Instance, Result }
+
+/// Where objects go under another name. Missing one can only hide a write, and one too many only adds doubt.
+pub struct Flows {
+    /// What variables are given where that isn't their one, plain value.
+    pub given: Vec<Given> = []
+    /// What functions return: `name` is empty.
+    pub returned: Vec<Given> = []
+    /// The place of each parameter among its function's, by where it starts.
+    pub params: Map<i64, u64> = Map.new<i64, u64>()
+    pub passed: Vec<Passed> = []
+    pub borrowed: Vec<Borrow> = []
+    /// Where `eval` runs text that may write something.
+    pub evals: Vec<i64> = []
+}
+
+pub struct Given { pub name: str, pub at: i64, pub origin: Origin }
+
+/// The argument `value`, number `place`, of a call of `function`.
+pub struct Passed { pub function: Origin, pub place: u64, pub value: Origin }
+
+/// `owner.name.call(value)`, or the same with `apply` or `bind`: `this` is `value` inside.
+pub struct Borrow {
+    /// Empty for a plain function, which is then what `owners` name.
+    pub name: str
+    pub owners: Vec<Origin>
+    pub values: Vec<Origin>
+}
+
+/// How many variables and functions are looked into to find what one write reaches.
+pub const MAX_LOOKED_INTO: u64 = 64
+
+/// How much of a value or of a list of arguments is read, as one can be inside another.
+priv const MAX_FLOW: u64 = 32768
+
+@derive(Copy, Eq)
+priv enum Mutation { No, Key, Keys, Prototype }
+
+/// Which properties of its first argument a call of a well-known function writes.
+priv fn mutation(m: NameMatch) -> Mutation {
+    if !(m.module is "" | "Object" | "Reflect") { return .No }
+    match m.wanted {
+        "defineProperty" | "deleteProperty" => .Key
+        "set" => if m.module == "Reflect" { .Key } else { .No }
+        "assign" | "defineProperties" => .Keys
+        "setPrototypeOf" => .Prototype
+        _ => .No
+    }
+}
+
+pub fn Flows.add(mut f: Flows, m: NameMatch, source: [u8]) {
+    let start = m.key_start.to_u64()
+    match m.kind {
+        "param" => if source[start] != 47 && text_of(source[start..word_end(source, start)]) != "this" { f.params.insert(m.key_start, 0) }
+        "given" | "returned" => {
+            // The value is the last thing in the match, but for a semicolon.
+            let end = std.num.min(m.end.to_u64(), start + MAX_FLOW)
+            while end > start && source[end - 1] is 59 | 32 | 10 | 13 { end = end - 1 }
+            for found in possible_origins(source[start..end], m.key_start) {
+                let one = Given { name: m.name.clone(), at: if m.name_start < 0 { m.start } else { m.name_start }, origin: found.clone() }
+                if m.kind == "given" { f.given.push(move one) } else { f.returned.push(move one) }
+            }
+        }
+        _ => f.pass(m, source[m.values_start.to_u64()..std.num.min(m.values_end, m.values_start + MAX_FLOW.to_i64()).to_u64()])
+    }
+}
+
+pub fn Flows.pass(mut f: Flows, m: NameMatch, text: [u8]) {
+    let values = arguments(text)
+    if m.owner == "eval" {
+        // `eval('require')` writes nothing.
+        let code = text_of(text[1..])
+        for compared in ["===", "!==", "==", "!=", "<=", ">="] { code = code.replace(compared, "") }
+        if !(values.len() == 1 && text[values[0].0] is 34 | 39 && !code.contains("=") && !code.contains("(")) { f.evals.push(m.start) }
+        return
+    }
+    let owner = std.bytes.of_str(m.owner)
+    let function = read_origin(owner.view_of(), m.start)
+    for how in [".call", ".apply", ".bind"] {
+        if !m.owner.ends_with(how) || values.is_empty() || m.end != m.values_end { continue }
+        let method = m.owner[0..m.owner.len() - how.len()].clone()
+        let (from, to) = values[0]
+        let value = text_of(text[from..to])
+        if function is .Some(o) {
+            let called = o.clone()
+            called.path.truncate(o.path.len() - 1)
+            if how != ".apply" { f.pass_values(called, text, values.view_of()[1..], m.values_start) }
+            else if values.len() > 1 && text[values[1].0] == 91 {
+                let list = text[values[1].0..values[1].1]
+                f.pass_values(called, list, arguments(list).view_of(), m.values_start + values[1].0.to_i64())
+            }
+        }
+        // `a.go.call(a)` is `a.go()`.
+        if value is "null" | "undefined" | "void 0" || method.starts_with("$value.") && !method[value.len() + 1..].contains(".") { return }
+        let name = if method.contains(".") { last_name(method) } else { "" }
+        let owner = std.bytes.of_str(if name.is_empty() { method.clone() } else { method[0..method.len() - name.len() - 1].clone() })
+        f.borrowed.push(Borrow { name, owners: possible_origins(owner.view_of(), m.start), values: possible_origins(text[from..to], m.values_start + from.to_i64()) })
+        return
+    }
+    let .Some(function) = function else { return }
+    f.pass_values(function, text, values.view_of(), m.values_start)
+}
+
+pub fn Flows.pass_values(mut f: Flows, function: Origin, text: [u8], values: [(u64, u64)], at: i64) {
+    for place in 0..values.len {
+        let (from, to) = values[place]
+        if read_origin(text[from..to], at + from.to_i64()) is .Some(value) { f.passed.push(Passed { function: function.clone(), place, value }) }
+    }
+}
+
+/// Where the values in `(a, b)` start and end, without the comments before them.
+priv fn arguments(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from = skip_space(text, 1)
+    let at = from
+    while at < text.len {
+        if text[at] is 34 | 39 | 96 { at = quoted_end(text, at); continue }
+        if text[at] is 40 | 91 | 123 { at = nested_end(text, at); continue }
+        if text[at] is 41 | 44 | 93 {
+            let end = at
+            while end > from && text[end - 1] is 32 | 9 | 10 | 13 { end = end - 1 }
+            if end > from { out.push((from, end)) }
+            if text[at] != 44 { break }
+            from = skip_space(text, at + 1)
+            at = from
+            continue
+        }
+        at = at + 1
+    }
+    out
+}
+
+/// Numbers the parameters, and drops what leads nowhere in this file.
+pub fn Names.flow_ends(mut names: Names) {
+    let starts = names.flows.params.keys()
+    starts.sort()
+    let next = Map.new<u64, u64>()
+    for start in starts {
+        let scope = names.scope_at(start)
+        let place = next.lookup(scope) ?? 0
+        names.flows.params.insert(start, place)
+        next.insert(scope, place + 1)
+    }
+    let declared: Set<str> = Set.new<str>()
+    // Names that something is known about, which a parameter's or a number's is not.
+    let followed: Set<str> = Set.new<str>()
+    for b in names.bindings {
+        let _ = declared.insert(b.name.clone())
+        if b.origin is .Some(_) || (b.end >= 0 && !names.valued.contains(b.at)) { let _ = followed.insert(b.name.clone()) }
+    }
+    let functions = followed.clone()
+    let imported: Set<str> = Set.new<str>()
+    for b in names.bindings { if b.origin is .Some(o) && !o.source.is_empty() { let _ = imported.insert(b.name.clone()) } }
+    for m in names.members { let _ = followed.insert(m.owner.clone()); let _ = functions.insert(m.owner.clone()) }
+    let ends: Set<i64> = Set.new<i64>()
+    for scope in names.scopes { if scope.kind is .Function | .Arrow { let _ = ends.insert(scope.end) } }
+    for g in names.flows.given { let _ = followed.insert(g.name.clone()) }
+    for b in names.bindings {
+        if names.flows.params.contains(b.at) { let _ = followed.insert(b.name.clone()) }
+        // `const go = () => {}`
+        if ends.contains(b.end) { let _ = functions.insert(b.name.clone()) }
+    }
+    names.flows.given.retain() { g => can_lead(g.origin, declared) }
+    names.flows.returned.retain() { g => can_lead(g.origin, declared) }
+    names.flows.passed.retain() { p => can_lead(p.function, functions) && can_lead(p.value, followed) && has_members(p.value, imported) }
+    names.flows.borrowed.retain() { b => b.owners.any({ o => can_lead(o, declared) }) }
+}
+
+priv fn can_lead(o: Origin, declared: Set<str>) -> bool { !o.source.is_empty() || declared.contains(o.base) || o.base is "this" | "super" | "module" | "exports" }
+
+/// Whether functions known by name can be found in `o`. In `this.options` or `x.y` none are.
+priv fn has_members(o: Origin, imported: Set<str>) -> bool {
+    o.path.is_empty() || !o.source.is_empty() || imported.contains(o.base) || o.base is "module" | "exports" || o.path[o.path.len() - 1] == "prototype"
+}
+
+/// What functions do with the objects they are given, for a whole repository.
+pub struct Effects {
+    /// What each function returns, and in which file.
+    returned: Map<str, Vec<(u64, Origin)>> = Map.new<str, Vec<(u64, Origin)>>()
+    /// By `param_key`, the files and the entries of their `Flows.passed` that go there.
+    passed: Map<str, Vec<(u64, u64)>> = Map.new<str, Vec<(u64, u64)>>()
+    /// Writes on parameters that weren't carried to what is passed yet.
+    waiting: Vec<(str, str, bool)> = []
+    /// Methods that run with a `this` from elsewhere.
+    loose: Set<str> = Set.new<str>()
+}
+
+/// Stands for whatever object is passed there, wherever holders of members do.
+priv fn param_key(function: str, place: u64) -> str { "$function\r$place" }
+
+/// What `flows` says that needs only its own file.
+pub fn Linker.add_flows(mut l: Linker, file: u64) {
+    let m = l.modules[file]
+    let names = l.files[file].facts.names
+    let seen: Set<str> = Set.new<str>()
+    for r in names.flows.returned {
+        let scope = names.scope_at(r.at)
+        while scope != 0 && !(names.scopes[scope].kind is .Function | .Arrow | .Method) { scope = names.scopes[scope].parent }
+        let .Some(id) = m.functions.lookup(names.scopes[scope].end) else { continue }
+        let list = l.effects.returned.lookup(id) ?? []
+        let spelled = "$id ${m.spelled(names, r.origin)}"
+        if !seen.insert(spelled) { continue }
+        list.push((file, r.origin.clone()))
+        l.effects.returned.insert(id, move list)
+    }
+}
+
+/// Records that `name` is written on `owner`, and says whether that was news.
+pub fn Linker.write(mut l: Linker, owner: str, name: str, instance: bool) -> bool {
+    if !l.replaced.insert(member_key(owner, name, instance)) { return false }
+    if owner.contains("\r") { l.effects.waiting.push((owner.clone(), name.clone(), instance)) }
+    true
+}
+
+/// Finds the parameters that the arguments of a file's calls end up in, the methods that it runs with
+/// another `this`, and what its `eval`s can write.
+pub fn Linker.add_passed(mut l: Linker, file: u64) {
+    let names = l.files[file].facts.names
+    let known: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for at in 0..names.flows.passed.len() {
+        let p = names.flows.passed[at]
+        let spelled = l.modules[file].spelled(names, p.function)
+        if !known.contains(spelled) { known.insert(spelled.clone(), l.functions_of(file, p.function)) }
+        for function in known.lookup(spelled) ?? [] {
+            let list = l.effects.passed.lookup(param_key(function, p.place)) ?? []
+            list.push((file, at))
+            l.effects.passed.insert(param_key(function, p.place), move list)
+        }
+    }
+    for b in names.flows.borrowed {
+        let found: Vec<str> = []
+        for o in b.owners {
+            if b.name.is_empty() {
+                let trail = Trail.new(MAX_FOLLOWED)
+                found.append_move(l.opened(l.follow(file, o, mut trail)).symbols())
+            } else { for (id, instance) in l.holders(file, o) { found.append_move(l.member(id, b.name, instance, "member").symbols()) } }
+        }
+        let values: Vec<(str, bool)> = []
+        for value in b.values { values.append_move(l.holders(file, value)) }
+        for id in found {
+            // An object of the same class has the same methods.
+            if values.any({ v => l.member(v.0, b.name, v.1, "member").symbols().contains(id) || l.inherits(v.0, id) }) { continue }
+            let _ = l.effects.loose.insert(id.clone())
+        }
+    }
+    if names.flows.evals.is_empty() { return }
+    let around: Map<u64, i64> = Map.new<u64, i64>()
+    for at in names.flows.evals {
+        let scope = names.scope_at(at)
+        while !around.contains(scope) { around.insert(scope, at); scope = names.scopes[scope].parent }
+    }
+    for binding in names.bindings {
+        // ponytail: what it does to imported modules isn't counted, or one `eval` would spoil them for every file.
+        if binding.origin is .Some(o) && !o.source.is_empty() { continue }
+        let .Some(scope) = names.binding_scope(binding) else { continue }
+        let .Some(at) = around.lookup(scope) else { continue }
+        // ponytail: with several `eval`s in one scope only the first is asked whether it sees another of that name.
+        let m = l.modules[file]
+        if m.bound_at(names, binding.name, at) != m.bound_at(names, binding.name, std.num.max(names.scopes[scope].start, 0)) { continue }
+        let origin = Origin { base: binding.name.clone(), at, source: "", required: false, path: [], unsure: false }
+        for (id, instance) in l.holders(file, origin) { let _ = l.write(id, "*", instance) }
+    }
+}
+
+/// The functions that calling `o` can run, but for those only known to be passed there.
+pub fn Linker.functions_of(l: Linker, file: u64, o: Origin) -> Vec<str> {
+    let out: Vec<str> = []
+    if o.base == "super" && o.path.is_empty() {
+        if l.super_class(file, o.at) is .Some((parent, _)) { out.push(parent) }
+    } else {
+        let trail = Trail.new(MAX_FOLLOWED)
+        out = l.opened(l.follow(file, o, mut trail)).symbols()
+        if o.path.is_empty() && o.source.is_empty() { for (id, _) in l.holders(file, o) { if !out.contains(id) { out.push(id.clone()) } } }
+    }
+    // A class runs its constructor.
+    for id in out.clone() { for made in l.member(id, "constructor", true, "member").symbols() { if !out.contains(made) { out.push(made.clone()) } } }
+    out
+}
+
+/// Carries writes from parameters to what is passed.
+pub fn Linker.add_writes(mut l: Linker) {
+    let next: u64 = 0
+    let held = Map.new<str, Vec<(str, bool)>>()
+    while next < l.effects.waiting.len() {
+        let (parameter, name, instance) = l.effects.waiting[next].clone()
+        next = next + 1
+        for (file, at) in l.effects.passed.lookup(parameter) ?? [] {
+            let key = "$file $at"
+            if !held.contains(key) { held.insert(key.clone(), l.holders(file, l.files[file].facts.names.flows.passed[at].value)) }
+            for (id, of_instance) in held.lookup(key) ?? [] { let _ = l.write(id, name, instance || of_instance) }
+        }
+    }
+}
+
+/// Whether the method `id` belongs to `owner` or to a class that it extends.
+pub fn Linker.inherits(l: Linker, owner: str, id: str) -> bool {
+    let at = owner.clone()
+    let seen: Set<str> = Set.new<str>()
+    while seen.insert(at.clone()) {
+        if id.starts_with("$at.") { return true }
+        let .Some(.Some(parent)) = l.parents.lookup(at) else { return false }
+        at = parent
+    }
+    false
+}
+
+/// Whether the function around byte `at` that decides what `this` is can run with any other object.
+pub fn Linker.is_loose(l: Linker, file: u64, at: i64) -> bool {
+    if l.effects.loose.is_empty() { return false }
+    let names = l.files[file].facts.names
+    let .Some(id) = l.modules[file].functions.lookup(names.scopes[names.this_scope(names.scope_at(at))].end) else { return false }
+    l.effects.loose.contains(id)
+}
+
+/// The objects a variable can hold besides its plain value, and those behind a parameter.
+pub fn Linker.held(l: Linker, file: u64, key: u64, mut seen: Set<str>) -> Vec<(str, bool)> {
+    let m = l.modules[file]
+    let names = l.files[file].facts.names
+    let out: Vec<(str, bool)> = []
+    for at in m.given.lookup(key) ?? [] { out.append_move(l.reached(file, names.flows.given[at].origin, mut seen)) }
+    for index in m.bindings.lookup(key) ?? [] {
+        let b = names.bindings[index]
+        let .Some(place) = names.flows.params.lookup(b.at) else { continue }
+        if m.functions.lookup(names.scopes[names.scope_at(b.at)].end) is .Some(id) { out.push((param_key(id, place), false)) }
+    }
+    out
+}

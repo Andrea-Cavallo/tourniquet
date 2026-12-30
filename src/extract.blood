@@ -203,7 +203,8 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
     facts.names.finish()
     drop_overloads(mut facts, signatures)
     let names = facts.names
-    facts.loaders.retain() { c => !(c.expression.starts_with("require") && names.shadows("require", c.start_byte)) }
+    facts.keep_loads_from_elsewhere()
+    facts.loaders.retain() { c => !(!c.argument.starts_with(ELSEWHERE) && c.expression.starts_with("require") && names.shadows("require", c.start_byte)) }
     facts.imports.retain() { i => i.kind != "require" || !names.shadows("require", i.start_byte) }
     facts.calls.retain() { c => c.callee != "require" || !c.receiver.is_empty() || names.shadows("require", c.start_byte) }
     // `(0, lib.go)()`, as compilers write it, also looks like a call of something computed.

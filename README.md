@@ -105,7 +105,15 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 - TypeScript types are indexed, but not used to find out what a variable holds: `x.go()` stays unresolved when only the type of `x` says what `go` is. Members of interfaces aren't listed, and calls into a namespace (`N.go()`) stay unresolved. A decorator on a class is assumed not to replace it. Some recent syntax, such as `export type * from`, marks a file as partially indexed.
 - Dynamic calls and methods on unknown types may remain unresolved. Results distinguish resolved, ambiguous and unresolved relationships, and show the code around those that aren't proven.
 - Syntax errors can leave files partially indexed. MCP queries follow edits on their own; for the CLI, refresh with `index` or `watch`.
-- Tested mainly on Windows; Linux and macOS are not yet verified.
+- A function put in place of another at run time is followed through variables, parameters, function results and instances of a class. It isn't when a test tool replaces a whole module (`jest.mock`, `require.cache`), when a callback does it, or when the object is reached through a property (`x.y.go = ...`): such calls can still be reported as resolved to the original.
+- Developed on Windows. On Linux and macOS the tests and the MCP check run in CI, and MCP queries read every file again instead of following events.
+
+| | JavaScript | TypeScript |
+| --- | --- | --- |
+| Definitions | functions, classes, methods, top-level variables | the same, plus interfaces, types, enums and namespaces |
+| Imports | ES modules, CommonJS, `package.json` aliases | the same, plus `import x = require()` and `.js` paths that mean `.ts` files |
+| Calls | by scope, import, `this`, `super`, known objects and classes | the same; not through declared types |
+| Uses | names and members | the same, plus uses in types |
 
 ## TODO: benchmarks & validation
 

@@ -22,10 +22,10 @@ pub struct Relation {
 
 /// What a name can stand for: a definition, or a whole module.
 @derive(std.Eq)
-priv enum Meaning { Symbol(str), Module(u64) }
+pub enum Meaning { Symbol(str), Module(u64) }
 
 /// `method` says how the meanings were found or, with none, why not.
-priv struct Meanings {
+pub struct Meanings {
     /// What the value is.
     found: Vec<Meaning>
     /// The definitions that the name itself stands for: with `const run = lib.go`, the variable `run`,
@@ -52,7 +52,7 @@ priv fn Meanings.add(mut m: Meanings, move other: Meanings) {
     for id in other.named { if !m.named.contains(id) { m.named.push(id.clone()) } }
 }
 
-priv fn Meanings.symbols(m: Meanings) -> Vec<str> {
+pub fn Meanings.symbols(m: Meanings) -> Vec<str> {
     let out: Vec<str> = []
     for meaning in m.found { if meaning is .Symbol(id) && !out.contains(id) { out.push(id.clone()) } }
     out
@@ -60,11 +60,11 @@ priv fn Meanings.symbols(m: Meanings) -> Vec<str> {
 
 /// Keeps one search from going round in circles. `visited` has the exports already looked at, as
 /// modules can re-export each other; `left` is how many more values may be followed.
-priv struct Trail { visited: Set<str>, left: u64 }
+pub struct Trail { visited: Set<str>, left: u64 }
 
 priv const MAX_FOLLOWED: u64 = 32
 
-priv fn Trail.new(left: u64) -> Trail { Trail { visited: Set.new<str>(), left } }
+pub fn Trail.new(left: u64) -> Trail { Trail { visited: Set.new<str>(), left } }
 
 /// Resolves names across every file of one indexing run.
 pub struct Linker {
@@ -86,6 +86,7 @@ pub struct Linker {
     /// Identifiers of what exists only as a type, and of what is never one.
     priv types: Set<str>
     priv values: Set<str>
+    priv effects: Effects
 }
 
 pub fn Linker.new(root: str, move files: Vec<IndexedFile>, configs: Vec<str>) -> Linker needs { std.sys.Fs } {
@@ -99,7 +100,7 @@ pub fn Linker.unlinked(move files: Vec<IndexedFile>) -> Linker {
     let modules = [Module.new(f) for f in files]
     Linker {
         files: move files, modules, by_path: Map.new<str, u64>(), members: Map.new<str, Vec<str>>(), replaced: Set.new<str>(),
-        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(), getters: Set.new<str>(), types: Set.new<str>(), values: Set.new<str>(),
+        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(), getters: Set.new<str>(), types: Set.new<str>(), values: Set.new<str>(), effects: Effects {},
     }
 }
 
@@ -122,13 +123,14 @@ pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>, same_files: bool
     l.getters = Set.new<str>()
     l.types = Set.new<str>()
     l.values = Set.new<str>()
+    l.effects = Effects {}
     for at in 0..l.files.len() {
         l.by_path.insert(l.files[at].path.clone(), at)
         // A file just replaced has no imports worked out yet.
         if same_files && l.modules[at].imports.len() > 0 { continue }
         l.modules[at].imports = import_targets(root, l.files[at], mut known)
     }
-    for at in 0..l.files.len() { l.add_methods(at) }
+    for at in 0..l.files.len() { l.add_methods(at); l.add_flows(at) }
     // A member can belong to something that is itself found through a member.
     while true {
         let grown = false
@@ -136,8 +138,12 @@ pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>, same_files: bool
             if l.add_parents(at) { grown = true }
             if l.add_members(at) { grown = true }
         }
-        if !grown { return }
+        if !grown { break }
     }
+    // From here on there are only more doubts: no new member, but maybe a parent that isn't certain.
+    for at in 0..l.files.len() { l.add_passed(at) }
+    l.add_writes()
+    for at in 0..l.files.len() { let _ = l.add_parents(at) }
 }
 
 pub fn import_targets(root: str, file: IndexedFile, mut known: KnownFiles) -> Map<str, Resolution> needs { std.sys.Fs } {
@@ -232,6 +238,7 @@ priv fn Linker.add_members(mut l: Linker, file: u64) -> bool {
             if if id is .Some(known) && !e.unknown { l.add_member(key, known) } else { l.replaced.insert(key) } { grown = true }
         }
     }
+    let known: Map<str, Vec<(str, bool)>> = Map.new<str, Vec<(str, bool)>>()
     for r in names.replaced {
         if !r.through.is_empty() && m.bound_at(names, r.through, r.start) is .Some(_) { continue }
         let key_name = if r.key_expression { m.property_key(names, r) } else { r.name.clone() }
@@ -241,20 +248,37 @@ priv fn Linker.add_members(mut l: Linker, file: u64) -> bool {
         if r.owner.is_empty() && key_name == "*" { continue }
         let owner = std.bytes.of_str(if r.owner.is_empty() { "this" } else { r.owner })
         for origin in possible_origins(owner.view_of(), r.start) {
-            for (id, instance) in l.holders(file, origin, HOLDER_STEPS) {
+            let spelled = m.spelled(names, origin)
+            if !known.contains(spelled) { known.insert(spelled.clone(), l.holders(file, origin)) }
+            for (id, instance) in known.lookup(spelled) ?? [] {
                 if r.removed && !l.parents.contains(id) { continue }
-                if l.replaced.insert(member_key(id, key_name, instance)) { grown = true }
+                if l.write(id, key_name, instance) { grown = true }
             }
         }
     }
     grown
 }
 
-priv const HOLDER_STEPS: u64 = 8
-
 /// Whose members a write to a property of `origin` changes, and whether those of its instances.
-priv fn Linker.holders(l: Linker, file: u64, origin: Origin, left: u64) -> Vec<(str, bool)> {
+pub fn Linker.holders(l: Linker, file: u64, origin: Origin) -> Vec<(str, bool)> {
+    let seen: Set<str> = Set.new<str>()
+    let out: Vec<(str, bool)> = []
+    for one in l.reached(file, origin, mut seen) { if !out.contains(one) { out.push(one.clone()) } }
+    out
+}
+
+/// `seen` has the variables and functions already looked into.
+pub fn Linker.reached(l: Linker, file: u64, origin: Origin, mut seen: Set<str>) -> Vec<(str, bool)> {
     let o = origin.clone()
+    if o.how != .Read {
+        o.how = .Read
+        let trail = Trail.new(MAX_FOLLOWED)
+        let made = l.opened(l.follow(file, o, mut trail)).symbols()
+        if origin.how == .Instance { return [(id.clone(), true) for id in made] }
+        let out: Vec<(str, bool)> = []
+        for function in made { if seen.len() < MAX_LOOKED_INTO && seen.insert(function.clone()) { for (at, value) in l.effects.returned.lookup(function) ?? [] { out.append_move(l.reached(at, value, mut seen)) } } }
+        return out
+    }
     let instance = o.path.len() > 0 && o.path[o.path.len() - 1] == "prototype"
     if instance { o.path.truncate(o.path.len() - 1) }
     let names = l.files[file].facts.names
@@ -264,13 +288,16 @@ priv fn Linker.holders(l: Linker, file: u64, origin: Origin, left: u64) -> Vec<(
         return [(id.clone(), instance) for id in l.own_object(file, o.at)]
     }
     // `const self = this` and `const proto = A.prototype` have no meaning of their own.
-    if !instance && left > 0 && o.source.is_empty() && o.path.is_empty() && l.modules[file].bound_at(names, o.base, o.at) is .Some(key) {
-        let out: Vec<(str, bool)> = []
+    if !instance && o.source.is_empty() && o.path.is_empty() && l.modules[file].bound_at(names, o.base, o.at) is .Some(key) {
+        if seen.len() >= MAX_LOOKED_INTO || !seen.insert("$file $key") { return [] }
+        let out = l.held(file, key, mut seen)
         for index in l.modules[file].bindings.lookup(key) ?? [] {
             let .Some(from) = names.bindings[index].origin else { continue }
-            if (from.base == "this" && from.path.is_empty()) || (from.path.len() > 0 && from.path[from.path.len() - 1] == "prototype") { out.append_move(l.holders(file, from, left - 1)) }
+            if (from.path.is_empty() && from.source.is_empty()) || (from.path.len() > 0 && from.path[from.path.len() - 1] == "prototype") { out.append_move(l.reached(file, from, mut seen)) }
         }
-        if !out.is_empty() { return out }
+        let trail = Trail.new(MAX_FOLLOWED)
+        for id in l.behind(l.follow(file, o, mut trail).found) { out.push((id.clone(), false)) }
+        return out
     }
     let trail = Trail.new(MAX_FOLLOWED)
     [(id.clone(), instance) for id in l.behind(l.follow(file, o, mut trail).found)]
@@ -416,7 +443,7 @@ priv fn Linker.called(l: Linker, file: u64, site: CallSite) -> Meanings {
 priv fn Linker.value(l: Linker, file: u64, site: CallSite) -> Meanings { l.opened(l.name(file, site.callee, site.start_byte)) }
 
 /// Puts what a module assigned to `module.exports` in place of the module.
-priv fn Linker.opened(l: Linker, move meanings: Meanings) -> Meanings {
+pub fn Linker.opened(l: Linker, move meanings: Meanings) -> Meanings {
     let out = Meanings { found: [], named: meanings.named.clone(), method: meanings.method.clone(), unsure: meanings.unsure, rebound: meanings.rebound }
     let modules: Vec<u64> = []
     for m in meanings.found { match m { .Symbol(_) => out.found.push(m.clone()), .Module(at) => modules.push(at) } }
@@ -450,7 +477,7 @@ priv fn Linker.member_of(l: Linker, file: u64, site: CallSite) -> Meanings {
 }
 
 /// What `owner` has under `name`, itself or from the classes it extends.
-priv fn Linker.member(l: Linker, owner: str, name: str, instance: bool, method: str) -> Meanings {
+pub fn Linker.member(l: Linker, owner: str, name: str, instance: bool, method: str) -> Meanings {
     let at = owner.clone()
     let seen: Set<str> = Set.new<str>()
     while seen.insert(at.clone()) {
@@ -469,9 +496,10 @@ priv fn Linker.member(l: Linker, owner: str, name: str, instance: bool, method: 
     Meanings.none("unknown_member")
 }
 
-/// Whether something unknown was assigned to that member. A computed key never reaches a private name.
+/// Whether something unknown was assigned to that member. A computed key never reaches a private name, and
+/// `new A()` runs the constructor of `A` whatever its objects are given.
 priv fn Linker.may_replace(l: Linker, owner: str, name: str, instance: bool) -> bool {
-    l.replaced.contains(member_key(owner, name, instance)) || (!name.starts_with("#") && l.replaced.contains(member_key(owner, "*", instance)))
+    l.replaced.contains(member_key(owner, name, instance)) || (!name.starts_with("#") && name != "constructor" && l.replaced.contains(member_key(owner, "*", instance)))
 }
 
 /// What `this.name` reaches in `owner`: the object can belong to any class that extends it.
@@ -493,14 +521,14 @@ priv fn Linker.own_member(l: Linker, owner: str, name: str, instance: bool) -> M
 }
 
 /// The class that the one around byte `at` extends, and whether `super` is an instance there.
-priv fn Linker.super_class(l: Linker, file: u64, at: i64) -> Option<(str, bool)> {
+pub fn Linker.super_class(l: Linker, file: u64, at: i64) -> Option<(str, bool)> {
     let .Some((owner, instance)) = l.own_class(file, at) else { return .None }
     let .Some(.Some(parent)) = l.parents.lookup(owner) else { return .None }
     .Some((parent, instance))
 }
 
 /// The value read from `origin`.
-priv fn Linker.follow(l: Linker, file: u64, origin: Origin, mut trail: Trail) -> Meanings {
+pub fn Linker.follow(l: Linker, file: u64, origin: Origin, mut trail: Trail) -> Meanings {
     if origin.required && l.files[file].facts.names.shadows("require", origin.at) { return Meanings.none("local_value") }
     let imported = !origin.source.is_empty()
     if imported && origin.path.len() < 2 {
@@ -514,7 +542,7 @@ priv fn Linker.follow(l: Linker, file: u64, origin: Origin, mut trail: Trail) ->
     let now = Meanings.none("unknown_receiver")
     let done: u64 = 0
     if origin.base == "this" {
-        if !origin.path.is_empty() && l.own_class(file, origin.at) is .Some((owner, instance)) { now = l.own_member(owner, origin.path[0], instance) }
+        if !origin.path.is_empty() && l.own_class(file, origin.at) is .Some((owner, instance)) { now = l.own_member(owner, origin.path[0], instance); now.unsure = now.unsure || l.is_loose(file, origin.at) }
         done = 1
     } else if origin.base == "super" {
         if !origin.path.is_empty() && l.super_class(file, origin.at) is .Some((parent, instance)) { now = l.member(parent, origin.path[0], instance, "inherited:super") }
@@ -632,7 +660,8 @@ priv fn Linker.imported(l: Linker, file: u64, source: str, required: bool, wante
 priv fn Linker.exported(l: Linker, file: u64, name: str, mut trail: Trail) -> Meanings {
     let out = Meanings.none("unknown_export")
     if !trail.visited.insert("$file $name") { return out }
-    out.unsure = l.replaced.contains(member_key("$file", name, false)) || l.replaced.contains(member_key("$file", "*", false))
+    // Writing to what `module.exports` holds, whatever the key, doesn't put something else in its place.
+    out.unsure = l.replaced.contains(member_key("$file", name, false)) || (name != "=" && l.replaced.contains(member_key("$file", "*", false)))
     let exports = l.files[file].facts.names.exports
     let m = l.modules[file]
     for index in m.exports.lookup(name) ?? [] {

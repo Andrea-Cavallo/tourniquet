@@ -10,6 +10,10 @@ pub struct Module {
     starts: Map<str, i64>
     /// Classes by where they end, as their bodies do.
     classes: Map<i64, str>
+    /// Functions and methods by where they end; with several, the outermost.
+    functions: Map<i64, str>
+    /// Entries of `Flows.given` by scope and name.
+    given: Map<u64, Vec<u64>>
     /// Identifiers of the variables that hold something else than a function or class.
     variables: Set<str>
     /// Declared names, numbered.
@@ -28,7 +32,7 @@ pub struct Module {
 pub fn Module.new(file: IndexedFile) -> Module {
     let names = file.facts.names
     let m = Module {
-        definitions: Map.new<str, str>(), exact: Map.new<str, str>(), starts: Map.new<str, i64>(), classes: Map.new<i64, str>(), variables: Set.new<str>(), names: Map.new<str, u64>(),
+        definitions: Map.new<str, str>(), exact: Map.new<str, str>(), starts: Map.new<str, i64>(), classes: Map.new<i64, str>(), functions: Map.new<i64, str>(), given: Map.new<u64, Vec<u64>>(), variables: Set.new<str>(), names: Map.new<str, u64>(),
         bindings: Map.new<u64, Vec<u64>>(), reassigned: Set.new<u64>(), exports: Map.new<str, Vec<u64>>(), replaces_exports: false,
         imports: Map.new<str, Resolution>(),
     }
@@ -38,6 +42,7 @@ pub fn Module.new(file: IndexedFile) -> Module {
         // Symbols come outer first.
         if !m.definitions.contains(key) { m.definitions.insert(key, s.id.clone()); m.starts.insert(s.id.clone(), s.start_byte) }
         if s.kind == "variable" { let _ = m.variables.insert(s.id.clone()) }
+        if s.kind is "function" | "method" && !m.functions.contains(s.end_byte) { m.functions.insert(s.end_byte, s.id.clone()) }
         if s.kind == "class" { m.classes.insert(s.end_byte, s.id.clone()) }
     }
     for at in 0..names.bindings.len() {
@@ -56,6 +61,12 @@ pub fn Module.new(file: IndexedFile) -> Module {
         if scope == inner || names.in_class(scope) { continue }
         append<u64>(mut m.bindings, name_key(scope, number), at)
         let _ = m.reassigned.insert(name_key(scope, number))
+    }
+    let repeated: Set<str> = Set.new<str>()
+    for at in 0..names.flows.given.len() {
+        let g = names.flows.given[at]
+        let .Some(key) = m.bound_at(names, g.name, g.at) else { continue }
+        if repeated.insert("$key ${m.spelled(names, g.origin)}") { append<u64>(mut m.given, key, at) }
     }
     m.join_repeats(names)
     for a in names.assigned { m.reassign(names, a.name, a.start) }
@@ -112,8 +123,11 @@ priv fn Module.join_repeats(mut m: Module, names: Names) {
     }
 }
 
+/// Tells apart origins that can mean different things.
+pub fn Module.spelled(m: Module, names: Names, o: Origin) -> str { "${m.source_scope(names, o)} ${o.how} ${o.required} ${o.source}\n${o.base}\n${std.text.join(o.path, "\n")}" }
+
 /// The scope that decides what the words of `o` mean: read anywhere in it, they mean the same.
-priv fn Module.source_scope(m: Module, names: Names, o: Origin) -> u64 {
+pub fn Module.source_scope(m: Module, names: Names, o: Origin) -> u64 {
     let scope = names.scope_at(o.at)
     if !names.dynamic.is_empty() { return scope }
     if o.base is "this" | "super" { return names.this_scope(scope) }
