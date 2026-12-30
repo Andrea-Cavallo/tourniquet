@@ -11,10 +11,24 @@ priv const EXACT: [str; 1] = [""]
 
 priv const SUFFIXES: [str; 9] = ["", ".js", ".jsx", ".mjs", ".cjs", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs"]
 
+/// After those in JavaScript, before them in TypeScript, whose compiled files can be next to it.
+priv const TYPED_SUFFIXES: [str; 8] = [".ts", ".tsx", ".mts", ".cts", "/index.ts", "/index.tsx", "/index.mts", "/index.cts"]
+
+/// Declarations only stand for code that isn't here.
+priv const DECLARED_SUFFIXES: [str; 2] = [".d.ts", "/index.d.ts"]
+
+/// What stands for a compiled file named in an import.
+priv const COMPILED: [(str, str); 5] = [(".js", ".ts"), (".js", ".tsx"), (".jsx", ".tsx"), (".mjs", ".mts"), (".cjs", ".cts")]
+
+priv const COMPILED_DECLARED: [(str, str); 3] = [(".js", ".d.ts"), (".mjs", ".d.mts"), (".cjs", ".d.cts")]
+
 /// The indexed paths, also findable without regard to case.
 pub struct KnownFiles {
     priv exact: Set<str>
     priv folded: Map<str, str>
+    /// Whether any file is TypeScript, and whether the one importing is.
+    priv typed: bool
+    priv from_typed: bool
     /// Paths of the `package.json` and other files that say where names lead.
     priv configs: Set<str>
     /// The nearest package above each folder, once looked up.
@@ -48,10 +62,11 @@ pub fn is_config(path: str) -> bool {
 
 pub fn KnownFiles.new(root: str, files: [IndexedFile], configs: Vec<str>) -> KnownFiles needs { std.sys.Fs } {
     let known = KnownFiles {
-        exact: Set.new<str>(), folded: Map.new<str, str>(), configs: Set.new<str>(), packages: Map.new<str, Package>(),
+        exact: Set.new<str>(), folded: Map.new<str, str>(), typed: false, from_typed: false, configs: Set.new<str>(), packages: Map.new<str, Package>(),
         aliases: Map.new<str, Vec<Alias>>(), project: [],
     }
     for f in files {
+        if !known.typed && (dialect_of(f.path) ?? .JavaScript).is_typed() { known.typed = true }
         let _ = known.exact.insert(f.path.clone())
         known.folded.insert(std.text.lower(f.path), f.path.clone())
     }
@@ -74,6 +89,7 @@ priv fn below(path: str) -> str { if path.ends_with("/") { "$path*" } else { "$p
 /// external, aliases from a bundler's own configuration included.
 pub fn resolve_import(root: str, importer: str, source: str, required: bool, mut known: KnownFiles) -> Resolution needs { std.sys.Fs } {
     let folder = std.path.parent(importer) ?? ""
+    known.from_typed = known.typed && (dialect_of(importer) ?? .JavaScript).is_typed()
     if source == "." || source == ".." || source.starts_with("./") || source.starts_with("../") { return known.find(root, folder, source, SUFFIXES) }
     if known.follow_alias(root, known.project, source) is .Some(found) { return found }
     let package = known.package_of(root, folder)
@@ -123,10 +139,26 @@ priv fn KnownFiles.follow_alias(known: KnownFiles, root: str, aliases: Vec<Alias
 priv fn KnownFiles.find(known: KnownFiles, root: str, folder: str, path: str, suffixes: [str]) -> Resolution needs { std.sys.Fs } {
     let base = std.path.normalize(if folder.is_empty() { path.clone() } else { "$folder/$path" }).replace("\\", "/")
     let folder_only = path.ends_with("/") || path is "." | ".." || path.ends_with("/.") || path.ends_with("/..")
-    for suffix in suffixes {
-        if folder_only && suffixes.len > 1 && !suffix.starts_with("/") { continue }
-        let target = if base == "." { suffix.replace("/", "") } else { "$base$suffix" }
-        if known.exact.contains(target) { return Resolution { status: "resolved", target } }
+    let whole = suffixes.len > 1
+    let names: Vec<str> = []
+    if known.from_typed && whole { for (js, ts) in COMPILED { if base.ends_with(js) { names.push("${base[0..base.len() - js.len()]}$ts") } } }
+    let plain = [suffix.clone() for suffix in suffixes]
+    let typed: Vec<str> = if known.typed && whole { [suffix.clone() for suffix in TYPED_SUFFIXES] } else { [] }
+    // An extension written out names that very file.
+    let order = if known.from_typed && whole { [plain[0..1].to_vec(), typed, plain[1..].to_vec()] } else { [plain, typed, []] }
+    for group in order {
+        for suffix in group {
+            if folder_only && whole && !suffix.starts_with("/") { continue }
+            names.push(if base == "." { suffix.replace("/", "") } else { "$base$suffix" })
+        }
+    }
+    if known.typed && !known.from_typed && whole { for (js, ts) in COMPILED { if base.ends_with(js) { names.push("${base[0..base.len() - js.len()]}$ts") } } }
+    if known.typed && whole {
+        for (js, ts) in COMPILED_DECLARED { if base.ends_with(js) { names.push("${base[0..base.len() - js.len()]}$ts") } }
+        for suffix in DECLARED_SUFFIXES { if !folder_only || suffix.starts_with("/") { names.push(if base == "." { suffix.replace("/", "") } else { "$base$suffix" }) } }
+    }
+    for target in names {
+        if known.exact.contains(target) { return Resolution { status: "resolved", target: target.clone() } }
         // Only the filesystem knows whether another case names the same file.
         if known.folded.lookup(std.text.lower(target)) is .Some(actual) && (std.sys.Fs.exists(std.path.join(root, target)) ?? false) {
             return Resolution { status: "resolved", target: actual }

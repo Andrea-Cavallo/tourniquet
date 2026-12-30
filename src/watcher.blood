@@ -15,7 +15,7 @@ priv const SETTLE_MS: u64 = 10
 /// How long `read_ahead` can take to notice that it was cancelled.
 priv const CANCEL_MS: u64 = 100
 
-/// Reads each JavaScript file as soon as it changes, and drops what it read, until cancelled. The
+/// Reads each source file as soon as it changes, and drops what it read, until cancelled. The
 /// first read of a new file can wait 10-30 ms for the system's virus scanner: this way it is not a
 /// question that waits. Then it wakes the server, to update the index before anyone asks. No answer
 /// depends on it.
@@ -31,8 +31,8 @@ pub fn read_ahead(root: str, waker: mcp.stdio.Waker) needs { std.os.Libc, std.sy
         let events: Vec<watch.Event> = []
         let _ = watcher.next_batch(mut events, CANCEL_MS)?
         // A file that is gone or locked by now is left to whoever needs it.
-        for e in events { if is_javascript(e.path) { let _ = read_small(e.path) } }
-        if events.any({ e => is_javascript(e.path) || is_config(e.path.replace("\\", "/")) }) { waker.wake() }
+        for e in events { if is_source(e.path) { let _ = read_small(e.path) } }
+        if events.any({ e => is_source(e.path) || is_config(e.path.replace("\\", "/")) }) { waker.wake() }
     }
 }
 

@@ -29,7 +29,7 @@ test "text answers warn about incomplete files even when something was found" {
         let root = dir.path().clone()
         std.sys.write_text(std.path.join(root, "a.js"), "function same() {}\n")?
         std.sys.write_text(std.path.join(root, "b.js"), "class Lost {\n  same() { let = = ; }\n}\n")?
-        std.sys.write_text(std.path.join(root, "c.ts"), "function same() {}\n")?
+        std.sys.write_text(std.path.join(root, "c.py"), "function same() {}\n")?
         provide { std.sys.Stdio.Capture } {
             assert run(root, ["index"])? == 0
             let before = std.sys.Stdio.Capture.stdout_text()?.len()
@@ -135,7 +135,7 @@ test "map reports coverage warnings and symbol --body separates blocks" {
         put(root, "a.js", "function dup() { return 1 }\n")?
         put(root, "b.js", "function dup() { return 2 }\n")?
         put(root, "c.js", "class Broken {\n  bad() { let = = ; }\n}\n")?
-        put(root, "d.ts", "export const x = 1\n")?
+        put(root, "d.py", "export const x = 1\n")?
         provide { std.sys.Stdio.Capture } {
             assert run(root, ["index"])? == 0
             let seen = std.sys.Stdio.Capture.stdout_text()?.len()

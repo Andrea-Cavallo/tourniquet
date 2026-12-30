@@ -6,7 +6,7 @@
 
 **A local code index that helps AI coding agents find definitions, callers and the impact of a change.**
 
-Text search only finds matching lines, so agents often chain searches and read whole files to see what a change affects. **tourniquet** indexes JavaScript into `.tourniquet/index.db` and answers structural questions through a CLI or an MCP server. Everything runs locally, without telemetry.
+Text search only finds matching lines, so agents often chain searches and read whole files to see what a change affects. **tourniquet** indexes JavaScript and TypeScript into `.tourniquet/index.db` and answers structural questions through a CLI or an MCP server. Everything runs locally, without telemetry.
 
 ## Build
 
@@ -20,7 +20,7 @@ Add the resulting `tourniquet` executable to your `PATH`.
 
 ## Quick start
 
-From your JavaScript repository root (replace the example symbol with your own):
+From your repository root (replace the example symbol with your own):
 
 ```sh
 tourniquet index
@@ -101,7 +101,8 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 
 ## Current limits
 
-- JavaScript only (`.js`, `.jsx`, `.mjs`, `.cjs`). Respects `.gitignore`; skips hidden files and files over 4 MiB.
+- JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) and TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`) only. Respects `.gitignore`; skips hidden files and files over 4 MiB.
+- TypeScript types are indexed, but not used to find out what a variable holds: `x.go()` stays unresolved when only the type of `x` says what `go` is. Members of interfaces aren't listed, and calls into a namespace (`N.go()`) stay unresolved. A decorator on a class is assumed not to replace it. Some recent syntax, such as `export type * from`, marks a file as partially indexed.
 - Dynamic calls and methods on unknown types may remain unresolved. Results distinguish resolved, ambiguous and unresolved relationships, and show the code around those that aren't proven.
 - Syntax errors can leave files partially indexed. MCP queries follow edits on their own; for the CLI, refresh with `index` or `watch`.
 - Tested mainly on Windows; Linux and macOS are not yet verified.
@@ -134,6 +135,6 @@ Use fixed commits of JavaScript repositories with ~20, ~400 and 2,000+ files (sm
 
 ## License
 
-[MIT](LICENSE). Third-party grammar licenses: [`licenses/`](licenses/), including [`tree-sitter-javascript`](licenses/tree-sitter-javascript.txt).
+[MIT](LICENSE). Third-party grammar licenses: [`licenses/`](licenses/), including [`tree-sitter-javascript`](licenses/tree-sitter-javascript.txt) and [`tree-sitter-typescript`](licenses/tree-sitter-typescript.txt).
 
 [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)

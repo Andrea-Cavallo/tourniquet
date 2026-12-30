@@ -26,7 +26,7 @@ test "indexing covers the repository and reports what it skipped" {
         put(root, "src/b.mjs", "export function b() {}\n")?
         put(root, "src/broken.jsx", "function ok() {}\nlet = = ;\n")?
         put(root, "src/big.js", "//${"x".repeat(MAX_FILE_BYTES)}")?
-        put(root, "main.ts", "function ts() {}")?
+        put(root, "main.py", "function ts() {}")?
         put(root, "README.md", "# hi")?
         let report = index_repository(root)?
         assert report.revision == 1

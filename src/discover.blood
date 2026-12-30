@@ -14,8 +14,6 @@ pub struct Discovery {
     pub errors: Vec<str>
 }
 
-priv const JAVASCRIPT_EXTENSIONS: [str; 4] = [".js", ".jsx", ".mjs", ".cjs"]
-
 /// Listing folders is most of what a walk does. `ready` has the ones listed ahead, several at a time;
 /// `asked` gets every folder the walk needed, to list ahead of the next one.
 pub struct Listings { pub ready: Map<str, Vec<std.sys.DirEntry>>, pub asked: Vec<str> }
@@ -59,7 +57,7 @@ pub fn discover(root: str) -> Discovery needs { std.sys.Env, std.sys.Fs } {
             }
         }
         if is_config(path) { found.configs.push(path.clone()) }
-        if is_javascript(path) { found.paths.push(path) } else { found.others.push(path); found.unsupported = found.unsupported + 1 }
+        if is_source(path) { found.paths.push(path) } else { found.others.push(path); found.unsupported = found.unsupported + 1 }
     }
     for e in walker.all_errors() { found.errors.push(e.clone()) }
     found.paths.sort()
@@ -72,7 +70,4 @@ pub fn discover(root: str) -> Discovery needs { std.sys.Env, std.sys.Fs } {
     found
 }
 
-pub fn is_javascript(path: str) -> bool {
-    for ext in JAVASCRIPT_EXTENSIONS { if path.ends_with(ext) { return true } }
-    false
-}
+pub fn is_source(path: str) -> bool { dialect_of(path) is .Some(_) }

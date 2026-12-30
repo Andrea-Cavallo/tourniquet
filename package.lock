@@ -79,11 +79,10 @@ Lock {
     }
     LockedDep {
       name: "tree_sitter"
-      url: "https://github.com/anomalyco/blood.git"
+      url: "https://github.com/Andrea-Cavallo/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.28"
-      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
-      hash: "blake3:86f1bbb81dcf544e5efe0923cfa8b76b36697a8c414efecfe189e23437558e40"
+      commit: "b0a5d8421baa2cb0d9ae7711a361def304b1e236"
+      hash: "blake3:552fc5ecb302fb56abdab18e4d897db293f07aaca98b8deb4b68661dd5dfdd64"
       path: "pkg/tree_sitter"
       caps: [.Random]
     }

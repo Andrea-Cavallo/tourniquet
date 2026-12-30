@@ -1,0 +1,119 @@
+namespace tourniquet
+
+/// The grammar a file is read with.
+@derive(Copy, Eq)
+pub enum Dialect { JavaScript, TypeScript, Tsx }
+
+pub fn Dialect.is_typed(d: Dialect) -> bool { d != .JavaScript }
+
+/// As stored in the index.
+pub fn Dialect.language(d: Dialect) -> str { if d.is_typed() { "typescript" } else { "javascript" } }
+
+pub const EXTENSIONS: [(str, Dialect); 8] = [
+    (".js", .JavaScript), (".jsx", .JavaScript), (".mjs", .JavaScript), (".cjs", .JavaScript),
+    (".ts", .TypeScript), (".mts", .TypeScript), (".cts", .TypeScript), (".tsx", .Tsx),
+]
+
+/// Nothing for a file that isn't indexed.
+pub fn dialect_of(path: str) -> Option<Dialect> {
+    for (extension, dialect) in EXTENSIONS { if path.ends_with(extension) { return .Some(dialect) } }
+    .None
+}
+
+/// `.ts` is also the extension of Qt translations, which are XML, and of MPEG streams, which have zeros.
+priv fn is_other_format(source: [u8]) -> bool {
+    let at = skip_space(source, 0)
+    if source.len >= 3 && source[0] == 0xEF { at = skip_space(source, 3) }
+    if at + 1 < source.len && source[at] == 60 && source[at + 1] is 33 | 63 { return true }
+    source.any({ b => b == 0 })
+}
+
+/// What changes in `JAVASCRIPT_QUERY` for the TypeScript grammars.
+priv const TYPED_NODES: [(str, str); 5] = [
+    ("(class_declaration name: (identifier) @name body: (_) @body) @class", "(class_declaration name: (type_identifier) @name body: (_) @body) @class\n(abstract_class_declaration name: (type_identifier) @name body: (_) @body) @class"),
+    ("(class name: (identifier)", "(class name: (type_identifier)"),
+    ("(field_definition property:", "(public_field_definition name:"),
+    ("(import_statement source: (string) @import)", "(import_statement source: (string) @import)\n(import_require_clause source: (string) @import)"),
+    ("(call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call\n", r#"(call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call
+(call_expression function: (non_null_expression [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)])) @call
+(call_expression function: [
+  (await_expression [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)])
+  (unary_expression argument: [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)])
+  (binary_expression right: [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)])] type_arguments: (_)) @call
+"#),
+]
+
+/// Definitions that only TypeScript has. The grammar reads `await f<T>()` as a call of `await f`.
+priv const TYPED_DEFINITIONS: str = r#"
+(function_signature name: (identifier) @name) @function
+(abstract_method_signature name: (_) @name) @method
+(class_body (method_signature name: (_) @name) @method)
+(interface_declaration name: (type_identifier) @name body: (_) @body) @interface
+(type_alias_declaration name: (type_identifier) @name) @type
+(enum_declaration name: (identifier) @name body: (_) @body) @enum
+[(internal_module name: (identifier) @name body: (_) @body) (module name: (identifier) @name body: (_) @body)] @namespace
+(program (ambient_declaration (_ (variable_declarator name: (identifier) @name) @variable)))
+(program (export_statement declaration: (ambient_declaration (_ (variable_declarator name: (identifier) @name) @variable))))
+"#
+
+/// The same for `NAMES_QUERY`.
+priv const TYPED_NAMES: [(str, str); 10] = [
+    // Types have names of their own: parameters, and the ones a function type gives to its own.
+    ("(class name: (identifier)) @block", r#"[(class) (class_declaration) (abstract_class_declaration) (interface_declaration) (type_alias_declaration) (function_signature)
+  (function_type) (constructor_type) (method_signature) (abstract_method_signature) (call_signature) (construct_signature)] @block
+[(internal_module body: (_) @with) (module body: (_) @with) (enum_declaration body: (_) @with)]"#),
+    ("(class_declaration name: (identifier) @name) @declared", r#"[(class_declaration name: (type_identifier) @name) (abstract_class_declaration name: (type_identifier) @name) (interface_declaration name: (type_identifier) @name)
+  (type_alias_declaration name: (type_identifier) @name) (function_signature name: (identifier) @name)] @declared_outside
+[(enum_declaration name: (identifier) @name) (internal_module name: (identifier) @name) (module name: (identifier) @name)] @declared"#),
+    ("[(method_definition (decorator) name: (_) @name) (field_definition (decorator) property: (_) @name)] @decorated",
+        "(class_body (decorator) . (method_definition name: (_) @name) @decorated)\n(public_field_definition (decorator) name: (_) @name) @decorated"),
+    ("(class name: (identifier) @name) @declared", "(class name: (type_identifier) @name) @declared"),
+    ("(formal_parameters (identifier) @local)", r#"(required_parameter pattern: (identifier) @local)
+(optional_parameter pattern: (identifier) @local)
+[(type_parameter name: (type_identifier) @name) (infer_type (type_identifier) @name) (mapped_type_clause name: (type_identifier) @name) (import_alias . (identifier) @name)] @type_local
+(import_statement (import_require_clause (identifier) @name source: (string) @from)) @import_all
+[(required_parameter (accessibility_modifier) pattern: (identifier) @name) (required_parameter "readonly" pattern: (identifier) @name)] @own"#),
+    ("(export_statement \"default\" value: (identifier) @name) @export_default", r#"(export_statement "default" value: [(identifier) @name (as_expression . (identifier) @name) (satisfies_expression . (identifier) @name)]) @export_default
+(export_statement "default" declaration: (_ name: (type_identifier) @name)) @export_default
+(export_statement declaration: (_ name: (type_identifier) @name)) @export
+(export_statement declaration: (ambient_declaration (_ name: [(identifier) (type_identifier)] @name))) @export
+(export_statement declaration: (ambient_declaration (_ (variable_declarator name: (identifier) @name)))) @export
+(export_statement declaration: (import_alias . (identifier) @name)) @export
+(export_statement "=" (identifier) @name) @export_whole"#),
+    ("(class_declaration (class_heritage (_) @value)) @extends", "[(class_declaration (class_heritage (extends_clause value: (_) @value))) (abstract_class_declaration (class_heritage (extends_clause value: (_) @value)))] @extends"),
+    ("(class (class_heritage (_) @value)) @extends", "(class (class_heritage (extends_clause value: (_) @value))) @extends"),
+    ("(field_definition property:", "(public_field_definition name:"),
+    ("(identifier) @use", r#"(identifier) @use
+(type_identifier) @type_use
+(nested_type_identifier name: (type_identifier) @ignored)
+(nested_type_identifier module: (_) @owner name: (type_identifier) @name) @access"#),
+]
+
+priv const JSX_NAMES: [str; 3] = [
+    "(jsx_closing_element name: (identifier) @ignored)\n", "(jsx_opening_element name: (identifier) @tag)\n", "(jsx_self_closing_element name: (identifier) @tag)\n",
+]
+
+/// The two queries for a grammar: TypeScript's are JavaScript's with other names for some nodes.
+priv fn queries(dialect: Dialect) -> (str, str) {
+    let main = JAVASCRIPT_QUERY.clone()
+    let names = NAMES_QUERY.clone()
+    if !dialect.is_typed() { return (main, names) }
+    for (from, to) in TYPED_NODES { main = main.replace(from, to) }
+    for (from, to) in TYPED_NAMES { names = names.replace(from, to) }
+    names = names.replace("(field_definition", "(public_field_definition")
+    if dialect == .TypeScript { for line in JSX_NAMES { names = names.replace(line, "") } }
+    ("$main$TYPED_DEFINITIONS", names)
+}
+
+/// Overloads: the declarations without a body that another of the same name follows.
+priv fn drop_overloads(mut facts: FileFacts, signatures: Set<i64>) {
+    if signatures.is_empty() { return }
+    facts.symbols.sort_by() { (a: Symbol, b: Symbol) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
+    let dropped: Set<i64> = Set.new<i64>()
+    for at in 1..facts.symbols.len() {
+        let before = facts.symbols[at - 1]
+        if signatures.contains(before.start_byte) && before.name == facts.symbols[at].name && before.kind == facts.symbols[at].kind { let _ = dropped.insert(before.start_byte) }
+    }
+    facts.symbols.retain() { s => !dropped.contains(s.start_byte) }
+    facts.names.bindings.retain() { b => !dropped.contains(b.start) }
+}

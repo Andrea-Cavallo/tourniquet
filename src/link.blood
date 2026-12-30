@@ -83,6 +83,9 @@ pub struct Linker {
     priv callables: Set<str>
     /// Identifiers of the getters.
     priv getters: Set<str>
+    /// Identifiers of what exists only as a type, and of what is never one.
+    priv types: Set<str>
+    priv values: Set<str>
 }
 
 pub fn Linker.new(root: str, move files: Vec<IndexedFile>, configs: Vec<str>) -> Linker needs { std.sys.Fs } {
@@ -96,7 +99,7 @@ pub fn Linker.unlinked(move files: Vec<IndexedFile>) -> Linker {
     let modules = [Module.new(f) for f in files]
     Linker {
         files: move files, modules, by_path: Map.new<str, u64>(), members: Map.new<str, Vec<str>>(), replaced: Set.new<str>(),
-        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(), getters: Set.new<str>(),
+        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(), getters: Set.new<str>(), types: Set.new<str>(), values: Set.new<str>(),
     }
 }
 
@@ -117,6 +120,8 @@ pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>, same_files: bool
     l.children = Map.new<str, Vec<str>>()
     l.callables = Set.new<str>()
     l.getters = Set.new<str>()
+    l.types = Set.new<str>()
+    l.values = Set.new<str>()
     for at in 0..l.files.len() {
         l.by_path.insert(l.files[at].path.clone(), at)
         // A file just replaced has no imports worked out yet.
@@ -158,7 +163,12 @@ priv fn Linker.add_methods(mut l: Linker, file: u64) {
     let m = l.modules[file]
     let names = l.files[file].facts.names
     let found: Vec<(str, str)> = []
+    let typed = (dialect_of(l.files[file].path) ?? .JavaScript).is_typed()
     for s in l.files[file].facts.symbols {
+        if typed {
+            if s.kind is "interface" | "type" { let _ = l.types.insert(s.id.clone()) }
+            if s.kind is "function" | "method" | "variable" { let _ = l.values.insert(s.id.clone()) }
+        }
         if s.kind != "variable" { let _ = l.callables.insert(s.name.clone()) }
         if s.kind != "method" { continue }
         if names.getters.contains(s.start_byte) { let _ = l.getters.insert(s.id.clone()) }
@@ -314,7 +324,7 @@ pub fn Linker.relations(l: Linker, file: u64) -> Vec<Relation> {
             relate(mut out, site, "reference", move got)
             got = Meanings.none("unknown_member")
         }
-        relate(mut out, site, "call", move got)
+        relate(mut out, site, "call", l.of_sort(move got, false))
         // Keep the class as the callee. A separate reverse edge records the constructor
         // invoked by new or super, including delegation through implicit constructors.
         if site.construct || (site.receiver.is_empty() && site.callee == "super") {
@@ -344,19 +354,30 @@ pub fn Linker.relations(l: Linker, file: u64) -> Vec<Relation> {
         if !known && (u.owner.is_empty() || !l.callables.contains(u.name)) { continue }
         uses.push(CallSite {
             caller: "", callee: u.name.clone(), receiver: u.owner.clone(), line: u.line,
-            start_byte: u.start, end_byte: u.end, callee_end: u.end,
+            start_byte: u.start, end_byte: u.end, callee_end: u.end, typed: u.typed,
         })
     }
     uses.sort_by() { (a: CallSite, b: CallSite) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
     assign_callers(l.files[file].path, facts.symbols.view_of(), mut uses)
     for site in uses {
-        let meanings = if site.receiver.is_empty() { l.value(file, site) } else { l.member_of(file, site) }
+        let meanings = l.of_sort(if site.receiver.is_empty() { l.value(file, site) } else { l.member_of(file, site) }, site.typed)
         // `x.save` may be a known method, though nothing says what `x` is.
         let possible = !site.receiver.is_empty() && l.callables.contains(site.callee)
         if possible || !meanings.named.is_empty() || !meanings.symbols().is_empty() { relate(mut out, site, "reference", move meanings) }
     }
     out
 }
+
+/// Leaves out what can't be meant where only a type can stand, or only a value: one name can be both.
+priv fn Linker.of_sort(l: Linker, move m: Meanings, typed: bool) -> Meanings {
+    if m.found.is_empty() && m.named.is_empty() { return m }
+    m.found.retain() { f => !(f is .Symbol(id) && l.is_wrong_sort(id, typed)) }
+    m.named.retain() { id => !l.is_wrong_sort(id, typed) }
+    if m.found.is_empty() && m.named.is_empty() { m.method = "local_value" }
+    m
+}
+
+priv fn Linker.is_wrong_sort(l: Linker, id: str, typed: bool) -> bool { if typed { l.values.contains(id) } else { l.types.contains(id) } }
 
 priv fn relate(mut out: Vec<Relation>, site: CallSite, kind: str, move meanings: Meanings) {
     let targets = if kind == "call" { meanings.symbols() } else { meanings.named.clone() }

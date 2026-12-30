@@ -98,7 +98,7 @@ pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.
         x.unsaved = false
         x.report(saved)
     } catch {
-        BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" }
+        BadGrammar { reason } => fail Failure { message: "grammar: $reason" }
         std.sys.IoError { path, .. } => fail Failure { message: "can't write to $path" }
         e => fail index_failure(e)
     }
@@ -116,7 +116,7 @@ pub fn Indexer.refresh(mut x: Indexer, mut db: bsqlite.Database, revision: Optio
         put_index(mut db, x.linker, x.found, revision)?
         x.unput = false
     } catch {
-        BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" }
+        BadGrammar { reason } => fail Failure { message: "grammar: $reason" }
         e => fail index_failure(e)
     }
 }
@@ -277,15 +277,15 @@ priv fn config_print(root: str, path: str) -> str needs { std.sys.Fs } {
 priv fn Indexer.read_files(mut x: Indexer, paths: Vec<str>) -> Vec<IndexedFile> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { BadGrammar } {
     if paths.is_empty() { return [] }
     if paths.len() < MANY_TO_PARSE {
-        if x.extractors.is_empty() { x.extractors.push(Extractor.new()?) }
+        if x.extractors.is_empty() { x.extractors.push(Extractor.new()) }
         let out: Vec<IndexedFile> = []
-        for path in paths { out.push(read_file(x.root, path, mut x.extractors[0])) }
+        for path in paths { out.push(read_file(x.root, path, mut x.extractors[0])?) }
         return out
     }
     let root = x.root
     let parts = std.tasks.all_n<Vec<IndexedFile>, BadGrammar>(WORKERS, WORKERS) { worker => try {
-        let extractor = Extractor.new()?
-        [read_file(root, paths[at], mut extractor) for at in 0..paths.len() if at % WORKERS == worker]
+        let extractor = Extractor.new()
+        [read_file(root, paths[at], mut extractor)? for at in 0..paths.len() if at % WORKERS == worker]
     } }?
     [parts[at % WORKERS][at / WORKERS].clone() for at in 0..paths.len()]
 }
@@ -307,7 +307,7 @@ priv fn is_unchanged(root: str, path: str, print: str) -> bool needs { std.sys.F
     try { fingerprint(std.sys.Fs.read(std.path.join(root, path))?.view_of()) == print } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn read_file(root: str, path: str, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
+pub fn read_file(root: str, path: str, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs, std.sys.Random } fails { BadGrammar } {
     let full = std.path.join(root, path)
     let source = try {
         if std.sys.Fs.stat(full)?.len > MAX_FILE_BYTES {
@@ -318,7 +318,7 @@ pub fn read_file(root: str, path: str, mut extractor: Extractor) -> IndexedFile 
         std.sys.IoError { .. } => return IndexedFile { path: path.clone(), status: "unreadable", fingerprint: "", facts: FileFacts.none() }
     }
     let print = fingerprint(source.view_of())
-    let facts = extractor.extract(path, source.view_of())
+    let facts = extractor.extract(path, source.view_of())?
     let status = if facts.syntax_errors { "syntax_errors" } else { "ok" }
     IndexedFile { path: path.clone(), status, fingerprint: print, facts }
 }

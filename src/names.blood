@@ -79,6 +79,8 @@ pub struct Use {
     pub through: str = ""
     /// Only taken away: what is found instead can only come from a parent.
     pub removed: bool = false
+    /// Where only a type can stand.
+    pub typed: bool = false
     pub name: str
     pub owner: str
     pub line: i64
@@ -196,6 +198,7 @@ priv const NAMES_QUERY: str = r#"
 (assignment_expression left: [(object_pattern) (array_pattern)] @assigned_pattern)
 (for_in_statement !kind left: [(identifier) (object_pattern) (array_pattern)] @assigned_pattern)
 (method_definition "static") @static
+[(method_definition (decorator) name: (_) @name) (field_definition (decorator) property: (_) @name)] @decorated
 (field_definition "static") @static
 
 (function_declaration name: (identifier) @name) @declared_outside
@@ -395,7 +398,7 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
                 m.end = c.node.end_byte.to_i64()
                 m.line = c.node.start_point.row.to_i64() + 1
                 // The name is the whole match: `(identifier) @use`.
-                if label is "use" | "local" | "assigned" | "tag" | "shorthand" | "directive" { m.name = text_of(text); m.name_start = start }
+                if label is "use" | "type_use" | "ignored" | "local" | "assigned" | "tag" | "shorthand" | "directive" { m.name = text_of(text); m.name_start = start }
                 m.kind = label
             }
         }
@@ -449,9 +452,12 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             }
             // A field hides the method it would inherit. Those that hold a function are methods too.
             "own" => names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
+            // A decorator can put another function in its place.
+            "decorated" => names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: -1 })
             "extends" => names.parents.insert(m.end, m.origin.clone())
             // `<div>` is an element of the page, `<Item>` a component.
             "tag" => if std.text.is_ascii_lower(source[m.start.to_u64()]) { let _ = names.not_uses.insert(m.start) }
+            "type_use" => names.uses.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end, typed: true })
             "use" => {
                 if m.name == "eval" { names.dynamic_at.push((m.start, true)) }
                 names.uses.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
@@ -460,7 +466,7 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "assigned" => names.assigned.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
             "member" => names.members.push(Member { owner: m.owner.clone(), at: m.start, name: m.wanted.clone(), end: m.part_end })
             "declared" | "declared_outside" => names.declare(mut declared, m, m.end, .None)
-            "local" => names.declare(mut declared, m, -1, .None)
+            "local" | "type_local" => names.declare(mut declared, m, -1, .None)
             "import_default" => names.declare(mut declared, m, -1, .Some(["default"]))
             "import_all" => names.declare(mut declared, m, -1, .Some([]))
             "import_one" => names.declare(mut declared, m, -1, .Some([if m.wanted.is_empty() { m.name.clone() } else { m.wanted.clone() }]))
@@ -568,6 +574,8 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
     let e = match m.kind {
         "export" => Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
         "export_default" => Export { name: "default", local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: "" }
+        // `export = x`
+        "export_whole" => Export { name: "=", local: m.name.clone(), at: m.name_start, commonjs: true, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: "" }
         "export_space" => Export { name: wanted.clone(), local: "*", at: 0, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
         "export_star" => Export { name: "*", local: "", at: 0, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
         "assign_function" | "assign_class" => {
@@ -584,6 +592,7 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
     }
     if m.name_start >= 0 { let _ = names.not_uses.insert(m.name_start) }
     if m.wanted_start >= 0 { let _ = names.not_uses.insert(m.wanted_start) }
+    e.statement_start = m.start
     names.exports.push(move e)
 }
 
@@ -634,6 +643,9 @@ pub fn Names.finish(mut names: Names) {
         names.scopes[at].parent = open[open.len() - 1]
         open.push(at)
     }
+    // What a namespace exports isn't exported by the file.
+    let top = [e.commonjs || names.scope_at(e.statement_start) == 0 for e in names.exports]
+    if top.contains(false) { names.exports = [names.exports[at].clone() for at in 0..top.len() if top[at]] }
     for (at, everywhere) in names.dynamic_at {
         let scope = names.scope_at(at)
         while everywhere && names.scopes[scope].kind is .Block | .Arrow | .Var | .Object | .Assigned { scope = names.scopes[scope].parent }

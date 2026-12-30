@@ -54,7 +54,7 @@ pub fn Follower.touched(mut f: Follower, root: str, x: Indexer) -> Option<Vec<st
     let now = std.sys.Clock.now()
     let caught = f.catch_up(root)
     let fresh = (caught ?? []).clone()
-    for path in fresh { if is_javascript(path) { f.recent.insert(path.clone(), now) } }
+    for path in fresh { if is_source(path) { f.recent.insert(path.clone(), now) } }
     let before = std.mem.replace(mut f.news, .None)
     if caught is .Some(_) && before is .Some(known) {
         let all = known.clone()

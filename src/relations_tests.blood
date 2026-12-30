@@ -206,7 +206,7 @@ test "relations say what they could not follow, and which symbol was meant" {
         let root = dir.path().clone()
         put(root, "a.js", "function one() {}\nclass A { go() {} }\nclass B { go() {} }\nfunction f(x) { x.go(); one(); }\nx[y]();\n")?
         put(root, "broken.js", "const x = ;\n")?
-        put(root, "c.ts", "")?
+        put(root, "c.py", "")?
         let _ = index_repository(root)?
         let page = find_callers(root, "one", false, ALL)?
         assert page.target == .Some("a.js#one")

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`): definitions, imports, calls and uses in types.
+
+### Changed
+
+- On Windows, MCP answers follow file events instead of reading every file.
+- A member that something may have overwritten is reported as ambiguous in more cases.
+- Requires Blood 0.0.28. Existing indexes are rebuilt by `index`.
+
 ## [0.1.0]
 
 ### Added

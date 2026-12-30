@@ -38,6 +38,13 @@ priv fn read_origin(text: [u8], at: i64) -> Option<Origin> {
         next = skip_space(text, next)
         if next == text.len { return if closed { .Some(origin) } else { .None } }
         if text[next] == 41 && !closed { closed = true; next = next + 1; continue }
+        // TypeScript's `x!`, `(x as T)` and `(x satisfies T)` are all `x`.
+        if text[next] == 33 && (next + 1 == text.len || text[next + 1] != 61) { next = next + 1; continue }
+        if text_of(text[next..word_end(text, next)]) is "as" | "satisfies" {
+            if closed { return if grouped { .None } else { .Some(origin) } }
+            next = type_end(text, next)
+            continue
+        }
         if text[next] == 63 { next = next + 1 }
         if next < text.len && text[next] == 91 && !(waited && !grouped) {
             let .Some((key, end)) = read_quoted(text, next, 93) else { return .None }
@@ -86,6 +93,16 @@ priv fn chain_end(text: [u8], from: u64) -> u64 {
     let end = word_end(text, from)
     while end > from && end + 1 < text.len && text[end] == 46 && word_end(text, end + 1) > end + 1 { end = word_end(text, end + 1) }
     end
+}
+
+/// Where the bracket closes that a type at byte `from` is in.
+priv fn type_end(text: [u8], from: u64) -> u64 {
+    let depth: u64 = 0
+    for at in from..text.len {
+        if text[at] is 40 | 91 | 123 { depth = depth + 1 }
+        if text[at] is 41 | 93 | 125 { if depth == 0 { return at }; depth = depth - 1 }
+    }
+    text.len
 }
 
 /// The text of the only argument in `("x")`, and the byte after it.

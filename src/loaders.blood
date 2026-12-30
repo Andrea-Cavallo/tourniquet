@@ -1,6 +1,6 @@
 namespace tourniquet
 
-/// Literal boundaries of a computed specifier. Never evaluate JavaScript.
+/// Literal boundaries of a computed specifier. Never evaluate code.
 pub struct LoadPattern {
     prefix: str = ""
     suffix: str = ""
@@ -15,7 +15,13 @@ pub fn LoadPattern.unbounded(p: LoadPattern) -> bool { p.prefix.is_empty() && p.
 /// Whether the loader can mean `file`, whose extension and `index` it may leave out.
 pub fn LoadPattern.matches(p: LoadPattern, file: str) -> bool {
     let names: Vec<str> = [file.clone()]
-    for extension in [".js", ".cjs", ".mjs", ".jsx"] { if file.ends_with(extension) { names.push(file[0..file.len() - extension.len()].clone()) } }
+    for (extension, dialect) in EXTENSIONS {
+        if !file.ends_with(extension) { continue }
+        let bare = file[0..file.len() - extension.len()].clone()
+        // TypeScript loads `a.ts` as `a.js`.
+        if dialect.is_typed() { names.push("$bare.${extension.replace("tsx", "js").replace("ts", "js")[1..]}") }
+        names.push(bare)
+    }
     let bare = names[names.len() - 1].clone()
     if bare.ends_with("/index") { names.push(bare[0..bare.len() - 6].clone()) }
     names.any() { name =>

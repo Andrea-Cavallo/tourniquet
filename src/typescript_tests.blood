@@ -1,0 +1,115 @@
+namespace tourniquet
+
+priv fn kinds(root: str, path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { BadGrammar } {
+    let extractor = Extractor.new()
+    let file = read_file(root, path, mut extractor)?
+    std.text.join(["${s.kind} ${s.qualified}" for s in file.facts.symbols], ", ")
+}
+
+/// Who uses `to`, as `path#caller relation status`.
+priv fn users(root: str, to: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    std.text.join(["${c.caller} ${c.relation} ${c.status}" for c in find_callers(root, to, false, ALL)?.calls], ", ")
+}
+
+priv fn calls_from(root: str, from: str) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    std.text.join(calls_with_status(root, from)?, ", ")
+}
+
+test "TypeScript definitions are found, overloads once" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.ts", r#"
+export interface Shape<T> { area(): number }
+export type Id = string
+export enum Color { Red, Green }
+namespace Tools { export function cut(): void {} }
+export abstract class Base<T> { abstract go(a: T): void; run(a: string): void; run(a: any) {} private handler = () => {}; static make<U>(): U { return null! } }
+export function pick(a: string): string
+export function pick(a: number): number
+export function pick(a: any) { return a }
+declare function outside(a: string): void
+declare const VERSION: string
+const wrap = <T,>(a: T): T => a
+"#)?
+        assert kinds(root, "a.ts")? == "interface Shape, type Id, enum Color, namespace Tools, function Tools.cut, class Base, method Base.go, method Base.run, method Base.handler, method Base.make, function pick, function outside, variable VERSION, function wrap"
+        put(root, "b.tsx", "export const Item = (p: Props) => <b>{p.name}</b>\nexport function List() { return <Item name=\"x\" /> }\n")?
+        put(root, "qt.ts", "<?xml version=\"1.0\"?>\n<!DOCTYPE TS><TS></TS>\n")?
+        assert kinds(root, "b.tsx")? == "function Item, function List"
+        assert kinds(root, "qt.ts")? == ""
+        let report = index_repository(root)?
+        assert report.syntax_errors == []
+        assert users(root, "b.tsx#Item")? == "b.tsx#List reference resolved"
+    }
+}
+
+test "TypeScript calls resolve through types, imports and assertions" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "lib.ts", r#"
+export async function load<T>(a: T): Promise<T> { return a }
+export const api = { go() {}, stop() {}, keep() {} }
+export class Store<T> { get(): T { return this.read() } private read(): T { return null! } }
+export interface Options { store: Store<string> }
+export default class Main extends Store<number> { constructor(private readonly go: Options) { super() } use() { this.get(); this.go() } go() {} }
+"#)?
+        put(root, "old.ts", "function old() {}\nexport = old\n")?
+        put(root, "old.js", "module.exports = function compiled() {}\n")?
+        put(root, "main.ts", r#"
+import Main, { load, api, Store, type Options } from "./lib.js"
+import old = require("./old")
+import type { Options as O } from "./lib"
+async function use(o: Options, p: O) {
+  await load<string>("a"); !load<string>("a"); load<string>("a")
+  old(); new Main(o); new Store<string>();
+  api!.keep(); (api as any).keep(); (api satisfies object).keep()
+  api.go(); api.stop()
+}
+(api as any).go = null;
+api!.stop = null
+"#)?
+        put(root, "plain.js", "import { load } from './lib'\nfunction use() { load() }\n")?
+        let _ = index_repository(root)?
+        assert calls_from(root, "main.ts#use")? == "load resolved, load resolved, load resolved, old resolved, Main resolved, Store resolved, api!.keep resolved, (api as any).keep resolved, (api satisfies object).keep resolved, api.go ambiguous, api.stop ambiguous"
+        assert calls_from(root, "plain.js#use")? == "load resolved"
+        assert calls_from(root, "lib.ts#Main.use")? == "this.get resolved, this.go ambiguous"
+        assert users(root, "old.ts#old")? == "main.ts#use call resolved"
+        assert users(root, "lib.ts#Options")? == "lib.ts#Main.constructor reference resolved, main.ts#use reference resolved, main.ts#use reference resolved"
+    }
+}
+
+test "types, type parameters and namespaces never stand for a function" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put_cases(root, [
+            ("both.ts", "const Item = () => {}\ntype Item = string\nfunction use(a: Item) { Item() }"),
+            ("param.ts", "class T {}\nfunction use<T>(a: T): T { return a }\ntype F = (swap: T) => void\nfunction call() { swap() }"),
+            ("space.ts", "namespace N { export function go() {} }\nnamespace N { swap() }\nexport function other() {}"),
+            ("space_user.ts", "import { go } from './space'\nfunction use() { go() }"),
+            ("ns.ts", "import * as ns from './both'\nclass Foo {}\nlet a: ns.Foo"),
+            ("dec.ts", "class A { @dec go() {} @dec() static make() {} @dec() field = () => {}; keep() {} use() { this.go(); this.field(); this.keep(); A.make() } }"),
+            ("dec.js", "class A { @dec go() {} keep() {} use() { this.go(); this.keep() } }"),
+            ("real.js", "export function real() {}"), ("real.d.ts", "export function real(): void"),
+            ("real_user.ts", "import { real } from './real.js'\nimport { real as same } from './real'\nfunction use() { real(); same() }"),
+            ("merged.ts", "class A { go() {} }\ninterface A { x: number }\nfunction use() { new A() }"),
+        ])?
+        let _ = index_repository(root)?
+        assert calls_from(root, "both.ts#use")? == "Item resolved"
+        assert users(root, "both.ts#Item")? == "both.ts#use call resolved"
+        assert users(root, "both.ts#Item~2")? == "both.ts#use reference resolved"
+        assert users(root, "param.ts#T")? == "param.ts#F reference resolved"
+        assert calls_from(root, "param.ts#call")? == "swap resolved"
+        assert calls_from(root, "space.ts#N~2")? == "swap ambiguous"
+        assert calls_from(root, "space_user.ts#use")? == "go unresolved"
+        assert users(root, "ns.ts#Foo")? == ""
+        assert calls_from(root, "dec.ts#A.use")? == "this.go ambiguous, this.field ambiguous, this.keep resolved, A.make ambiguous"
+        assert calls_from(root, "dec.js#A.use")? == "this.go ambiguous, this.keep resolved"
+        assert users(root, "real.js#real")? == "real_user.ts#use call resolved, real_user.ts#use call resolved"
+        assert calls_from(root, "merged.ts#use")? == "A resolved"
+    }
+}

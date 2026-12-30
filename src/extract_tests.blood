@@ -21,8 +21,8 @@ const LIMIT = 10;
 "#
 
 priv fn facts_of(source: str) -> FileFacts needs { std.sys.Random } fails { BadGrammar } {
-    let extractor = Extractor.new()?
-    extractor.extract("a.js", std.bytes.of_str(source).view_of())
+    let extractor = Extractor.new()
+    extractor.extract("a.js", std.bytes.of_str(source).view_of())?
 }
 
 priv fn names(symbols: [Symbol]) -> Vec<str> {

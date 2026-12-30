@@ -4,12 +4,12 @@ pub const INDEX_DIR: str = ".tourniquet"
 
 /// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
 /// `index` starts again from nothing.
-pub const SCHEMA_VERSION: str = "13"
+pub const SCHEMA_VERSION: str = "14"
 
 /// How long to wait for another process that is using the index.
 priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)
 
-priv const PARSER_VERSION: str = "tree-sitter-javascript 58404d8c"
+priv const PARSER_VERSION: str = "tree-sitter-javascript 58404d8c, tree-sitter-typescript 75b3874e"
 
 priv const SCHEMA: str = r#"
 DROP TABLE IF EXISTS files;
@@ -284,7 +284,7 @@ priv fn write_changes(mut tx: bsqlite.Database, linker: Linker, rows: [Rows], fo
     let into = [Batch.new("files", 5), Batch.new("symbols", 12), Batch.new("imports", 6), Batch.new("relations", 11), Batch.new("loaders", 6)]
     for at in changed {
         let f = linker.files[at]
-        into[0].add(mut tx, [text(f.path), text("javascript"), text(f.status), text(f.fingerprint), text(rows[at].digest)])?
+        into[0].add(mut tx, [text(f.path), text((dialect_of(f.path) ?? .JavaScript).language()), text(f.status), text(f.fingerprint), text(rows[at].digest)])?
         // Only when everything is written anew.
         if rows[at].left_out { add_rows(mut into, mut tx, file_rows(linker, at))? } else { add_rows(mut into, mut tx, rows[at])? }
     }
@@ -293,7 +293,7 @@ priv fn write_changes(mut tx: bsqlite.Database, linker: Linker, rows: [Rows], fo
     let _ = tx.exec("DELETE FROM metadata")?
     for (key, value) in [
         ("schema", SCHEMA_VERSION.clone()), ("revision", "${now.revision}"),
-        ("parser.javascript", PARSER_VERSION.clone()), ("config", "max_file_bytes=$MAX_FILE_BYTES"),
+        ("parser", PARSER_VERSION.clone()), ("config", "max_file_bytes=$MAX_FILE_BYTES"),
         ("unsupported", "${now.unsupported}"), ("unread", "${now.unread}"), ("computed_calls", "${now.computed_calls}"),
     ] {
         let _ = tx.exec_params("INSERT INTO metadata VALUES (?, ?)", [text(key), text(value)])?
@@ -418,7 +418,7 @@ priv fn stored_metadata(mut db: bsqlite.Database) -> Option<Metadata> needs { st
     let rows = db.query("SELECT key, value FROM metadata")?
     let values = Map.new<str, str>()
     for row in 0..rows.len() { values.insert(text_cell(rows, row, 0)?, text_cell(rows, row, 1)?) }
-    let made_by = ["schema", "parser.javascript", "config"]
+    let made_by = ["schema", "parser", "config"]
     let expected = [SCHEMA_VERSION.clone(), PARSER_VERSION.clone(), "max_file_bytes=$MAX_FILE_BYTES"]
     for at in 0..made_by.len() { if (values.lookup(made_by[at]) ?? "") != expected[at] { return .None } }
     .Some(Metadata {

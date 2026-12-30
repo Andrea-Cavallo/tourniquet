@@ -97,13 +97,13 @@ priv fn read_working_tree(root: str) -> WorkingTree needs { std.sys.Fs, std.sys.
             if work.read_pair(root, mut store, tree, entry.path, path, !recased) is .Some(pair) { pairs.push(move pair) }
         }
         work.match_renames(mut pairs)
-        let extractor = Extractor.new()?
-        for pair in pairs { work.compare(root, pair, mut extractor) }
+        let extractor = Extractor.new()
+        for pair in pairs { work.compare(root, pair, mut extractor)? }
         work.finish()
         work
     } catch {
         git.Error.NotARepo => fail Failure { message: "not a Git repository: `--diff` needs one" }
-        BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" }
+        BadGrammar { reason } => fail Failure { message: "grammar: $reason" }
         std.sys.IoError { path, .. } => fail Failure { message: "can't read $path" }
         e => fail Failure { message: "can't read the Git repository: $e" }
     }
@@ -142,7 +142,7 @@ priv fn WorkingTree.read_pair(mut w: WorkingTree, root: str, mut store: git.obje
     try {
         if on_disk && std.sys.Fs.exists(file)? {
             if std.sys.Fs.stat(file)?.len > MAX_FILE_BYTES {
-                if is_javascript(path) { w.report.partial.push("$path: larger than $MAX_FILE_BYTES bytes") } else { w.report.unsupported_changes = w.report.unsupported_changes + 1 }
+                if is_source(path) { w.report.partial.push("$path: larger than $MAX_FILE_BYTES bytes") } else { w.report.unsupported_changes = w.report.unsupported_changes + 1 }
                 return .None
             }
             pair.new = .Some(std.sys.Fs.read(file)?)
@@ -151,7 +151,7 @@ priv fn WorkingTree.read_pair(mut w: WorkingTree, root: str, mut store: git.obje
         std.sys.IoError { .. } => { w.report.partial.push("$path: can't be read"); return .None }
     }
     if !pair.unreadable && same_text(pair) { return .None }
-    if !is_javascript(path) { w.report.unsupported_changes = w.report.unsupported_changes + 1; return .None }
+    if !is_source(path) { w.report.unsupported_changes = w.report.unsupported_changes + 1; return .None }
     .Some(pair)
 }
 
@@ -221,9 +221,9 @@ priv fn similarity(a: [u8], b: [u8]) -> u64 {
     if all == 0 { 0 } else { found.equal * 200 / all }
 }
 
-priv fn WorkingTree.compare(mut w: WorkingTree, root: str, pair: Pair, mut extractor: Extractor) needs { std.sys.Fs } {
-    let old = side(pair.old_path, pair.old, mut extractor)
-    let new = side(pair.path, pair.new, mut extractor)
+priv fn WorkingTree.compare(mut w: WorkingTree, root: str, pair: Pair, mut extractor: Extractor) needs { std.sys.Fs, std.sys.Random } fails { BadGrammar } {
+    let old = side(pair.old_path, pair.old, mut extractor)?
+    let new = side(pair.path, pair.new, mut extractor)?
     if pair.new is .Some(_) { w.now.push(pair.path.clone()); w.after.push(new.file.clone()) }
     if old.file.facts.syntax_errors || new.file.facts.syntax_errors { w.report.partial.push("${pair.path}: has syntax errors, so some definitions may be missing") }
     if pair.unreadable {
@@ -315,9 +315,9 @@ priv fn inside(whole: Set<str>, c: Change) -> bool {
 /// One version of a file, ready to be asked what its changed lines belong to.
 priv struct Side { file: IndexedFile, source: Vec<u8> }
 
-priv fn side(path: str, source: Option<Vec<u8>>, mut extractor: Extractor) -> Side {
+priv fn side(path: str, source: Option<Vec<u8>>, mut extractor: Extractor) -> Side needs { std.sys.Random } fails { BadGrammar } {
     let bytes: Vec<u8> = match source { .Some(b) => unix_lines(b.view_of()), .None => [] }
-    let facts = extractor.extract(path, bytes.view_of())
+    let facts = extractor.extract(path, bytes.view_of())?
     Side { file: IndexedFile { path: path.clone(), status: "ok", fingerprint: "", facts }, source: bytes }
 }
 
@@ -458,9 +458,11 @@ priv fn Side.users(s: Side, root: str, before: Set<str>, after: Set<str>) -> Set
 pub fn WorkingTree.previous_uses(w: WorkingTree, root: str) -> Map<str, Vec<Call>> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
     let out = Map.new<str, Vec<Call>>()
     if w.before.is_empty() { return out }
-    let extractor = try { Extractor.new()? } catch { BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" } }
+    let extractor = Extractor.new()
     let found = discover(root)
-    let same = [read_file(root, path, mut extractor) for path in found.paths if !w.now.contains(path)]
+    let same = try { [read_file(root, path, mut extractor)? for path in found.paths if !w.now.contains(path)] } catch {
+        BadGrammar { reason } => fail Failure { message: "grammar: $reason" }
+    }
     let now = whole_graph(root, same.clone(), w.after, found.configs)
     let then = whole_graph(root, move same, w.before, found.configs)
     let uses: Set<str> = Set.new<str>()

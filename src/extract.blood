@@ -41,6 +41,8 @@ pub struct CallSite {
     /// Where the name called ends.
     pub construct: bool = false
     pub callee_end: i64
+    /// Where only a type can stand.
+    pub typed: bool = false
 }
 
 /// A computed module load. Retain the source separately from the pattern used for matching.
@@ -127,23 +129,30 @@ priv const JAVASCRIPT_QUERY: str = r#"
 (MISSING) @error
 "#
 
-/// A parser and its compiled query, reused for every file of one indexing run.
+/// A parser and its compiled queries, reused for every file of one indexing run.
 pub struct Extractor {
-    priv language: tree_sitter.Language
-    priv query: tree_sitter.Query
-    priv names_query: tree_sitter.Query
     priv parser: tree_sitter.Parser
+    /// Loaded when the first file needs them.
+    priv grammars: Vec<Grammar>
 }
 
-pub fn Extractor.new() -> Extractor needs { std.sys.Random } fails { BadGrammar } {
-    let language = javascript_language()?
-    let parser = tree_sitter.parser_new()
-    if !tree_sitter.parser_set_scanner(mut parser, language) {
-        fail BadGrammar { reason: "no external scanner for JavaScript" }
+priv struct Grammar { dialect: Dialect, language: tree_sitter.Language, query: tree_sitter.Query, names_query: tree_sitter.Query }
+
+pub fn Extractor.new() -> Extractor { Extractor { parser: tree_sitter.parser_new(), grammars: [] } }
+
+/// Which of the grammars is the one for `dialect`.
+priv fn Extractor.grammar(mut x: Extractor, dialect: Dialect) -> u64 needs { std.sys.Random } fails { BadGrammar } {
+    for at in 0..x.grammars.len() { if x.grammars[at].dialect == dialect { return at } }
+    let language = match dialect {
+        .JavaScript => load_grammar(JAVASCRIPT_DEFLATED, JAVASCRIPT_LEN)?
+        .TypeScript => load_grammar(TYPESCRIPT_DEFLATED, TYPESCRIPT_LEN)?
+        .Tsx => load_grammar(TSX_DEFLATED, TSX_LEN)?
     }
-    let query = compile(language, JAVASCRIPT_QUERY)?
-    let names_query = compile(language, NAMES_QUERY)?
-    Extractor { language, query, names_query, parser }
+    let (main, names) = queries(dialect)
+    let query = compile(language, main)?
+    let names_query = compile(language, names)?
+    x.grammars.push(Grammar { dialect, language, query, names_query })
+    x.grammars.len() - 1
 }
 
 priv fn compile(language: tree_sitter.Language, query: str) -> tree_sitter.Query needs { std.sys.Random } fails { BadGrammar } {
@@ -155,9 +164,9 @@ priv fn compile(language: tree_sitter.Language, query: str) -> tree_sitter.Query
     }
 }
 
-priv fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
+priv fn load_grammar(deflated: [u8], size: u64) -> tree_sitter.Language fails { BadGrammar } {
     try {
-        let table = std.compress.deflate.inflate_raw(JAVASCRIPT_DEFLATED, JAVASCRIPT_LEN)?
+        let table = std.compress.deflate.inflate_raw(deflated, size)?
         tree_sitter.load_language(table.view_of())?
     } catch {
         tree_sitter.BadTable { msg } => fail BadGrammar { reason: msg }
@@ -165,15 +174,20 @@ priv fn javascript_language() -> tree_sitter.Language fails { BadGrammar } {
     }
 }
 
-/// Everything the index stores about one JavaScript file, in source order.
+/// Everything the index stores about one file, in source order.
 ///
 /// The Blood runtime gives up at the first syntax error, so the rest of the file is parsed again
 /// from the next line that can start a statement. What came before is blanked, which keeps every
 /// offset and line number true.
-pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts {
+pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts needs { std.sys.Random } fails { BadGrammar } {
     let facts = FileFacts.none()
+    let dialect = dialect_of(path) ?? .JavaScript
+    if dialect.is_typed() && is_other_format(source) { return facts }
+    let grammar = x.grammar(dialect)?
+    if !tree_sitter.parser_set_scanner(mut x.parser, x.grammars[grammar].language) { fail BadGrammar { reason: "no external scanner for ${dialect.language()}" } }
+    let signatures: Set<i64> = Set.new<i64>()
     let required: Set<i64> = Set.new<i64>()
-    let stopped = x.scan(path, source, mut facts, mut required)
+    let stopped = x.scan(grammar, path, source, mut facts, mut required, mut signatures)
     let resumes: u64 = 0
     let rest: Vec<u8> = []
     while stopped is .Some(at) && resumes < MAX_RESUMES {
@@ -181,12 +195,13 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
         let before = facts.symbols.len()
         if rest.is_empty() { rest = source.to_vec() }
         for i in 0..from { if rest[i] != 10 { rest[i] = 32 } }
-        stopped = x.scan(path, rest.view_of(), mut facts, mut required)
+        stopped = x.scan(grammar, path, rest.view_of(), mut facts, mut required, mut signatures)
         for i in before..facts.symbols.len() { facts.symbols[i].recovered = true }
         resumes = resumes + 1
     }
-    facts.names.strict = facts.names.strict || path.ends_with(".mjs")
+    facts.names.strict = facts.names.strict || dialect.is_typed() || path.ends_with(".mjs")
     facts.names.finish()
+    drop_overloads(mut facts, signatures)
     let names = facts.names
     facts.loaders.retain() { c => !(c.expression.starts_with("require") && names.shadows("require", c.start_byte)) }
     facts.imports.retain() { i => i.kind != "require" || !names.shadows("require", i.start_byte) }
@@ -208,18 +223,23 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
 }
 
 /// Adds one parse's findings to `facts`. Returns the byte where the parser gave up, if it did.
-priv fn Extractor.scan(mut x: Extractor, path: str, source: [u8], mut facts: FileFacts, mut required: Set<i64>) -> Option<u64> {
-    let tree = tree_sitter.parse_fresh(mut x.parser, x.language, source)
-    facts.names.scan(x.names_query, x.language, tree, source)
+priv fn Extractor.scan(mut x: Extractor, grammar: u64, path: str, source: [u8], mut facts: FileFacts, mut required: Set<i64>, mut signatures: Set<i64>) -> Option<u64> {
+    let tree = tree_sitter.parse_fresh(mut x.parser, x.grammars[grammar].language, source)
+    let g = x.grammars[grammar]
+    facts.names.scan(g.names_query, g.language, tree, source)
     let cursor = tree_sitter.query_cursor_new()
     tree_sitter.query_cursor_exec_root(mut cursor, tree)
     let stopped: Option<u64> = .None
     let loads: Set<i64> = Set.new<i64>()
-    while tree_sitter.query_cursor_next_match(mut cursor, x.query, tree, x.language) is .Some(m) {
-        let found = Match.read(x.query, source, tree_sitter.query_cursor_captures(cursor, m))
+    while tree_sitter.query_cursor_next_match(mut cursor, g.query, tree, g.language) is .Some(m) {
+        let found = Match.read(g.query, source, tree_sitter.query_cursor_captures(cursor, m))
         match found.kind {
             // `"GET /users": () => {}` has no name to look for.
-            "function" | "class" | "method" | "variable" => if word_end(std.bytes.of_str(found.name).view_of(), 0) == found.name.len() || found.kind == "method" { facts.symbols.push(found.symbol(path, source)) }
+            "interface" | "type" | "enum" | "namespace" => facts.symbols.push(found.symbol(path, source))
+            "function" | "class" | "method" | "variable" => if word_end(std.bytes.of_str(found.name).view_of(), 0) == found.name.len() || found.kind == "method" {
+                facts.symbols.push(found.symbol(path, source))
+                if found.body_byte < 0 && found.kind is "function" | "method" { let _ = signatures.insert(found.start_byte) }
+            }
             "import" | "export" => facts.imports.push(found.dependency())
             // Only the first argument that isn't a comment says what is loaded.
             "late" => if found.name is "require" | "import" && !found.receiver.starts_with("/*") && !found.receiver.starts_with("//") && loads.insert(found.start_byte) {

@@ -13,7 +13,8 @@ Package {
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "mcp", source: .Blood, caps: [] }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
-        Dep { name: "tree_sitter", source: .Blood, caps: [.Random] }
+        // v0.0.28 with the TypeScript scanner added, which the official package doesn't have.
+        Dep { name: "tree_sitter", source: .Git { url: "https://github.com/Andrea-Cavallo/blood.git", rev: "b0a5d8421baa2cb0d9ae7711a361def304b1e236", path: "pkg/tree_sitter" }, caps: [.Random] }
         Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
