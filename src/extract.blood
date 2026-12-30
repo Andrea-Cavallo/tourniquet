@@ -92,7 +92,7 @@ priv const JAVASCRIPT_QUERY: str = r#"
 (call_expression function: (import) arguments: (arguments . (string) @dynamic))
 (call_expression function: (identifier) @loader arguments: (arguments . (string) @require))
 
-(call_expression function: (identifier) @callee) @call
+(call_expression function: [(identifier) (super)] @callee) @call
 (call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call
 (call_expression function: [(subscript_expression) (call_expression)
   (parenthesized_expression [(ternary_expression) (binary_expression) (sequence_expression)])] @receiver) @call

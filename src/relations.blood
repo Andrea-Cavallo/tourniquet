@@ -280,7 +280,7 @@ priv fn possible_uses(mut db: bsqlite.Database, name: str, ids: Set<str>) -> Vec
     let rows = db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.callee = ? ORDER BY r.path, r.start_byte, r.end_byte", [text(name)])?
     let sites = read_sites(rows)?
     sites.retain() { s =>
-        if s.call.status == "unresolved" { true } else { s.call.method == "this" && !ids.contains(s.target) }
+        if s.call.status == "unresolved" { true } else { s.call.method is "this" | "inherited:this" && !ids.contains(s.target) }
     }
     sites
 }
@@ -307,11 +307,11 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
 priv fn callees_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, page: Page) -> CallPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let sites: Vec<Site> = []
     if !target.ids.is_empty() {
-        let rows = db.query_params("SELECT $SITE_COLUMNS, r.start_byte, r.end_byte FROM relations r JOIN files f ON f.path = r.path WHERE r.caller = ? ORDER BY r.start_byte, r.end_byte, r.target", [text(target.ids[0])])?
-        let last: (i64, i64) = (-1, -1)
+        let rows = db.query_params("SELECT $SITE_COLUMNS, r.start_byte, r.end_byte FROM relations r JOIN files f ON f.path = r.path WHERE r.caller = ? ORDER BY r.start_byte, r.end_byte, r.kind, r.target", [text(target.ids[0])])?
+        let last: (i64, i64, str) = (-1, -1, "")
         let all = read_sites(rows)?
         for row in 0..all.len() {
-            let place = (int_cell(rows, row, 10)?, int_cell(rows, row, 11)?)
+            let place = (int_cell(rows, row, 10)?, int_cell(rows, row, 11)?, all[row].call.relation.clone())
             // The candidates of one ambiguous call are rows in a row.
             if place != last { sites.push(all[row].clone()) }
             last = place

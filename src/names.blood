@@ -34,23 +34,57 @@ pub struct Binding {
     pub name: str
     pub at: i64
     pub outside: bool
-    /// Where the declaration ends, which is how its symbol is found; -1 for parameters and the like.
+    /// Where the declaration is, which is how its symbol is found; -1 for parameters and the like.
+    pub start: i64
     pub end: i64
-    /// For imports: the text of the module string, and the name wanted from it, `default`, or `*`
-    /// for the whole module.
-    pub source: str
-    pub imported: str
-    /// Imported with `require`.
-    pub required: bool
+    /// Nothing when the value can't be followed.
+    pub origin: Option<Origin>
 }
 
-/// A name read at `start`. With an `owner`, the use is `owner.name`.
+/// Where a value is read from: `base.path...`, or `path` of what a module offers.
+pub struct Origin {
+    /// Empty for a module.
+    pub base: str
+    /// Where `base` is read.
+    pub at: i64
+    /// The text of the module string, without its quotes.
+    pub source: str
+    /// Loaded with `require`.
+    pub required: bool
+    pub path: Vec<str>
+    /// A default can take its place.
+    pub unsure: bool
+}
+
+/// A piece of a destructuring pattern.
+priv struct Part { kind: PartKind, start: i64, end: i64, line: i64, key: str, key_start: i64, key_end: i64, origin: Option<Origin> }
+
+@derive(Copy, Eq)
+priv enum PartKind {
+    /// The whole left side of a declaration whose value comes from `origin`.
+    Whole,
+    /// Holds the property `key` of what is around it.
+    Key,
+    /// May hold its default instead.
+    Default,
+    /// Holds something that isn't followed.
+    Lost,
+}
+
+/// A name read at `start`. With an `owner`, which can be any expression, the use is `owner.name`.
 pub struct Use {
     pub name: str
     pub owner: str
     pub line: i64
     pub start: i64
     pub end: i64
+}
+
+/// The first name read: `a` in `a.b.c`.
+pub fn Use.base(u: Use) -> str {
+    if u.owner.is_empty() { return u.name.clone() }
+    let bytes = std.bytes.of_str(u.owner)
+    text_of(bytes.view_of()[0..word_end(bytes.view_of(), 0)])
 }
 
 /// One name a file offers to others: `default`, `*` for `export *`, or `=` for `module.exports`.
@@ -67,6 +101,8 @@ pub struct Export {
     pub detachable: bool
     /// Written inside `module.exports = { ... }`.
     pub in_object: bool
+    /// Stands for this instead of `local`.
+    pub origin: Option<Origin>
     /// Assigned a value that isn't followed.
     pub unknown: bool
     /// Where the whole assignment ends.
@@ -92,18 +128,23 @@ pub struct Names {
     pub exports: Vec<Export>
     pub members: Vec<Member>
     pub assigned: Vec<Use>
-    /// Properties assigned something other than a function: `owner.name = value`.
+    /// Properties assigned something other than a function: `owner.name = value`. Class fields have no
+    /// owner.
     pub replaced: Vec<Use>
+    /// What each `extends` names, by where the body of the class ends; nothing when that isn't followed.
+    pub parents: Map<i64, Option<Origin>>
     /// Where static methods and fields start.
     pub statics: Set<i64>
     /// Names that only declare or export something, by first byte.
     pub not_uses: Set<i64>
+    /// Only until `finish`.
+    priv parts: Vec<Part>
 }
 
 pub fn Names.new() -> Names {
     Names {
-        scopes: [], bindings: [], uses: [], exports: [], members: [], assigned: [], replaced: [],
-        statics: Set.new<i64>(), not_uses: Set.new<i64>(),
+        scopes: [], bindings: [], uses: [], exports: [], members: [], assigned: [], replaced: [], parents: Map.new<i64, Option<Origin>>(),
+        statics: Set.new<i64>(), not_uses: Set.new<i64>(), parts: [],
     }
 }
 
@@ -116,6 +157,7 @@ priv const NAMES_QUERY: str = r#"
 (class_body) @class
 (field_definition) @field
 (class_static_block) @static_block
+(class name: (identifier)) @block
 (object) @object
 (variable_declaration) @var
 (for_in_statement kind: "var" left: (_) @var)
@@ -129,12 +171,19 @@ priv const NAMES_QUERY: str = r#"
 (function_expression name: (identifier) @name) @declared
 (generator_function name: (identifier) @name) @declared
 (class_declaration name: (identifier) @name) @declared
+(class name: (identifier) @name) @declared
 (variable_declarator name: (identifier) @name) @declared
 (formal_parameters (identifier) @local)
 (arrow_function parameter: (identifier) @local)
 (catch_clause parameter: (identifier) @local)
 (for_in_statement left: (identifier) @local)
 (shorthand_property_identifier_pattern) @local
+(shorthand_property_identifier_pattern) @shorthand
+(pair_pattern key: [(property_identifier) (string)] @key value: (_) @bound) @pair
+(pair_pattern key: [(computed_property_name) (number)]) @lost
+[(array_pattern) (rest_pattern)] @lost
+[(assignment_pattern right: (_) @fallback) (object_assignment_pattern right: (_) @fallback)] @default
+(variable_declarator name: [(identifier) (object_pattern)] @bound value: (_) @value) @whole
 (pair_pattern value: (identifier) @local)
 (assignment_pattern left: (identifier) @local)
 (rest_pattern (identifier) @local)
@@ -144,19 +193,6 @@ priv const NAMES_QUERY: str = r#"
 (import_statement (import_clause (namespace_import (identifier) @name)) source: (string) @from) @import_all
 (import_statement (import_clause (named_imports (import_specifier name: (identifier) @name !alias))) source: (string) @from) @import_one
 (import_statement (import_clause (named_imports (import_specifier name: [(_) "default"] @wanted alias: (identifier) @name))) source: (string) @from) @import_one
-(variable_declarator name: (identifier) @name
-  value: [(call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
-    (await_expression (call_expression function: (import) arguments: (arguments . (string) @from)))]) @import_all
-(variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @name)
-  value: [(call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
-    (await_expression (call_expression function: (import) arguments: (arguments . (string) @from)))]) @import_one
-(variable_declarator name: (object_pattern (pair_pattern key: (property_identifier) @wanted value: (identifier) @name))
-  value: [(call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
-    (await_expression (call_expression function: (import) arguments: (arguments . (string) @from)))]) @import_one
-(variable_declarator name: (identifier) @name
-  value: (member_expression
-    object: (call_expression function: (identifier) @loader arguments: (arguments . (string) @from))
-    property: (property_identifier) @wanted)) @import_one
 
 (export_statement declaration: (_ name: (identifier) @name)) @export
 (export_statement declaration: (_ (variable_declarator name: (identifier) @name))) @export
@@ -170,15 +206,7 @@ priv const NAMES_QUERY: str = r#"
 (export_statement "*" source: (string) @from) @export_star
 (assignment_expression
   left: (member_expression object: (identifier) @owner property: (property_identifier) @wanted)
-  right: (identifier) @name) @assign_name
-(assignment_expression
-  left: (member_expression object: (identifier) @owner property: (property_identifier) @wanted)
   right: [(function_expression) (arrow_function)]) @assign_function
-(assignment_expression
-  left: (member_expression
-    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-    property: (property_identifier) @wanted)
-  right: (identifier) @name) @assign_name
 (assignment_expression
   left: (member_expression
     object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
@@ -192,6 +220,9 @@ priv const NAMES_QUERY: str = r#"
   right: (object (pair key: (property_identifier) @wanted value: (identifier) @name))) @export_key
 (assignment_expression
   left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+  right: (object (pair key: (property_identifier) @wanted value: [(member_expression) (call_expression)] @value))) @export_key
+(assignment_expression
+  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
   right: (object [
     (pair key: (property_identifier) @wanted value: [(function_expression) (arrow_function)])
     (method_definition name: (property_identifier) @wanted)] @part)) @export_function
@@ -199,10 +230,13 @@ priv const NAMES_QUERY: str = r#"
 (variable_declarator name: (identifier) @owner value: (object [
   (pair key: (property_identifier) @wanted value: [(function_expression) (arrow_function)])
   (method_definition name: (property_identifier) @wanted)] @part)) @member
+(class_declaration (class_heritage (_) @value)) @extends
+(class (class_heritage (_) @value)) @extends
+(field_definition property: (property_identifier) @name) @own
 (assignment_expression left: (identifier) @assigned)
 (augmented_assignment_expression left: (identifier) @assigned)
-[(assignment_expression left: (member_expression object: [(identifier) (this)] @owner property: (property_identifier) @name) right: (_) @value)
- (augmented_assignment_expression left: (member_expression object: [(identifier) (this)] @owner property: (property_identifier) @name) right: (_) @value)
+[(assignment_expression left: (member_expression object: (_) @owner property: (property_identifier) @name) right: (_) @value)
+ (augmented_assignment_expression left: (member_expression object: (_) @owner property: (property_identifier) @name) right: (_) @value)
 ] @replaced
 (assignment_expression
   left: (member_expression
@@ -210,13 +244,12 @@ priv const NAMES_QUERY: str = r#"
     property: (property_identifier) @name)
   right: (_) @value) @replaced
 
-(class name: (identifier) @ignored)
 (jsx_closing_element name: (identifier) @ignored)
 (jsx_opening_element name: (identifier) @tag)
 (jsx_self_closing_element name: (identifier) @tag)
 (identifier) @use
 (shorthand_property_identifier) @use
-(member_expression object: [(identifier) (this)] @owner property: (property_identifier) @name) @access
+(member_expression object: (_) @owner property: (property_identifier) @name) @access
 "#
 
 /// One match of `NAMES_QUERY`, read out of its captures.
@@ -231,10 +264,17 @@ priv struct NameMatch {
     wanted_start: i64 = -1
     owner: str = ""
     module: str = ""
-    loader: str = ""
     from: str = ""
     part_end: i64 = -1
-    value: str = ""
+    key: str = ""
+    key_start: i64 = -1
+    key_end: i64 = -1
+    bound: i64 = -1
+    bound_end: i64 = -1
+    fallback: i64 = -1
+    fallback_end: i64 = -1
+    origin: Option<Origin> = .None
+    voided: bool = false
 }
 
 priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitter.QueryCapture]) -> NameMatch {
@@ -246,10 +286,17 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
         match label {
             "name" => { m.name = text_of(text); m.name_start = start }
             "wanted" => { m.wanted = text_of(text); m.wanted_start = start }
-            "owner" => m.owner = text_of(text)
+            "owner" => m.owner = if text.len > MAX_RECEIVER { "(expression)" } else { text_of(text) }
             "module" => m.module = text_of(text)
-            "loader" => m.loader = text_of(text)
-            "value" => m.value = text_of(text[0..std.num.min(text.len, 4)])
+            "key" => {
+                let quoted = text[0] == 34 || text[0] == 39
+                m.key = if quoted { string_value(unquoted(text)) } else { text_of(text) }
+                m.key_start = start
+                m.key_end = c.node.end_byte.to_i64()
+            }
+            "bound" => { m.bound = start; m.bound_end = c.node.end_byte.to_i64() }
+            "fallback" => { m.fallback = start; m.fallback_end = c.node.end_byte.to_i64() }
+            "value" => { m.origin = read_origin(text, start); m.voided = text_of(text[0..std.num.min(text.len, 4)]) == "void" }
             "from" => m.from = unquoted(text)
             "part" => m.part_end = c.node.end_byte.to_i64()
             _ => {
@@ -257,7 +304,7 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
                 m.end = c.node.end_byte.to_i64()
                 m.line = c.node.start_point.row.to_i64() + 1
                 // The name is the whole match: `(identifier) @use`.
-                if label is "use" | "local" | "assigned" | "tag" { m.name = text_of(text); m.name_start = start }
+                if label is "use" | "local" | "assigned" | "tag" | "shorthand" { m.name = text_of(text); m.name_start = start }
                 m.kind = label
             }
         }
@@ -287,19 +334,30 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "static" => { let _ = names.statics.insert(m.start) }
             "ignored" => { let _ = names.not_uses.insert(m.start) }
             "replaced" => names.replace(m)
+            // A field hides the method it would inherit. Those that hold a function are methods too.
+            "own" => names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
+            "extends" => names.parents.insert(m.end, m.origin.clone())
             // `<div>` is an element of the page, `<Item>` a component.
             "tag" => if std.text.is_ascii_lower(source[m.start.to_u64()]) { let _ = names.not_uses.insert(m.start) }
             "use" => names.uses.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
             "access" => names.uses.push(Use { name: m.name.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
             "assigned" => names.assigned.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
             "member" => names.members.push(Member { owner: m.owner.clone(), at: m.start, name: m.wanted.clone(), end: m.part_end })
-            "declared" | "declared_outside" => names.declare(mut declared, m, m.end, "")
-            "local" => names.declare(mut declared, m, -1, "")
-            "import_default" => names.declare(mut declared, m, -1, "default")
-            "import_all" => if m.loader is "" | "require" { names.declare(mut declared, m, -1, "*") }
-            "import_one" => if m.loader is "" | "require" {
-                names.declare(mut declared, m, -1, if m.wanted.is_empty() { m.name } else { m.wanted })
+            "declared" | "declared_outside" => names.declare(mut declared, m, m.end, .None)
+            "local" => names.declare(mut declared, m, -1, .None)
+            "import_default" => names.declare(mut declared, m, -1, .Some(["default"]))
+            "import_all" => names.declare(mut declared, m, -1, .Some([]))
+            "import_one" => names.declare(mut declared, m, -1, .Some([if m.wanted.is_empty() { m.name.clone() } else { m.wanted.clone() }]))
+            "whole" => if m.origin is .Some(_) { names.part(.Whole, m, m.bound, m.bound_end) }
+            "pair" => names.part(.Key, m, m.bound, m.bound_end)
+            "shorthand" => {
+                m.key = m.name.clone()
+                m.key_start = m.start
+                m.key_end = m.end
+                names.part(.Key, m, m.start, m.end)
             }
+            "default" => { names.part(.Default, m, m.start, m.end); names.part(.Lost, m, m.fallback, m.fallback_end) }
+            "lost" => names.part(.Lost, m, m.start, m.end)
             _ => {
                 if m.kind == "assign_function" && m.module.is_empty() {
                     names.members.push(Member { owner: m.owner.clone(), at: m.start, name: m.wanted.clone(), end: m.end })
@@ -314,29 +372,38 @@ priv fn Names.open_scope(mut names: Names, kind: ScopeKind, m: NameMatch) {
     names.scopes.push(Scope { kind, start: m.start, end: m.end, parent: 0 })
 }
 
-priv fn Names.declare(mut names: Names, mut declared: Map<i64, u64>, m: NameMatch, end: i64, imported: str) {
+priv fn Names.part(mut names: Names, kind: PartKind, m: NameMatch, start: i64, end: i64) {
+    names.parts.push(Part { kind, start, end, line: m.line, key: m.key.clone(), key_start: m.key_start, key_end: m.key_end, origin: m.origin.clone() })
+}
+
+/// `imported` is what an `import` statement takes from its module.
+priv fn Names.declare(mut names: Names, mut declared: Map<i64, u64>, m: NameMatch, end: i64, imported: Option<Vec<str>>) {
     let _ = names.not_uses.insert(m.name_start)
     if m.wanted_start >= 0 { let _ = names.not_uses.insert(m.wanted_start) }
-    let binding = Binding { name: m.name.clone(), at: m.name_start, outside: m.kind == "declared_outside", end, source: m.from.clone(), imported: imported.clone(), required: m.loader == "require" }
+    let origin: Option<Origin> = match imported {
+        .Some(path) => .Some(Origin { base: "", at: m.name_start, source: m.from.clone(), required: false, path: path.clone(), unsure: false })
+        .None => .None
+    }
     match declared.lookup(m.name_start) {
-        .Some(known) => if !imported.is_empty() { names.bindings[known] = move binding }
+        .Some(known) => if origin is .Some(_) { names.bindings[known].origin = move origin }
         .None => {
             declared.insert(m.name_start, names.bindings.len())
-            names.bindings.push(move binding)
+            names.bindings.push(Binding { name: m.name.clone(), at: m.name_start, outside: m.kind == "declared_outside", start: if end < 0 { -1 } else { m.start }, end, origin: move origin })
         }
     }
 }
 
-/// Records `owner.name = value` for values that nothing else follows.
+/// Records `owner.name = value` for values other than functions.
 priv fn Names.replace(mut names: Names, m: NameMatch) {
     let whole = m.module.is_empty() && m.owner == "module" && m.name == "exports"
     let on_exports = if m.module.is_empty() { m.owner == "exports" } else { m.module == "module" && m.owner == "exports" }
     if whole || on_exports {
         // Compilers write `exports.a = void 0` before the real value.
-        if m.value == "void" { return }
+        if m.voided { return }
+        if m.origin is .Some(o) && o.source.is_empty() && o.path.is_empty() { let _ = names.not_uses.insert(o.at) }
         names.exports.push(Export {
             name: if whole { "=" } else { m.name.clone() }, local: "", at: m.start, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false,
-            unknown: true, statement_end: m.end, end: m.end, source: "",
+            origin: m.origin.clone(), unknown: m.origin is .None, statement_end: m.end, end: if m.origin is .None { m.end } else { -1 }, source: "",
         })
     } else if m.module.is_empty() {
         names.replaced.push(Use { name: m.name.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
@@ -348,18 +415,19 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
     let wanted = if m.wanted.is_empty() { m.name } else { m.wanted }
     let from_module = m.module == "module" && m.owner == "exports"
     let e = match m.kind {
-        "export" => Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
-        "export_default" => Export { name: "default", local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: "" }
-        "export_space" => Export { name: wanted.clone(), local: "*", at: 0, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
-        "export_star" => Export { name: "*", local: "", at: 0, commonjs: false, detachable: false, in_object: false, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
-        "assign_name" | "assign_function" => {
+        "export" => Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
+        "export_default" => Export { name: "default", local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: "" }
+        "export_space" => Export { name: wanted.clone(), local: "*", at: 0, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
+        "export_star" => Export { name: "*", local: "", at: 0, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
+        "assign_function" => {
             let whole = m.module.is_empty() && m.owner == "module" && m.wanted == "exports"
             if !whole && !from_module && !(m.module.is_empty() && m.owner == "exports") { return }
-            Export { name: if whole { "=" } else { wanted.clone() }, local: m.name.clone(), at: m.name_start, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false, unknown: false, statement_end: m.end, end: if m.name.is_empty() { m.end } else { -1 }, source: "" }
+            Export { name: if whole { "=" } else { wanted.clone() }, local: "", at: -1, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: m.end, source: "" }
         }
         "export_key" | "export_function" => {
-            if !from_module { return }
-            Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: true, detachable: false, in_object: true, unknown: false, statement_end: m.end, end: m.part_end, source: "" }
+            // A call that isn't `require` says nothing about the value.
+            if !from_module || (m.name.is_empty() && m.part_end < 0 && m.origin is .None) { return }
+            Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: true, detachable: false, in_object: true, origin: m.origin.clone(), unknown: false, statement_end: m.end, end: m.part_end, source: "" }
         }
         _ => return
     }
@@ -368,8 +436,10 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
     names.exports.push(move e)
 }
 
-/// Puts scopes in order, outer before inner, under one root that covers the whole file.
+/// Puts scopes in order, outer before inner, under one root that covers the whole file, and finds
+/// where each binding's value comes from.
 pub fn Names.finish(mut names: Names) {
+    names.trace_patterns()
     // An assignment that was understood is not an unknown one: both end at the same byte.
     let known: Set<i64> = Set.new<i64>()
     for e in names.exports { if !e.unknown && !e.in_object { let _ = known.insert(e.statement_end) } }
@@ -398,4 +468,134 @@ pub fn Names.scope_at(names: Names, at: i64) -> u64 {
     }
     while names.scopes[low].end <= at { low = names.scopes[low].parent }
     low
+}
+
+/// Follows destructuring: with `const { a: { b: c } } = lib`, `c` comes from `lib.a.b`.
+priv fn Names.trace_patterns(mut names: Names) {
+    let parts = std.mem.take(mut names.parts)
+    parts.sort_by() { (a: Part, b: Part) -> std.Ordering =>
+        if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) }
+    }
+    names.bindings.sort_by() { (a: Binding, b: Binding) -> std.Ordering => a.at.cmp(b.at) }
+    let open: Vec<u64> = []
+    let next: u64 = 0
+    for at in 0..names.bindings.len() + 1 {
+        let here = if at < names.bindings.len() { names.bindings[at].at } else { std.i64.MAX }
+        while next < parts.len() && parts[next].start <= here {
+            while open.len() > 0 && parts[open[open.len() - 1]].end <= parts[next].start { open.truncate(open.len() - 1) }
+            open.push(next)
+            let p = parts[next]
+            // Taking a property out of an object uses it.
+            if p.kind == .Key && taken_from(parts.view_of(), open.view_of()) is .Some(owner) {
+                names.uses.push(Use { name: p.key.clone(), owner, line: p.line, start: p.key_start, end: p.key_end })
+            }
+            next = next + 1
+        }
+        if at == names.bindings.len() { return }
+        while open.len() > 0 && parts[open[open.len() - 1]].end <= here { open.truncate(open.len() - 1) }
+        if names.bindings[at].origin is .None { names.bindings[at].origin = pattern_origin(parts.view_of(), open.view_of()) }
+    }
+}
+
+/// What the innermost of the `open` parts holds.
+priv fn pattern_origin(parts: [Part], open: [u64]) -> Option<Origin> {
+    let keys: Vec<str> = []
+    let unsure = false
+    for back in 1..open.len + 1 {
+        let part = parts[open[open.len - back]]
+        match part.kind {
+            .Lost => return .None
+            .Default => unsure = true
+            .Key => keys.push(part.key.clone())
+            .Whole => {
+                let .Some(origin) = part.origin.clone() else { return .None }
+                for i in 1..keys.len() + 1 { origin.path.push(keys[keys.len() - i].clone()) }
+                origin.unsure = unsure
+                return .Some(origin)
+            }
+        }
+    }
+    .None
+}
+
+/// The text before the last dot of what the innermost part holds. Nothing for `const { a } =
+/// require("x")`, which is an import, nor for a parameter `{ a }`, whose own name shows up in uses.
+priv fn taken_from(parts: [Part], open: [u64]) -> Option<str> {
+    let .Some(origin) = pattern_origin(parts, open) else {
+        let own = parts[open[open.len - 1]]
+        return if own.key_start == own.start { .None } else { .Some("(expression)") }
+    }
+    if !origin.source.is_empty() { return .None }
+    let owner = origin.base.clone()
+    for i in 0..origin.path.len() - 1 { owner.push(".${origin.path[i]}") }
+    .Some(owner)
+}
+
+/// Reads `a.b.c`, `require("x").a`, `await import("x")` or `(await import("x")).a`, which starts at
+/// byte `at` of its file. Anything else has no origin.
+priv fn read_origin(text: [u8], at: i64) -> Option<Origin> {
+    let next = skip_space(text, 0)
+    let grouped = next < text.len && text[next] == 40
+    if grouped { next = skip_space(text, next + 1) }
+    let start = next
+    next = word_end(text, start)
+    if next == start || std.text.is_ascii_digit(text[start]) { return .None }
+    let origin = Origin { base: text_of(text[start..next]), at: at + start.to_i64(), source: "", required: false, path: [], unsure: false }
+    let after = skip_space(text, next)
+    let waited = origin.base == "await"
+    if waited {
+        next = word_end(text, after)
+        if text_of(text[after..next]) != "import" { return .None }
+        after = skip_space(text, next)
+    }
+    if grouped && !waited { return .None }
+    if waited || (origin.base == "require" && after < text.len && text[after] == 40) {
+        let .Some((source, end)) = read_argument(text, after) else { return .None }
+        origin.required = !waited
+        origin.base = ""
+        origin.source = source
+        next = end
+        if grouped {
+            next = skip_space(text, next)
+            if next == text.len || text[next] != 41 { return .None }
+            next = next + 1
+        }
+    }
+    while true {
+        next = skip_space(text, next)
+        if next == text.len { return .Some(origin) }
+        if text[next] == 63 { next = next + 1 }
+        // `await import("x").a` waits for `a` of a promise.
+        if next == text.len || text[next] != 46 || (waited && !grouped) { return .None }
+        let from = skip_space(text, next + 1)
+        next = word_end(text, from)
+        if next == from { return .None }
+        origin.path.push(text_of(text[from..next]))
+    }
+    .None
+}
+
+/// The text of the only argument in `("x")`, and the byte after it.
+priv fn read_argument(text: [u8], at: u64) -> Option<(str, u64)> {
+    if at == text.len || text[at] != 40 { return .None }
+    let start = skip_space(text, at + 1)
+    if start == text.len || !(text[start] == 34 || text[start] == 39) { return .None }
+    let end = start + 1
+    while end < text.len && text[end] != text[start] { end = end + if text[end] == 92 { 2 } else { 1 } }
+    if end >= text.len { return .None }
+    let close = skip_space(text, end + 1)
+    if close == text.len || text[close] != 41 || end == start + 1 { return .None }
+    .Some((text_of(text[start + 1..end]), close + 1))
+}
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && text[at] is 32 | 9 | 10 | 13 { at = at + 1 }
+    at
+}
+
+priv fn word_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && (std.text.is_ascii_lower(text[at] | 32) || std.text.is_ascii_digit(text[at]) || text[at] is 36 | 95 || text[at] >= 128) { at = at + 1 }
+    at
 }

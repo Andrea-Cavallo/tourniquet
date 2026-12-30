@@ -361,7 +361,7 @@ priv fn Side.touched(s: Side, lines: [i64]) -> Touched {
     for at in 0..facts.names.bindings.len() {
         let b = facts.names.bindings[at]
         append<i64>(mut on_line, line_at(starts.view_of(), b.at), at)
-        if !b.source.is_empty() { append<str>(mut from_source, b.source, at) }
+        if b.origin is .Some(o) && !o.source.is_empty() { append<str>(mut from_source, o.source, at) }
     }
     let imports = Map.new<i64, Vec<u64>>()
     for at in 0..facts.imports.len() { if facts.imports[at].kind != "export" { append<i64>(mut imports, facts.imports[at].line, at) } }
@@ -389,7 +389,7 @@ priv fn touch_top_level(names: Names, changed: Vec<u64>, shown: str, mut out: To
     let imports_only = false
     for at in changed {
         let _ = out.names.insert(names.bindings[at].name.clone())
-        if !names.bindings[at].source.is_empty() { imports_only = true }
+        if names.bindings[at].origin is .Some(o) && !o.source.is_empty() { imports_only = true }
     }
     // The first line of an import that goes on below.
     if !imports_only && !(shown.starts_with("import") && shown.ends_with("{")) { out.top_level = true }
@@ -433,7 +433,7 @@ priv fn Side.users(s: Side, root: str, before: Set<str>, after: Set<str>) -> Set
     let declared: Set<i64> = Set.new<i64>()
     for b in names.bindings { let _ = declared.insert(b.at) }
     for u in names.uses {
-        let name = if u.owner.is_empty() { u.name } else { u.owner }
+        let name = u.base()
         if !before.contains(name) && !after.contains(name) { continue }
         if u.owner.is_empty() && declared.contains(u.start) { continue }
         let scope: Option<u64> = match module.names.lookup(name) {
