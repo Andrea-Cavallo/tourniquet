@@ -105,7 +105,7 @@ priv fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","properties":{"query":{"type":"string","description":"Letters of the name, in order"},"glob":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer"}},"required":["query"]}"#,
     )?
     let callers_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"target":{"type":"string","description":"path#name, file path, or a unique name"},"possible":{"type":"boolean","description":"Leave out at first: the answer counts these anyway. Adds unproven uses of this name with the code around them, 20 a page; narrow a common name with glob"},"glob":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer"}},"required":["target"]}"#,
+        r#"{"type":"object","properties":{"target":{"type":"string","description":"path#name, file path, or a unique name"},"possible":{"type":"boolean","description":"Leave out at first: the answer counts these anyway. Adds uncertain uses or computed imports, 20 a page; narrow a common name with glob"},"glob":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer"}},"required":["target"]}"#,
     )?
     let callees_schema = mcp.Schema.parse(
         r#"{"type":"object","properties":{"target":{"type":"string","description":"path#name, file path, or a unique name"},"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer"}},"required":["target"]}"#,
@@ -118,9 +118,9 @@ priv fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
         annotated(move mcp.Tool.new("map", "List files with their imports and definitions.", move map_schema), true),
         annotated(move mcp.Tool.new("symbol", "Find where a symbol is defined, optionally with its source.", move symbol_schema), true),
         annotated(move mcp.Tool.new("search", "Find symbols by approximate name.", move search_schema), true),
-        annotated(move mcp.Tool.new("callers", "List what calls or uses a symbol, or imports a file. Resolved uses are proven, no need to search again; possible counts the others with this name.", move callers_schema), true),
+        annotated(move mcp.Tool.new("callers", "List what calls or uses a symbol, or imports a file. Use possible to inspect uncertain uses and computed file imports.", move callers_schema), true),
         annotated(move mcp.Tool.new("callees", "List what a symbol calls and uses, including calls that couldn't be resolved, why, and the code around them.", move callees_schema), true),
-        annotated(move mcp.Tool.new("impact", "Before changing a symbol or file, or with diff after editing: list what reaches it, the path to each, and tests to run.", move impact_schema), true),
+        annotated(move mcp.Tool.new("impact", "Before changing a symbol or file, or with diff after editing: list what reaches it, paths, possible imports and tests. Follow possible_imports via callers on the loader.", move impact_schema), true),
     ])?
 }
 

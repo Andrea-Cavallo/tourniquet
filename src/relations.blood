@@ -46,6 +46,7 @@ pub struct CallPage {
     pub possible: Option<u64>
     /// Calls like `table[key]()` anywhere in the index: they could reach anything.
     pub computed_calls: u64
+    pub unbounded_imports: u64 = 0
     pub incomplete_files: u64
     pub unsupported_files: u64
     /// Files added, changed or removed since indexing: uses in them may be missing here.
@@ -91,11 +92,15 @@ pub struct ImpactPage {
     /// Uses of the names involved that couldn't be tied to one definition.
     pub possible: u64
     pub computed_calls: u64
+    pub unbounded_imports: u64 = 0
     pub incomplete_files: u64
     pub unsupported_files: u64
     /// Files added, changed or removed since indexing: uses in them may be missing here.
     @std.Json(omit_empty)
     pub outdated_files: Option<u64>
+    @std.Json(omit_empty)
+    pub possible_imports: Vec<Call> = []
+    pub more_imports: u64 = 0
     pub affected: Vec<Affected>
     pub tests: Vec<TestCandidate>
     pub more_tests: u64
@@ -293,13 +298,18 @@ priv fn possible_uses(mut db: bsqlite.Database, name: str, ids: Set<str>) -> Vec
 priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, possible: bool, page: Page) -> CallPage needs { std.sys.Fs } fails { bsqlite.Error } {
     if target.ids.is_empty() { return call_page(mut db, meta, root, target, [], page)? }
     let sites = uses_of(mut db, target.ids[0], target.is_file)?
+    let globs = page.globs()
     let maybe: Vec<Site> = []
-    if !target.is_file {
+    let broad: u64 = 0
+    if target.is_file {
+        let (loads, count) = possible_loads(mut db, [target.file.clone()], globs)?
+        maybe = move loads
+        broad = count
+    } else {
         let ids: Set<str> = Set.new<str>()
         let _ = ids.insert(target.ids[0].clone())
         maybe = possible_uses(mut db, target.name, ids)?
     }
-    let globs = page.globs()
     sites.retain() { s => globs.allow(s.call.path) }
     maybe.retain() { s => globs.allow(s.call.path) }
     let count = maybe.len()
@@ -310,6 +320,7 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
         for s in maybe { sites.push(s.clone()) }
     }
     let answer = call_page(mut db, meta, root, target, move sites, shown)?
+    answer.unbounded_imports = broad
     answer.possible = .Some(count)
     answer
 }
@@ -338,6 +349,7 @@ priv fn call_page(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
     for at in std.num.min(page.offset, total)..std.num.min(page.offset + page.limit, total) {
         let call = sites[at].call.clone()
         call.source = sources.state(call.path, sites[at].fingerprint)
+        if !call.source.is_empty() && call.method == "computed_import" { call.expression = "" }
         if call.source.is_empty() && needs_context(call) { call.context = sources.around(sites[at].start, sites[at].end) }
         calls.push(move call)
     }
@@ -395,6 +407,19 @@ priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, starts: V
     // Applied last: a path to a wanted file can go through others.
     let globs = page.globs()
     answer.possible = count_possible(mut db, reached.view_of(), seen, globs)?
+    let paths = Set.new<str>()
+    let files = [r.file.clone() for r in reached if !r.past && paths.insert(r.file.clone())]
+    let (loads, broad) = possible_loads(mut db, files.view_of(), globs)?
+    answer.unbounded_imports = broad
+    answer.possible = answer.possible + loads.len()
+    let examples = Sources.new(root)
+    for site in loads {
+        if answer.possible_imports.len() >= MAX_UNPROVEN { answer.more_imports = answer.more_imports + 1; continue }
+        let call = site.call.clone()
+        call.source = examples.state(call.path, site.fingerprint)
+        if !call.source.is_empty() { call.expression = "" }
+        answer.possible_imports.push(move call)
+    }
     let order: Vec<u64> = [at for at in first..reached.len() if globs.allow(reached[at].file)]
     order.sort_by() { (a: u64, b: u64) -> std.Ordering =>
         if reached[a].depth != reached[b].depth { reached[a].depth.cmp(reached[b].depth) } else { reached[a].id.cmp(reached[b].id) }

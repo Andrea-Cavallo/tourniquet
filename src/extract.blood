@@ -43,10 +43,21 @@ pub struct CallSite {
     pub callee_end: i64
 }
 
+/// A computed module load. Retain the source separately from the pattern used for matching.
+pub struct Loader {
+    pub caller: str = ""
+    pub expression: str
+    pub argument: str
+    pub argument_start: i64
+    pub start_byte: i64
+    pub line: i64
+}
+
 pub struct FileFacts {
     pub symbols: Vec<Symbol>
     pub imports: Vec<Import>
     pub calls: Vec<CallSite>
+    pub loaders: Vec<Loader> = []
     pub names: Names
     pub syntax_errors: bool
 }
@@ -95,6 +106,7 @@ priv const JAVASCRIPT_QUERY: str = r#"
 
 (import_statement source: (string) @import)
 (export_statement source: (string) @export)
+(call_expression function: [(identifier) (import)] @loader arguments: (arguments . (_) @argument)) @late
 (call_expression function: (import) arguments: (arguments . (string) @dynamic))
 (call_expression function: (identifier) @loader arguments: (arguments . (string) @require))
 
@@ -169,6 +181,9 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
     }
     facts.names.finish()
     let names = facts.names
+    let literal = Set.new<i64>()
+    for i in facts.imports { if i.kind is "require" | "dynamic" { let _ = literal.insert(i.start_byte) } }
+    facts.loaders.retain() { c => !literal.contains(c.argument_start) && !(c.expression.starts_with("require") && names.shadows("require", c.start_byte)) }
     facts.imports.retain() { i => i.kind != "require" || !names.shadows("require", i.start_byte) }
     facts.calls.retain() { c => c.callee != "require" || !c.receiver.is_empty() || names.shadows("require", c.start_byte) }
     // `const fs = require("fs")` is an import, not a variable of this module.
@@ -177,6 +192,9 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
     facts.imports.sort_by() { (a: Import, b: Import) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
     facts.calls.sort_by() { (a: CallSite, b: CallSite) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
     assign_callers(path, facts.symbols.view_of(), mut facts.calls)
+    facts.loaders.sort_by() { (a: Loader, b: Loader) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
+    let cursor = CallerCursor {}
+    for load in mut facts.loaders { load.caller = cursor.at(path, facts.symbols.view_of(), load.start_byte) }
     facts
 }
 
@@ -193,6 +211,12 @@ priv fn Extractor.scan(mut x: Extractor, path: str, source: [u8], mut facts: Fil
             "function" | "class" | "method" | "variable" => facts.symbols.push(found.symbol(path, source))
             "import" | "export" | "dynamic" => facts.imports.push(found.dependency())
             "require" => if found.name == "require" { facts.imports.push(found.dependency()) }
+            "late" => if found.name is "require" | "import" {
+                facts.loaders.push(Loader {
+                    argument: found.receiver.clone(), argument_start: found.argument_start, line: found.start_line, start_byte: found.start_byte,
+                    expression: text_of(source[found.start_byte.to_u64()..found.end_byte.to_u64()]),
+                })
+            }
             "binding" => if found.name == "require" { let _ = required.insert(found.start_byte) }
             "call" | "construct" => facts.calls.push(found.call_site())
             "error" => {
@@ -222,6 +246,7 @@ priv struct Match {
     name: str = ""
     receiver: str = ""
     name_end: i64 = 0
+    argument_start: i64 = -1
     body_byte: i64 = -1
     start_line: i64 = 0
     end_line: i64 = 0
@@ -236,6 +261,7 @@ priv fn Match.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitte
         let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
         match label {
             "name" | "callee" | "loader" | "bound_by" => { m.name = text_of(text); m.name_end = c.node.end_byte.to_i64() }
+            "argument" => { m.argument_start = c.node.start_byte.to_i64(); if m.name is "require" | "import" { m.receiver = text_of(text) } }
             "receiver" => m.receiver = if text.len > MAX_RECEIVER { "(expression)" } else { one_line(text_of(text)) }
             "body" => m.body_byte = c.node.start_byte.to_i64()
             _ => {
@@ -320,17 +346,20 @@ priv fn name_symbols(mut symbols: Vec<Symbol>) {
 /// Both lists are in source order, so one pass finds every call's innermost symbol. Code outside
 /// every symbol belongs to the file itself.
 priv fn assign_callers(path: str, symbols: [Symbol], mut calls: Vec<CallSite>) {
-    let open: Vec<u64> = []
-    let next: u64 = 0
-    for call in mut calls {
-        while next < symbols.len && symbols[next].start_byte <= call.start_byte {
-            close_ended(mut open, symbols, symbols[next].start_byte)
-            open.push(next)
-            next = next + 1
-        }
-        close_ended(mut open, symbols, call.start_byte)
-        call.caller = if open.len() > 0 { symbols[open[open.len() - 1]].id.clone() } else { path.clone() }
+    let cursor = CallerCursor {}
+    for call in mut calls { call.caller = cursor.at(path, symbols, call.start_byte) }
+}
+
+priv struct CallerCursor { open: Vec<u64> = [], next: u64 = 0 }
+
+priv fn CallerCursor.at(mut cursor: CallerCursor, path: str, symbols: [Symbol], start: i64) -> str {
+    while cursor.next < symbols.len && symbols[cursor.next].start_byte <= start {
+        close_ended(mut cursor.open, symbols, symbols[cursor.next].start_byte)
+        cursor.open.push(cursor.next)
+        cursor.next = cursor.next + 1
     }
+    close_ended(mut cursor.open, symbols, start)
+    if cursor.open.len() > 0 { symbols[cursor.open[cursor.open.len() - 1]].id.clone() } else { path.clone() }
 }
 
 priv fn close_ended(mut open: Vec<u64>, symbols: [Symbol], at_byte: i64) {

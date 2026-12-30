@@ -73,6 +73,8 @@ priv enum PartKind {
 
 /// A name read at `start`. With an `owner`, which can be any expression, the use is `owner.name`.
 pub struct Use {
+    pub key_expression: bool = false
+    pub define_property: bool = false
     pub name: str
     pub owner: str
     pub line: i64
@@ -134,6 +136,7 @@ pub struct Names {
     /// Properties assigned something other than a function: `owner.name = value`. Class fields have no
     /// owner.
     pub replaced: Vec<Use>
+    pub constant_keys: Map<i64, str> = Map.new<i64, str>()
     /// What each `extends` names, by where the body of the class ends; nothing when that isn't followed.
     pub parents: Map<i64, Option<Origin>>
     /// Where static methods and fields start.
@@ -259,9 +262,12 @@ priv const NAMES_QUERY: str = r#"
     (spread_element)
     (pair key: (computed_property_name))
     (method_definition name: (computed_property_name))]) .)) @assign_key
-[(assignment_expression left: (subscript_expression object: (_) @owner index: (string) @key))
- (augmented_assignment_expression left: (subscript_expression object: (_) @owner index: (string) @key))
+(lexical_declaration "const" (variable_declarator name: (identifier) @name value: (string) @key)) @constant_key
+[(assignment_expression left: (subscript_expression object: (_) @owner index: (_) @property))
+ (augmented_assignment_expression left: (subscript_expression object: (_) @owner index: (_) @property))
 ] @index_write
+(call_expression function: (member_expression object: (identifier) @module property: (property_identifier) @wanted)
+  arguments: (arguments . [(identifier) (member_expression) (this)] @owner . (_) @property (_) )) @define_property
 (class_declaration (class_heritage (_) @value)) @extends
 (class (class_heritage (_) @value)) @extends
 (field_definition property: (property_identifier) @name) @own
@@ -320,6 +326,7 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
             "wanted" => { m.wanted = text_of(text); m.wanted_start = start }
             "owner" => m.owner = if text.len > MAX_RECEIVER { "(expression)" } else { text_of(text) }
             "module" => m.module = text_of(text)
+            "property" => m.key = if text.len > MAX_RECEIVER { "*" } else { text_of(text) }
             "key" => {
                 let quoted = text[0] == 34 || text[0] == 39
                 m.key = if quoted { unquoted(text) } else { text_of(text) }
@@ -366,7 +373,10 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "static" => { let _ = names.statics.insert(m.start) }
             "ignored" => { let _ = names.not_uses.insert(m.start) }
             "replaced" => names.replace(m)
-            "index_write" => names.replaced.push(Use { name: m.key.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
+            "constant_key" => if !m.key.contains("\\") { names.constant_keys.insert(m.name_start, m.key.clone()) }
+            "index_write" | "define_property" => if m.kind == "index_write" || (m.module == "Object" && m.wanted == "defineProperty") {
+                names.replaced.push(Use { name: m.key.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end, key_expression: true, define_property: m.kind == "define_property" })
+            }
             "assign_object" => if m.module == "Object" && m.wanted == "assign" {
                 names.replaced.push(Use { name: "*", owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
             }
@@ -490,7 +500,7 @@ pub fn Names.finish(mut names: Names) {
     for m in names.members { let _ = known.insert(m.end) }
     names.exports.retain() { e => !e.unknown || !known.contains(e.end) }
     let precise = names.literal_assign
-    names.replaced.retain() { r => !known.contains(r.end) && !(r.name == "*" && r.end >= 0 && precise.contains(r.start)) }
+    names.replaced.retain() { r => (r.key_expression || !known.contains(r.end)) && !(r.name == "*" && r.end >= 0 && precise.contains(r.start)) }
     // A later key or spread can overwrite a function. Earlier spreads cannot.
     for member in names.members {
         let spread = names.last_write.lookup("${member.at} ") ?? 0

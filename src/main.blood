@@ -133,7 +133,7 @@ pub fn run(root: str, args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Clock, 
                 let impact = answer_impact(root, target, diff, depth, Page { limit, offset, glob })?
                 print(if json { std.json.encode(impact) } else { impact_text(impact, target ?? "") })?
                 let changed = match impact.diff { .Some(d) => !d.changes.is_empty(), .None => false }
-                if impact.affected.is_empty() && !changed { 1 } else { 0 }
+                if impact.affected.is_empty() && impact.possible_imports.is_empty() && !changed { 1 } else { 0 }
             }
             .Watch => { watch_repository(root)?; 0 }
             .Mcp => { serve(root)?; 0 }

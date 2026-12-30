@@ -4,7 +4,7 @@ pub const INDEX_DIR: str = ".tourniquet"
 
 /// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
 /// `index` starts again from nothing.
-pub const SCHEMA_VERSION: str = "11"
+pub const SCHEMA_VERSION: str = "12"
 
 /// How long to wait for another process that is using the index.
 priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)
@@ -16,6 +16,7 @@ DROP TABLE IF EXISTS files;
 DROP TABLE IF EXISTS symbols;
 DROP TABLE IF EXISTS imports;
 DROP TABLE IF EXISTS calls;
+DROP TABLE IF EXISTS loaders;
 DROP TABLE IF EXISTS relations;
 DROP TABLE IF EXISTS metadata;
 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -48,6 +49,10 @@ CREATE TABLE imports (
     status TEXT NOT NULL,
     target TEXT NOT NULL
 );
+CREATE TABLE loaders (
+    path TEXT NOT NULL, caller TEXT NOT NULL, line INTEGER NOT NULL,
+    expression TEXT NOT NULL, argument TEXT NOT NULL, start_byte INTEGER NOT NULL
+);
 CREATE TABLE relations (
     path TEXT NOT NULL,
     caller TEXT NOT NULL,
@@ -70,6 +75,7 @@ CREATE INDEX symbols_qualified ON symbols (qualified);
 CREATE INDEX symbols_path ON symbols (path, start_byte);
 CREATE INDEX imports_path ON imports (path);
 CREATE INDEX imports_target ON imports (target);
+CREATE INDEX loaders_path ON loaders (path);
 CREATE INDEX relations_path ON relations (path);
 CREATE INDEX relations_caller ON relations (caller);
 CREATE INDEX relations_callee ON relations (callee);
@@ -112,7 +118,7 @@ pub struct Saved {
 }
 
 /// The rows of one file, in every table but `files`.
-priv struct Rows { symbols: Vec<bsqlite.OwnedVal>, imports: Vec<bsqlite.OwnedVal>, relations: Vec<bsqlite.OwnedVal>, digest: str, calls: CallCount }
+priv struct Rows { loaders: Vec<bsqlite.OwnedVal> = [], symbols: Vec<bsqlite.OwnedVal>, imports: Vec<bsqlite.OwnedVal>, relations: Vec<bsqlite.OwnedVal>, digest: str, calls: CallCount }
 
 /// Past this many files, writing everything again beats replacing rows, if they are most of them.
 priv const MANY_FILES: u64 = 100
@@ -264,13 +270,14 @@ priv fn write_changes(mut tx: bsqlite.Database, linker: Linker, rows: [Rows], fo
         for at in changed { delete_file(mut tx, linker.files[at].path)? }
         for path in c.gone { delete_file(mut tx, path)? }
     }
-    let into = [Batch.new("files", 5), Batch.new("symbols", 12), Batch.new("imports", 6), Batch.new("relations", 11)]
+    let into = [Batch.new("files", 5), Batch.new("symbols", 12), Batch.new("imports", 6), Batch.new("relations", 11), Batch.new("loaders", 6)]
     for at in changed {
         let f = linker.files[at]
         into[0].add(mut tx, [text(f.path), text("javascript"), text(f.status), text(f.fingerprint), text(rows[at].digest)])?
         into[1].add(mut tx, rows[at].symbols.view_of())?
         into[2].add(mut tx, rows[at].imports.view_of())?
         into[3].add(mut tx, rows[at].relations.view_of())?
+        into[4].add(mut tx, rows[at].loaders.view_of())?
     }
     for at in 0..into.len() { into[at].flush(mut tx)? }
     if anew { let _ = tx.exec(INDEXES)? }
@@ -293,7 +300,7 @@ priv fn stored_digests(mut db: bsqlite.Database) -> Map<str, str> needs { std.sy
 }
 
 priv fn delete_file(mut tx: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for table in ["files", "symbols", "imports", "relations"] {
+    for table in ["files", "symbols", "imports", "relations", "loaders"] {
         let _ = tx.exec_params("DELETE FROM $table WHERE path = ?", [text(path)])?
     }
 }
@@ -339,6 +346,9 @@ priv fn file_rows(linker: Linker, at: u64) -> Rows {
         rows.imports.append_move([text(f.path), text(i.kind), text(i.source), int(i.line), text(to.status), text(to.target)])
     }
     let last: i64 = -1
+    for load in f.facts.loaders {
+        rows.loaders.append_move([text(f.path), text(load.caller), int(load.line), text(load.expression), text(load.argument), int(load.start_byte)])
+    }
     for r in linker.relations(at) {
         rows.relations.append_move([
             text(f.path), text(r.site.caller), text(r.site.callee), text(r.site.receiver), int(r.site.line), int(r.site.start_byte),
@@ -359,7 +369,7 @@ priv fn file_rows(linker: Linker, at: u64) -> Rows {
 priv fn digest(f: IndexedFile, rows: Rows) -> str {
     let all = std.bytes.Bytes.new()
     all.push_str("${f.status} ${f.fingerprint}")
-    for table in [rows.symbols.view_of(), rows.imports.view_of(), rows.relations.view_of()] {
+    for table in [rows.symbols.view_of(), rows.imports.view_of(), rows.relations.view_of(), rows.loaders.view_of()] {
         all.push_byte(1)
         for value in table {
             // Lengths keep `ab` + `c` apart from `a` + `bc`.

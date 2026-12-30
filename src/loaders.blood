@@ -1,0 +1,75 @@
+namespace tourniquet
+
+/// Literal boundaries of a computed specifier. Never evaluate JavaScript.
+priv struct LoadPattern { prefix: str = "", suffix: str = "", exact: bool = false }
+
+priv fn load_pattern(path: str, argument: str) -> LoadPattern {
+    let pattern = LoadPattern {}
+    if argument.len() < 2 || argument.contains("\\") { return pattern }
+    let bytes = std.bytes.of_str(argument)
+    let last = argument.len() - 1
+    if bytes[0] == 96 && bytes[last] == 96 {
+        let chunks = argument[1..last].clone().split("\x24{")
+        if chunks.len() == 1 { pattern.prefix = chunks[0].clone(); pattern.exact = true }
+        else {
+            pattern.prefix = chunks[0].clone()
+            let tail = chunks[chunks.len() - 1].split("}")
+            pattern.suffix = tail[tail.len() - 1].clone()
+        }
+    } else {
+        // Concatenations such as './plugins/' + name + '.js'.
+        let parts = argument.split("+")
+        if parts.len() < 2 { return pattern }
+        pattern.prefix = quoted_part(parts[0])
+        pattern.suffix = quoted_part(parts[parts.len() - 1])
+    }
+    if pattern.prefix.starts_with("./") || pattern.prefix.starts_with("../") {
+        let folder = std.path.parent(path) ?? ""
+        // Retain a trailing slash when normalizing directories.
+        let joined = std.path.normalize(std.path.join(folder, "${pattern.prefix}_")).replace("\\", "/")
+        pattern.prefix = joined[0..joined.len() - 1].clone()
+    } else if !pattern.prefix.is_empty() {
+        // A bare package name has no known local base.
+        return LoadPattern {}
+    }
+    pattern
+}
+
+priv fn quoted_part(part: str) -> str {
+    let value = std.text.trim(part)
+    if value.len() < 2 { return "" }
+    if (value.starts_with("'") && value.ends_with("'")) || (value.starts_with("\"") && value.ends_with("\"")) {
+        return value[1..value.len() - 1].clone()
+    }
+    ""
+}
+
+/// Probe only the files already reached. One loader may explain several affected paths.
+priv fn possible_loads(mut db: bsqlite.Database, files: [str], globs: Globs) -> (Vec<Site>, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT l.path,l.caller,l.line,l.expression,l.argument,f.fingerprint FROM loaders l JOIN files f ON f.path=l.path ORDER BY l.path,l.start_byte")?
+    let sites: Vec<Site> = []
+    let broad: u64 = 0
+    for row in 0..rows.len() {
+        let path = text_cell(rows, row, 0)?
+        if !globs.allow(path) { continue }
+        let pattern = load_pattern(path, text_cell(rows, row, 4)?)
+        if pattern.prefix.is_empty() && pattern.suffix.is_empty() { broad = broad + 1; continue }
+        let targets: Vec<str> = []
+        for file in files {
+            if pattern.exact && file != pattern.prefix { continue }
+            if file.len() >= pattern.prefix.len() + pattern.suffix.len() && file.starts_with(pattern.prefix) && file.ends_with(pattern.suffix) {
+                targets.push(file.clone())
+                if targets.len() == MAX_UNPROVEN { break }
+            }
+        }
+        if targets.is_empty() { continue }
+        sites.push(Site {
+            call: Call {
+                caller: text_cell(rows, row, 1)?, expression: text_cell(rows, row, 3)?, path, line: int_cell(rows, row, 2)?,
+                relation: "import", status: "unresolved", method: "computed_import", targets, source: "",
+            },
+            target: "", fingerprint: text_cell(rows, row, 5)?,
+        })
+    }
+    (sites, broad)
+}

@@ -284,6 +284,26 @@ priv fn Linker.add_parents(mut l: Linker, file: u64) -> bool {
     grown
 }
 
+priv fn Module.bound_at(m: Module, names: Names, name: str, at: i64) -> Option<u64> {
+    let .Some(number) = m.names.lookup(name) else { return .None }
+    let .Some(scope) = declaring_scope(names, m, names.scope_at(at), number) else { return .None }
+    .Some(name_key(scope, number))
+}
+
+/// Narrow a write only for an unescaped string or a single lexical const binding.
+priv fn Module.property_key(m: Module, names: Names, r: Use) -> str {
+    let raw = r.name
+    if raw.len() >= 2 && ((raw.starts_with("'") && raw.ends_with("'")) || (raw.starts_with("\"") && raw.ends_with("\""))) {
+        let inner = raw[1..raw.len() - 1].clone()
+        if !inner.contains("\\") && !inner.contains(raw[0..1]) { return inner }
+        return "*"
+    }
+    let .Some(key) = m.bound_at(names, raw, r.start) else { return "*" }
+    let entries = m.bindings.lookup(key) ?? []
+    if entries.len() != 1 || m.reassigned.contains(key) { return "*" }
+    names.constant_keys.lookup(names.bindings[entries[0]].at) ?? "*"
+}
+
 /// Adds the functions given to known definitions, and says whether there were new ones.
 priv fn Linker.add_members(mut l: Linker, file: u64) -> bool {
     let m = l.modules[file]
@@ -296,16 +316,18 @@ priv fn Linker.add_members(mut l: Linker, file: u64) -> bool {
         }
     }
     for r in names.replaced {
+        if r.define_property && m.bound_at(names, "Object", r.start) is .Some(_) { continue }
+        let key_name = if r.key_expression { m.property_key(names, r) } else { r.name.clone() }
         // A field that holds a function was added with the methods.
-        if r.owner.is_empty() && m.exact.contains("${r.start} ${r.end} ${r.name}") { continue }
+        if r.owner.is_empty() && m.exact.contains("${r.start} ${r.end} ${key_name}") { continue }
         if r.owner is "" | "this" {
-            if l.own_class(file, r.start) is .Some((owner, instance)) { if l.replaced.insert(member_key(owner, r.name, instance)) { grown = true } }
+            if l.own_class(file, r.start) is .Some((owner, instance)) { if l.replaced.insert(member_key(owner, key_name, instance)) { grown = true } }
             continue
         }
         let instance = r.owner.ends_with(".prototype")
         for owner in l.expression(file, if instance { r.owner[0..r.owner.len() - 10].clone() } else { r.owner }, r.start).found {
             // `lib.run = stub` changes what every file gets from that module.
-            let key = match owner { .Symbol(id) => member_key(id, r.name, instance), .Module(at) => member_key("$at", r.name, false) }
+            let key = match owner { .Symbol(id) => member_key(id, key_name, instance), .Module(at) => member_key("$at", key_name, false) }
             if l.replaced.insert(key) { grown = true }
         }
     }
@@ -597,7 +619,7 @@ priv fn Linker.imported(l: Linker, file: u64, source: str, required: bool, wante
 priv fn Linker.exported(l: Linker, file: u64, name: str, mut trail: Trail) -> Meanings {
     let out = Meanings.none("unknown_export")
     if !trail.visited.insert("$file $name") { return out }
-    out.unsure = l.replaced.contains(member_key("$file", name, false))
+    out.unsure = l.replaced.contains(member_key("$file", name, false)) || l.replaced.contains(member_key("$file", "*", false))
     let exports = l.files[file].facts.names.exports
     let m = l.modules[file]
     for index in m.exports.lookup(name) ?? [] {

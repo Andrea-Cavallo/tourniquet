@@ -39,7 +39,8 @@ priv fn calls_text(page: CallPage, asked: str) -> str {
         if !c.context.is_empty() { for line in c.context.split("\n") { out.push("    | $line\n") } }
     }
     out.push(footer(page.next_offset, page.calls.len(), page.total, page.revision))
-    if (page.possible ?? 0) > 0 { out.push("not proven: ${page.possible ?? 0} other uses of this name may reach it (`--possible` lists them)\n") }
+    if (page.possible ?? 0) > 0 { out.push("not proven: ${page.possible ?? 0} other uses or imports may reach it (`--possible` lists them)\n") }
+    if page.unbounded_imports > 0 { out.push("not narrowed: ${page.unbounded_imports} computed imports with no usable path pattern\n") }
     out.push(computed(page.computed_calls))
     out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
     out
@@ -54,11 +55,16 @@ priv fn impact_text(page: ImpactPage, asked: str) -> str {
     for a in page.affected {
         out.push("depth ${a.depth}  ${a.path}${source_note(a.source)}\n")
     }
+    for c in page.possible_imports {
+        out.push("possible import: ${c.path}:${c.line}  ${c.caller}  ${c.expression} -> ${std.text.join(c.targets, ", ")}${source_note(c.source)}\n")
+    }
+    if page.more_imports > 0 { out.push("... ${page.more_imports} more possible imports\n") }
     for t in page.tests { out.push("test ${t.path}: ${t.reason}\n") }
     if page.more_tests > 0 { out.push("... ${page.more_tests} more tests\n") }
     out.push(footer(page.next_offset, page.affected.len(), page.total, page.revision))
     if page.deeper { out.push("more is affected further away: raise `--depth`\n") }
-    if page.possible > 0 { out.push("not proven: ${page.possible} other uses of these names may be affected (`callers --possible` lists them)\n") }
+    if page.possible > 0 { out.push("not proven: ${page.possible} other uses or imports may be affected (`callers --possible` lists them)\n") }
+    if page.unbounded_imports > 0 { out.push("not narrowed: ${page.unbounded_imports} computed imports with no usable path pattern\n") }
     out.push(computed(page.computed_calls))
     out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
     out

@@ -12,6 +12,7 @@ priv fn contents_of(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } f
     for query in [
         "SELECT * FROM files ORDER BY path", "SELECT * FROM symbols ORDER BY path, start_byte, id",
         "SELECT * FROM imports ORDER BY path, line, rowid", "SELECT * FROM relations ORDER BY path, start_byte, end_byte, kind, rowid",
+        "SELECT * FROM loaders ORDER BY path, start_byte",
         "SELECT * FROM metadata WHERE key <> 'revision' ORDER BY key",
     ] {
         let rows = db.query(query)?

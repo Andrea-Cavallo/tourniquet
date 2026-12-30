@@ -706,3 +706,85 @@ function other() { new Explicit() }
         assert calls_of(root, "make")? == ["Leaf resolved b.js#Leaf"]
     }
 }
+
+test "computed imports stay possible, relative and fresh" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let indexer = Indexer.new(root)
+        put(root, "lib/commands/run.js", "module.exports = 42")?
+        put(root, "commands/run.js", "module.exports = 3")?
+        put(root, "lib/load.js", r#"function load(command) { return require(`./commands/${command}.js`) }
+function lazy(name) { return import('./commands/' + name + '.js') }
+function shadow(require, command) { return require(`./commands/${command}.js`) }
+function anywhere(x) { return require(x) }
+const dep = require('./other')
+"#)?
+        let _ = update_like_new(root, mut indexer)?
+        let file = "lib/commands/run.js"
+        let plain = find_callers(root, file, false, ALL)?
+        assert plain.calls.is_empty() && plain.possible == .Some(2) && plain.unbounded_imports == 1
+        let shown = find_callers(root, file, true, ALL)?
+        assert who(shown) == ["lib/load.js#load", "lib/load.js#lazy"]
+        assert shown.calls[0].expression == r#"require(`./commands/${command}.js`)"#
+        assert shown.calls[1].line == 2 && shown.calls[1].status == "unresolved"
+        assert incoming(root, "commands/run.js")?.is_empty()
+        assert find_callers(root, "commands/run.js", true, ALL)?.calls.is_empty()
+        let impact = find_impact(root, file, 3, ALL)?
+        assert impact.affected.is_empty() && impact.possible_imports == shown.calls
+        put(root, "lib/load.js", "function next(x) { return import(`../commands/\x24{x}.js`) }")?
+        assert find_impact(root, file, 3, ALL)?.possible_imports[0].expression.is_empty()
+        let _ = update_like_new(root, mut indexer)?
+        assert find_callers(root, file, true, ALL)?.calls.is_empty()
+        assert find_callers(root, "commands/run.js", true, ALL)?.calls.len() == 1
+    }
+}
+
+test "computed writes follow const keys and Object.defineProperty" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "writes.js", r#"function swap() {}
+const service = { start() {}, keep() {} }
+const key = 'start'
+service[key] = swap
+const client = { go() {}, stay() {} }
+Object.defineProperty(client, 'go', {value: swap})
+const unknown = { run() {} }
+function change(key) { unknown[key] = swap }
+function use() { service.start(); service.keep(); client.go(); client.stay(); unknown.run() }
+"#)?
+        let _ = index_repository(root)?
+        for name in ["service.start", "client.go", "unknown.run"] {
+            assert incoming(root, "writes.js#$name")? == ["writes.js#use:9 call ambiguous"]
+        }
+        for name in ["service.keep", "client.stay"] {
+            assert incoming(root, "writes.js#$name")? == ["writes.js#use:9 call resolved"]
+        }
+    }
+}
+
+test "computed file callers respect suffixes, globs and pagination" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let file = "plugins/name.tool.js"
+        put(root, file, "")?
+        put(root, "plugins/name.js", "")?
+        put(root, "a.js", r#"function load(dir) { return import(`${dir}/name.tool.js`) }"#)?
+        put(root, "b.js", r#"function load(x) { return require('./plugins/' + x) }"#)?
+        put(root, "c.js", "require('./plugins/name.tool.js')")?
+        let _ = index_repository(root)?
+        let page = find_callers(root, file, true, Page { limit: 1, offset: 1 })?
+        assert page.total == 3 && page.next_offset == .Some(2)
+        assert who(page) == ["a.js#load"]
+        assert who(find_callers(root, "plugins/name.js", true, ALL)?) == ["b.js#load"]
+        let only = Page { limit: 10, offset: 0, glob: ["b.js"] }
+        assert who(find_callers(root, file, true, only)?) == ["b.js#load"]
+        let impact = find_impact(root, file, 3, only)?
+        assert impact.possible_imports.len() == 1 && impact.possible_imports[0].path == "b.js"
+    }
+}
