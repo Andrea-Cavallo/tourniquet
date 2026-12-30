@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, develop]
+    tags: ["v*"]
   pull_request:
     branches: [main, develop]
   workflow_dispatch:
@@ -20,13 +21,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          # The oldest image, so that the executable runs on older systems too.
+          - { os: ubuntu-22.04, target: linux-x86_64 }
+          - { os: macos-latest, target: macos-arm64 }
+          - { os: windows-latest, target: windows-x86_64 }
     env:
       BLOOD_CPU: generic
     steps:
       - uses: actions/checkout@v4
       - name: Install Blood
+        if: runner.os != 'Windows'
         uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      # The action above doesn't support Windows.
+      - name: Install Blood (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BLOOD_VERSION: 0.0.28
+          BLOOD_SHA256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+        run: |
+          $zip = "$env:RUNNER_TEMP/blood.zip"
+          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw "unexpected checksum" }
+          Expand-Archive $zip "$env:RUNNER_TEMP/blood"
+          (Get-ChildItem "$env:RUNNER_TEMP/blood" -Recurse -Filter blood.exe | Select-Object -First 1).DirectoryName >> $env:GITHUB_PATH
       - name: Fetch dependencies
         run: blood pkg fetch
       - name: Check
@@ -39,3 +58,32 @@ jobs:
         run: blood build
       - name: Check CLI and MCP over stdio
         run: python3 tools/mcp_check.py
+      - name: Pack
+        run: python3 tools/pack.py ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # A tag prepares a draft: nobody else sees it until it is published by hand.
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          ls tourniquet-"${TAG#v}"-{linux-x86_64,macos-arm64}.tar.gz tourniquet-"${TAG#v}"-windows-x86_64.zip
+          sha256sum tourniquet-* > SHA256SUMS.txt
+          gh release create "$TAG" * --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --notes "See CHANGELOG.md."

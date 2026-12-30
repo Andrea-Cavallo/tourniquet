@@ -8,7 +8,19 @@
 
 Text search only finds matching lines, so agents often chain searches and read whole files to see what a change affects. **tourniquet** indexes JavaScript and TypeScript into `.tourniquet/index.db` and answers structural questions through a CLI or an MCP server. Everything runs locally, without telemetry.
 
-## Build
+## Install
+
+Download the archive for your system from [Releases](https://github.com/Andrea-Cavallo/tourniquet/releases), unpack it and put `tourniquet` in a folder on your `PATH`. `tourniquet --version` tells you it works. It's one file; on Windows it needs the [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), which most systems already have.
+
+| System | Archive |
+| --- | --- |
+| Windows, x86-64 | `tourniquet-<version>-windows-x86_64.zip` |
+| Linux, x86-64 | `tourniquet-<version>-linux-x86_64.tar.gz` |
+| macOS, Apple silicon | `tourniquet-<version>-macos-arm64.tar.gz` |
+
+`SHA256SUMS.txt` lists the checksums. The executables aren't signed: on macOS run `xattr -d com.apple.quarantine tourniquet` if it won't open; on Windows SmartScreen may ask you to confirm.
+
+## Build from source
 
 Requires [Blood](https://github.com/anomalyco/blood) `0.0.28`; on Windows, also Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK.
 
@@ -166,14 +178,25 @@ Still to measure:
 - [ ] Tokens on other tasks, such as changing code, and with other agents.
 - [ ] `watch` on Linux and macOS, and three different MCP hosts.
 
+## Troubleshooting
+
+| What you see | What to do |
+| --- | --- |
+| `no index here` | Run `tourniquet index` in the repository root. |
+| `this index comes from another version` | Run `tourniquet index`: it builds a new one. An index only works with the version that made it, and nothing in `.tourniquet/` needs to be kept. |
+| 0 files indexed | Only JavaScript and TypeScript are read, and files ignored by Git are skipped. |
+| A caller is missing | Look at `--possible`, then at [Current limits](#current-limits). |
+| The agent doesn't see the tools | Use an absolute path to the executable and start the agent in the repository root. |
+
+To uninstall, delete the executable and the `.tourniquet/` folders.
+
 ## Roadmap
 
 - Add Go, Python, Rust and Blood support.
 - Resolve packages of the same repository imported by name (workspaces).
-- Publish binaries for Windows, macOS and Linux.
 
 ## License
 
-[MIT](LICENSE). Third-party grammar licenses: [`licenses/`](licenses/), including [`tree-sitter-javascript`](licenses/tree-sitter-javascript.txt) and [`tree-sitter-typescript`](licenses/tree-sitter-typescript.txt).
+[MIT](LICENSE). Third-party grammar licenses: [`licenses/`](licenses/), including [`tree-sitter-javascript`](licenses/tree-sitter-javascript.txt) and [`tree-sitter-typescript`](licenses/tree-sitter-typescript.txt). The executable also contains parts of Blood and of the works it lists: [`blood.txt`](licenses/blood.txt), [`blood-third-party.md`](licenses/blood-third-party.md), [`unicode.txt`](licenses/unicode.txt).
 
 [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)

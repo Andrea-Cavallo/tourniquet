@@ -59,3 +59,6 @@ Thumbs.db
 
 # Installed for bench/accuracy.mjs
 bench/node_modules/
+
+# Archives made by tools/pack.py
+/dist/
