@@ -93,7 +93,7 @@ priv const JAVASCRIPT_QUERY: str = r#"
 (arrow_function body: (parenthesized_expression (class name: (identifier) @name body: (_) @body))) @class
 (return_statement (class name: (identifier) @name body: (_) @body)) @class
 (return_statement (parenthesized_expression (class name: (identifier) @name body: (_) @body))) @class
-(pair key: (property_identifier) @name
+(pair key: [(property_identifier) (string)] @name
   value: [(arrow_function body: (_) @body) (function_expression body: (_) @body)]) @function
 (assignment_expression
   left: (member_expression property: (property_identifier) @name)
@@ -106,14 +106,20 @@ priv const JAVASCRIPT_QUERY: str = r#"
 
 (import_statement source: (string) @import)
 (export_statement source: (string) @export)
-(call_expression function: [(identifier) (import)] @loader arguments: (arguments . (_) @argument)) @late
-(call_expression function: (import) arguments: (arguments . (string) @dynamic))
-(call_expression function: (identifier) @loader arguments: (arguments . (string) @require))
+(call_expression function: [(identifier) (import)] @loader arguments: (arguments (_) @argument)) @late
 
 (call_expression function: [(identifier) (super)] @callee) @call
 (call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call
 (call_expression function: [(subscript_expression) (call_expression)
-  (parenthesized_expression [(ternary_expression) (binary_expression) (sequence_expression)])] @receiver) @call
+  (parenthesized_expression [(ternary_expression) (binary_expression) (sequence_expression) (await_expression) (yield_expression)
+    (assignment_expression) (augmented_assignment_expression) (call_expression) (subscript_expression) (parenthesized_expression)])] @receiver) @call
+(new_expression constructor: [(this) (subscript_expression)
+  (parenthesized_expression [(ternary_expression) (binary_expression) (sequence_expression) (await_expression) (yield_expression)
+    (assignment_expression) (augmented_assignment_expression) (call_expression) (subscript_expression) (parenthesized_expression)])] @receiver) @construct
+(call_expression function: (parenthesized_expression [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)
+  (sequence_expression (number) [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)])])) @call
+(new_expression constructor: (parenthesized_expression [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)
+  (sequence_expression (number) [(identifier) @callee (member_expression object: (_) @receiver property: (_) @callee)])])) @construct
 (new_expression constructor: (identifier) @callee) @construct
 (new_expression constructor: (member_expression object: (_) @receiver property: (_) @callee)) @construct
 
@@ -179,13 +185,16 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
         for i in before..facts.symbols.len() { facts.symbols[i].recovered = true }
         resumes = resumes + 1
     }
+    facts.names.strict = facts.names.strict || path.ends_with(".mjs")
     facts.names.finish()
     let names = facts.names
-    let literal = Set.new<i64>()
-    for i in facts.imports { if i.kind is "require" | "dynamic" { let _ = literal.insert(i.start_byte) } }
-    facts.loaders.retain() { c => !literal.contains(c.argument_start) && !(c.expression.starts_with("require") && names.shadows("require", c.start_byte)) }
+    facts.loaders.retain() { c => !(c.expression.starts_with("require") && names.shadows("require", c.start_byte)) }
     facts.imports.retain() { i => i.kind != "require" || !names.shadows("require", i.start_byte) }
     facts.calls.retain() { c => c.callee != "require" || !c.receiver.is_empty() || names.shadows("require", c.start_byte) }
+    // `(0, lib.go)()`, as compilers write it, also looks like a call of something computed.
+    let named: Set<str> = Set.new<str>()
+    for c in facts.calls { if !c.callee.is_empty() && c.callee_end < c.end_byte { let _ = named.insert("${c.start_byte} ${c.end_byte}") } }
+    facts.calls.retain() { c => !c.callee.is_empty() || !named.contains("${c.start_byte} ${c.end_byte}") }
     // `const fs = require("fs")` is an import, not a variable of this module.
     facts.symbols.retain() { s => s.kind != "variable" || !required.contains(s.start_byte) || names.shadows("require", s.start_byte) }
     name_symbols(mut facts.symbols)
@@ -205,17 +214,24 @@ priv fn Extractor.scan(mut x: Extractor, path: str, source: [u8], mut facts: Fil
     let cursor = tree_sitter.query_cursor_new()
     tree_sitter.query_cursor_exec_root(mut cursor, tree)
     let stopped: Option<u64> = .None
+    let loads: Set<i64> = Set.new<i64>()
     while tree_sitter.query_cursor_next_match(mut cursor, x.query, tree, x.language) is .Some(m) {
         let found = Match.read(x.query, source, tree_sitter.query_cursor_captures(cursor, m))
         match found.kind {
-            "function" | "class" | "method" | "variable" => facts.symbols.push(found.symbol(path, source))
-            "import" | "export" | "dynamic" => facts.imports.push(found.dependency())
-            "require" => if found.name == "require" { facts.imports.push(found.dependency()) }
-            "late" => if found.name is "require" | "import" {
-                facts.loaders.push(Loader {
+            // `"GET /users": () => {}` has no name to look for.
+            "function" | "class" | "method" | "variable" => if word_end(std.bytes.of_str(found.name).view_of(), 0) == found.name.len() || found.kind == "method" { facts.symbols.push(found.symbol(path, source)) }
+            "import" | "export" => facts.imports.push(found.dependency())
+            // Only the first argument that isn't a comment says what is loaded.
+            "late" => if found.name is "require" | "import" && !found.receiver.starts_with("/*") && !found.receiver.starts_with("//") && loads.insert(found.start_byte) {
+                let argument = std.bytes.of_str(found.receiver)
+                if argument[0] is 34 | 39 | 96 && quoted_end(argument.view_of(), 0) == argument.len() && !(argument[0] == 96 && found.receiver.contains("\x24{")) {
+                    facts.imports.push(Import {
+                        kind: if found.name == "require" { "require" } else { "dynamic" }, source: unquoted(argument.view_of()), line: found.argument_line, start_byte: found.argument_start,
+                    })
+                } else { facts.loaders.push(Loader {
                     argument: found.receiver.clone(), argument_start: found.argument_start, line: found.start_line, start_byte: found.start_byte,
                     expression: text_of(source[found.start_byte.to_u64()..found.end_byte.to_u64()]),
-                })
+                }) }
             }
             "binding" => if found.name == "require" { let _ = required.insert(found.start_byte) }
             "call" | "construct" => facts.calls.push(found.call_site())
@@ -247,6 +263,7 @@ priv struct Match {
     receiver: str = ""
     name_end: i64 = 0
     argument_start: i64 = -1
+    argument_line: i64 = 0
     body_byte: i64 = -1
     start_line: i64 = 0
     end_line: i64 = 0
@@ -260,8 +277,9 @@ priv fn Match.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitte
         let label = text_of(tree_sitter.query_capture_name(query, c.capture))
         let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
         match label {
-            "name" | "callee" | "loader" | "bound_by" => { m.name = text_of(text); m.name_end = c.node.end_byte.to_i64() }
-            "argument" => { m.argument_start = c.node.start_byte.to_i64(); if m.name is "require" | "import" { m.receiver = text_of(text) } }
+            "name" => { m.name = plain_name(text); m.name_end = c.node.end_byte.to_i64() }
+            "callee" | "loader" | "bound_by" => { m.name = text_of(text); m.name_end = c.node.end_byte.to_i64() }
+            "argument" => { m.argument_start = c.node.start_byte.to_i64(); m.argument_line = c.node.start_point.row.to_i64() + 1; if m.name is "require" | "import" { m.receiver = text_of(text) } }
             "receiver" => m.receiver = if text.len > MAX_RECEIVER { "(expression)" } else { one_line(text_of(text)) }
             "body" => m.body_byte = c.node.start_byte.to_i64()
             _ => {
@@ -269,7 +287,7 @@ priv fn Match.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitte
                 m.end_line = c.node.end_point.row.to_i64() + 1
                 m.start_byte = c.node.start_byte.to_i64()
                 m.end_byte = c.node.end_byte.to_i64()
-                if label is "import" | "export" | "dynamic" | "require" { m.receiver = unquoted(text) }
+                if label is "import" | "export" { m.receiver = unquoted(text) }
                 m.kind = label
             }
         }

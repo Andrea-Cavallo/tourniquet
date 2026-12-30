@@ -60,3 +60,17 @@ test "aliases come from tsconfig.json, jsconfig.json and .tourniquet.json" {
         assert index_repository(root)?.failed == ["$PROJECT_FILE: not valid JSON, so its aliases are ignored"]
     }
 }
+
+test "a path that can only be a folder doesn't lead to the file beside it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        for path in ["lib.js", "lib/index.js", "lib/sub/a.js", "index.js"] { put(root, path, "")? }
+        put(root, "use.js", "require('./lib');\nrequire('./lib/');\nrequire('.');\n")?
+        put(root, "lib/use.js", "require('.');\nrequire('..');\nrequire('./');\nrequire('./sub/..');\n")?
+        let _ = index_repository(root)?
+        assert leads(root, "use.js")? == ["lib.js", "lib/index.js", "index.js"]
+        assert leads(root, "lib/use.js")? == ["lib/index.js", "index.js"]
+    }
+}

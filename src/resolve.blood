@@ -122,7 +122,9 @@ priv fn KnownFiles.follow_alias(known: KnownFiles, root: str, aliases: Vec<Alias
 /// The indexed file that `path`, relative to `folder`, names.
 priv fn KnownFiles.find(known: KnownFiles, root: str, folder: str, path: str, suffixes: [str]) -> Resolution needs { std.sys.Fs } {
     let base = std.path.normalize(if folder.is_empty() { path.clone() } else { "$folder/$path" }).replace("\\", "/")
+    let folder_only = path.ends_with("/") || path is "." | ".." || path.ends_with("/.") || path.ends_with("/..")
     for suffix in suffixes {
+        if folder_only && suffixes.len > 1 && !suffix.starts_with("/") { continue }
         let target = if base == "." { suffix.replace("/", "") } else { "$base$suffix" }
         if known.exact.contains(target) { return Resolution { status: "resolved", target } }
         // Only the filesystem knows whether another case names the same file.

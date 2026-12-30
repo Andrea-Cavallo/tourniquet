@@ -48,6 +48,8 @@ pub struct Indexer {
     priv root: str
     priv linker: Linker
     priv found: Discovery
+    /// The folders the last walk listed.
+    priv folders: Vec<str>
     /// One, once needed: making it takes longer than parsing a file.
     priv extractors: Vec<Extractor>
     /// The content of `found.configs`, in short.
@@ -57,12 +59,14 @@ pub struct Indexer {
     /// `refresh` found changes that are not on disk, or that it could not put in memory.
     priv unsaved: bool
     priv unput: bool
+    /// Whether the linker was linked since the list of files last changed.
+    priv linked: bool
 }
 
 pub fn Indexer.new(root: str) -> Indexer {
     Indexer {
-        root: root.clone(), linker: Linker.unlinked([]), found: Discovery { paths: [], unsupported: 0, configs: [], errors: [] },
-        extractors: [], configs: [], written: .None, unsaved: false, unput: false,
+        root: root.clone(), linker: Linker.unlinked([]), found: Discovery { paths: [], unsupported: 0, others: [], configs: [], errors: [] }, folders: [],
+        extractors: [], configs: [], written: .None, unsaved: false, unput: false, linked: false,
     }
 }
 
@@ -86,7 +90,8 @@ priv fn index_stamp(root: str) -> Option<str> needs { std.sys.Fs } {
 /// that take time.
 pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     try {
-        let _ = x.scan()?
+        // If writing fails, later answers still have to follow what was just read.
+        if x.scan()? { x.unsaved = true; x.unput = true }
         x.linker.link(x.root, x.found.configs)
         let saved = save_index(x.root, x.linker, x.found, x.access())?
         if saved.updated > 0 { x.written = index_stamp(x.root) }
@@ -101,11 +106,13 @@ pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.
 
 /// Makes the index in `db`, which only this process uses, follow the files. It costs a fraction of
 /// `update`, which copies the index and waits for the disk. `revision` is for a `db` still empty.
-pub fn Indexer.refresh(mut x: Indexer, mut db: bsqlite.Database, revision: Option<i64>) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+/// `touched` has the only files that can have changed, from `Indexer.touched`; without it, all is read.
+pub fn Indexer.refresh(mut x: Indexer, mut db: bsqlite.Database, revision: Option<i64>, touched: Option<Vec<str>> = .None) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     try {
-        if x.scan()? { x.unsaved = true; x.unput = true }
+        if match touched { .Some(paths) => x.scan_some(paths)?, .None => x.scan()? } { x.unsaved = true; x.unput = true }
         if !x.unput && revision is .None { return }
-        x.linker.link(x.root, x.found.configs)
+        x.linker.link(x.root, x.found.configs, touched is .Some(_) && x.linked)
+        x.linked = true
         put_index(mut db, x.linker, x.found, revision)?
         x.unput = false
     } catch {
@@ -142,20 +149,106 @@ priv fn Indexer.report(x: Indexer, saved: Saved) -> IndexReport {
 /// Parsing this many files is worth a thread each `WORKERS`, with an extractor of its own.
 priv const MANY_TO_PARSE: u64 = 16
 
+/// One look at the disk, of those that `look_again` takes several at a time.
+priv enum Look { Folder(Option<Vec<std.sys.DirEntry>>), File(bool), Config(str) }
+
+/// What the disk says now about all that the last scan found.
+priv struct Looked { listed: Map<str, Vec<std.sys.DirEntry>>, same: Set<str>, configs: Map<str, str> }
+
+/// Everything is read again: a size and a time don't prove that a file is the same, and opening it is
+/// what takes long anyway.
+priv fn Indexer.look_again(x: Indexer) -> Looked needs { std.sys.Fs, std.tasks.Tasks } {
+    let folders = x.folders.len()
+    let files = x.linker.files.len()
+    let configs = x.found.configs.len()
+    let looks = std.tasks.for_n_bounded<Look>(folders + files + configs, WORKERS) { at =>
+        if at < folders { .Folder(try { .Some(std.sys.Fs.list(x.folders[at])?) } catch { std.sys.IoError { .. } => .None }) }
+        else if at < folders + files {
+            let f = x.linker.files[at - folders]
+            .File(is_unchanged(x.root, f.path, f.fingerprint))
+        } else { .Config(config_print(x.root, x.found.configs[at - folders - files])) }
+    }
+    let out = Looked { listed: Map.new<str, Vec<std.sys.DirEntry>>(), same: Set.new<str>(), configs: Map.new<str, str>() }
+    let at: u64 = 0
+    for look in move looks {
+        match move look {
+            .Folder(.Some(entries)) => out.listed.insert(x.folders[at].clone(), move entries)
+            // Left to the walk, which reports what it can't list.
+            .Folder(.None) => ()
+            .File(same) => if same { let _ = out.same.insert(x.linker.files[at - folders].path.clone()) }
+            .Config(print) => out.configs.insert(x.found.configs[at - folders - files].clone(), print)
+        }
+        at = at + 1
+    }
+    out
+}
+
 /// Reads the files that changed, and tells whether anything did. The linker needs `link` if so.
 priv fn Indexer.scan(mut x: Indexer) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { BadGrammar } {
-    let found = discover(x.root)
-    let known = Map.new<str, u64>()
-    let prints = Map.new<str, str>()
-    for at in 0..x.linker.files.len() {
-        known.insert(x.linker.files[at].path.clone(), at)
-        prints.insert(x.linker.files[at].path.clone(), x.linker.files[at].fingerprint.clone())
-    }
-    let same = unchanged_files(x.root, found.paths, prints)
-    let to_read = [found.paths[at].clone() for at in 0..found.paths.len() if !same[at]]
+    let Looked { listed, same, configs: prints } = x.look_again()
+    let (found, folders) = discover_listed(x.root, move listed)
+    x.folders = move folders
+    let to_read = [path.clone() for path in found.paths if !same.contains(path)]
     let read = x.read_files(to_read)?
     let changed = found.unsupported != x.found.unsupported || found.errors != x.found.errors
-    if found.paths == x.found.paths {
+    if !read.is_empty() || found.paths != x.found.paths {
+        if x.take_files(found.paths, read) { changed = true }
+    }
+    let configs = [prints.lookup(path) ?? config_print(x.root, path) for path in found.configs]
+    changed = changed || configs != x.configs
+    x.configs = move configs
+    x.found = move found
+    changed
+}
+
+/// The same as `scan` when only the files at `paths` can have changed.
+priv fn Indexer.scan_some(mut x: Indexer, paths: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { BadGrammar } {
+    // A file that couldn't be read may be readable now, and nothing says so.
+    let to_read = [f.path.clone() for f in x.linker.files if (f.fingerprint.is_empty() || paths.contains(f.path)) && !is_unchanged(x.root, f.path, f.fingerprint)]
+    if to_read.is_empty() { return false }
+    let read = x.read_files(to_read)?
+    x.take_files(x.found.paths.clone(), read)
+}
+
+/// Which indexed files the changes at `paths` can be about. Nothing when they may be about more than
+/// the content of those: a file added or removed, a folder, or what says which files count.
+pub fn Indexer.touched(x: Indexer, paths: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if !x.found.errors.is_empty() { return .None }
+    let out: Vec<str> = []
+    for path in paths {
+        if out.contains(path) || path.starts_with("$INDEX_DIR/") || path == INDEX_DIR { continue }
+        let name = std.path.file_name_in(.Posix, path) ?? ""
+        if name.ends_with("ignore") || path == PROJECT_FILE || path.ends_with(".git/info/exclude") || path.ends_with(".git/config") || is_config(path) { return .None }
+        if path.starts_with(".git/") { continue }
+        let kind = try { Option.Some(std.sys.Fs.lstat(std.path.join(x.root, path))?.kind) } catch { std.sys.IoError { .. } => .None }
+        let known = x.found.paths.contains(path)
+        if known || x.found.others.contains(path) {
+            if kind != .Some(std.sys.FileKind.File) { return .None }
+            if known { out.push(path.clone()) }
+            continue
+        }
+        // Editors write next to the file and rename: by now there is nothing to see.
+        // A deleted one can go by its short name, as in `LONGNA~1.JS`.
+        if kind is .None && !name.contains("~") && !x.folders.any({ f => f.replace("\\", "/").ends_with("/$name") }) { continue }
+        // What is in hidden folders doesn't count, unless an ignore file asks for them.
+        if (path.starts_with(".") || path.contains("/.")) && !x.walked(std.path.parent(path) ?? "") { continue }
+        return .None
+    }
+    .Some(out)
+}
+
+/// Whether the last full look went into `folder`.
+priv fn Indexer.walked(x: Indexer, folder: str) -> bool {
+    let full = if folder.is_empty() { x.root.clone() } else { std.path.join(x.root, folder) }.replace("\\", "/")
+    x.folders.any({ f => f.replace("\\", "/") == full })
+}
+
+/// Gives the linker the files at `paths`, those in `read` as they are now. Tells whether any differs.
+priv fn Indexer.take_files(mut x: Indexer, paths: Vec<str>, read: Vec<IndexedFile>) -> bool {
+    let known = Map.new<str, u64>()
+    for at in 0..x.linker.files.len() { known.insert(x.linker.files[at].path.clone(), at) }
+    if paths == x.found.paths {
+        let changed = false
         for file in read {
             let at = known.lookup(file.path) ?? 0
             // A file that can't be indexed has no fingerprint to recognize it by.
@@ -163,21 +256,17 @@ priv fn Indexer.scan(mut x: Indexer) -> bool needs { std.sys.Env, std.sys.Fs, st
             x.linker.replace(at, file.clone())
             changed = true
         }
-    } else {
-        let next: u64 = 0
-        let files: Vec<IndexedFile> = []
-        for at in 0..found.paths.len() {
-            if same[at] { files.push(x.linker.files[known.lookup(found.paths[at]) ?? 0].clone()) }
-            else { files.push(read[next].clone()); next = next + 1 }
-        }
-        x.linker = Linker.unlinked(move files)
-        changed = true
+        return changed
     }
-    let configs = [config_print(x.root, path) for path in found.configs]
-    changed = changed || configs != x.configs
-    x.configs = move configs
-    x.found = move found
-    changed
+    let next: u64 = 0
+    let files: Vec<IndexedFile> = []
+    for path in paths {
+        if next < read.len() && read[next].path == path { files.push(read[next].clone()); next = next + 1 }
+        else { files.push(x.linker.files[known.lookup(path) ?? 0].clone()) }
+    }
+    x.linker = Linker.unlinked(move files)
+    x.linked = false
+    true
 }
 
 priv fn config_print(root: str, path: str) -> str needs { std.sys.Fs } {
@@ -208,11 +297,14 @@ pub const WORKERS: u64 = 8
 /// than reading it, so several are open at a time.
 pub fn unchanged_files(root: str, paths: Vec<str>, prints: Map<str, str>) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } {
     std.tasks.for_n_bounded<bool>(paths.len(), WORKERS) { at =>
-        let print = prints.lookup(paths[at]) ?? ""
-        if print.is_empty() { false } else {
-            try { fingerprint(std.sys.Fs.read(std.path.join(root, paths[at]))?.view_of()) == print } catch { std.sys.IoError { .. } => false }
-        }
+        is_unchanged(root, paths[at], prints.lookup(paths[at]) ?? "")
     }
+}
+
+/// A file that couldn't be indexed has no fingerprint, and counts as changed.
+priv fn is_unchanged(root: str, path: str, print: str) -> bool needs { std.sys.Fs } {
+    if print.is_empty() { return false }
+    try { fingerprint(std.sys.Fs.read(std.path.join(root, path))?.view_of()) == print } catch { std.sys.IoError { .. } => false }
 }
 
 pub fn read_file(root: str, path: str, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {

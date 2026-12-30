@@ -34,7 +34,7 @@ priv fn calls_text(page: CallPage, asked: str) -> str {
     for c in page.calls {
         // Callers all share the target, callees all share the caller.
         let who = if page.possible is .Some(_) { "${c.caller}  " } else { "" }
-        let to = if c.targets.is_empty() { "" } else { " -> ${std.text.join(c.targets, ", ")}" }
+        let to = if c.targets.is_empty() { "" } else { " -> ${std.text.join(c.targets, ", ")}${more_note(c)}" }
         out.push("  $who${c.path}:${c.line}  ${c.relation} ${c.expression}$to  [${c.status}: ${c.method}]${source_note(c.source)}\n")
         if !c.context.is_empty() { for line in c.context.split("\n") { out.push("    | $line\n") } }
     }
@@ -56,7 +56,7 @@ priv fn impact_text(page: ImpactPage, asked: str) -> str {
         out.push("depth ${a.depth}  ${a.path}${source_note(a.source)}\n")
     }
     for c in page.possible_imports {
-        out.push("possible import: ${c.path}:${c.line}  ${c.caller}  ${c.expression} -> ${std.text.join(c.targets, ", ")}${source_note(c.source)}\n")
+        out.push("possible import: ${c.path}:${c.line}  ${c.caller}  ${c.expression} -> ${std.text.join(c.targets, ", ")}${more_note(c)}${source_note(c.source)}\n")
     }
     if page.more_imports > 0 { out.push("... ${page.more_imports} more possible imports\n") }
     for t in page.tests { out.push("test ${t.path}: ${t.reason}\n") }
@@ -115,3 +115,5 @@ priv fn footer(next: Option<u64>, shown: u64, total: u64, revision: i64) -> str 
     }
     "$shown of $total, index revision $revision$more\n"
 }
+
+priv fn more_note(c: Call) -> str { match c.more_targets { .Some(n) => " and $n more", .None => "" } }

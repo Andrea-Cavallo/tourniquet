@@ -1,28 +1,40 @@
 namespace tourniquet
 
 /// Literal boundaries of a computed specifier. Never evaluate JavaScript.
-priv struct LoadPattern { prefix: str = "", suffix: str = "", exact: bool = false }
+pub struct LoadPattern {
+    prefix: str = ""
+    suffix: str = ""
+    /// All of it is known.
+    exact: bool = false
+    /// Names a package, not a file.
+    package: bool = false
+}
+
+pub fn LoadPattern.unbounded(p: LoadPattern) -> bool { p.prefix.is_empty() && p.suffix.is_empty() }
+
+/// Whether the loader can mean `file`, whose extension and `index` it may leave out.
+pub fn LoadPattern.matches(p: LoadPattern, file: str) -> bool {
+    let names: Vec<str> = [file.clone()]
+    for extension in [".js", ".cjs", ".mjs", ".jsx"] { if file.ends_with(extension) { names.push(file[0..file.len() - extension.len()].clone()) } }
+    let bare = names[names.len() - 1].clone()
+    if bare.ends_with("/index") { names.push(bare[0..bare.len() - 6].clone()) }
+    names.any() { name =>
+        if p.exact { name == p.prefix } else { name.len() >= p.prefix.len() + p.suffix.len() && name.starts_with(p.prefix) && name.ends_with(p.suffix) }
+    }
+}
 
 priv fn load_pattern(path: str, argument: str) -> LoadPattern {
-    let pattern = LoadPattern {}
-    if argument.len() < 2 || argument.contains("\\") { return pattern }
-    let bytes = std.bytes.of_str(argument)
-    let last = argument.len() - 1
-    if bytes[0] == 96 && bytes[last] == 96 {
-        let chunks = argument[1..last].clone().split("\x24{")
-        if chunks.len() == 1 { pattern.prefix = chunks[0].clone(); pattern.exact = true }
-        else {
-            pattern.prefix = chunks[0].clone()
-            let tail = chunks[chunks.len() - 1].split("}")
-            pattern.suffix = tail[tail.len() - 1].clone()
-        }
-    } else {
-        // Concatenations such as './plugins/' + name + '.js'.
-        let parts = argument.split("+")
-        if parts.len() < 2 { return pattern }
-        pattern.prefix = quoted_part(parts[0])
-        pattern.suffix = quoted_part(parts[parts.len() - 1])
-    }
+    let pieces = load_pieces(argument)
+    if pieces.is_empty() || argument.contains("\\") { return LoadPattern {} }
+    let first = pieces.len()
+    for at in 0..pieces.len() { if pieces[at] is .None && at < first { first = at } }
+    let prefix = ""
+    for at in 0..first { if pieces[at] is .Some(text) { prefix.push(text) } }
+    let last = pieces.len()
+    while last > first && pieces[last - 1] is .Some(_) { last = last - 1 }
+    let suffix = ""
+    for at in last..pieces.len() { if pieces[at] is .Some(text) { suffix.push(text) } }
+    let pattern = LoadPattern { prefix, suffix, exact: first == pieces.len() }
     if pattern.prefix.starts_with("./") || pattern.prefix.starts_with("../") {
         let folder = std.path.parent(path) ?? ""
         // Retain a trailing slash when normalizing directories.
@@ -30,18 +42,78 @@ priv fn load_pattern(path: str, argument: str) -> LoadPattern {
         pattern.prefix = joined[0..joined.len() - 1].clone()
     } else if !pattern.prefix.is_empty() {
         // A bare package name has no known local base.
-        return LoadPattern {}
+        return LoadPattern { package: pattern.exact }
     }
     pattern
 }
 
-priv fn quoted_part(part: str) -> str {
-    let value = std.text.trim(part)
-    if value.len() < 2 { return "" }
-    if (value.starts_with("'") && value.ends_with("'")) || (value.starts_with("\"") && value.ends_with("\"")) {
-        return value[1..value.len() - 1].clone()
+/// Splits a template or a concatenation into its literal texts, with nothing for what is computed.
+/// `__dirname` is the folder that relative paths start from.
+priv fn load_pieces(argument: str) -> Vec<Option<str>> {
+    let source = std.bytes.of_str(argument)
+    let text = source.view_of()
+    let out: Vec<Option<str>> = []
+    let at = skip_space(text, 0)
+    while at < text.len {
+        let start = at
+        let literal = text[at] is 34 | 39 | 96
+        at = if literal { quoted_end(text, at) } else { operand_end(text, at) }
+        let end = at
+        at = skip_space(text, at)
+        if literal && at < text.len && text[at] != 43 { literal = false; at = operand_end(text, at) }
+        if !literal { out.push(if text_of(text[start..word_end(text, start)]) == "__dirname" && skip_space(text, word_end(text, start)) == at { .Some(".") } else { .None }) }
+        else if text[start] != 96 { out.push(.Some(text_of(text[start + 1..end - 1]))) }
+        else { template_pieces(text[start + 1..end - 1], mut out) }
+        // Past the `+`.
+        if at < text.len { at = skip_space(text, at + 1) }
     }
-    ""
+    out
+}
+
+priv fn template_pieces(text: [u8], mut out: Vec<Option<str>>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len {
+        if text[at] != 36 || at + 1 == text.len || text[at + 1] != 123 { at = at + 1; continue }
+        if at > from { out.push(.Some(text_of(text[from..at]))) }
+        let end = nested_end(text, at + 1)
+        out.push(if std.text.trim(text_of(text[at + 2..std.num.max(end, at + 3) - 1])) == "__dirname" { .Some(".") } else { .None })
+        at = end
+        from = end
+    }
+    if from < text.len { out.push(.Some(text_of(text[from..text.len]))) }
+}
+
+/// The byte after the string or template that starts at `at`.
+priv fn quoted_end(text: [u8], at: u64) -> u64 {
+    let end = at + 1
+    while end < text.len && text[end] != text[at] {
+        if text[at] == 96 && text[end] == 36 && end + 1 < text.len && text[end + 1] == 123 { end = nested_end(text, end + 1); continue }
+        end = end + if text[end] == 92 { 2 } else { 1 }
+    }
+    std.num.min(end + 1, text.len)
+}
+
+/// The byte after the bracket that closes the one at `at`.
+priv fn nested_end(text: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let end = at
+    while end < text.len {
+        if text[end] is 34 | 39 | 96 { end = quoted_end(text, end); continue }
+        if text[end] is 40 | 91 | 123 { depth = depth + 1 }
+        if text[end] is 41 | 93 | 125 { depth = depth - 1; if depth == 0 { return end + 1 } }
+        end = end + 1
+    }
+    end
+}
+
+/// The next `+` outside strings and brackets, or the end.
+priv fn operand_end(text: [u8], at: u64) -> u64 {
+    let end = at
+    while end < text.len && text[end] != 43 {
+        end = if text[end] is 34 | 39 | 96 { quoted_end(text, end) } else if text[end] is 40 | 91 | 123 { nested_end(text, end) } else { end + 1 }
+    }
+    end
 }
 
 /// Probe only the files already reached. One loader may explain several affected paths.
@@ -53,20 +125,20 @@ priv fn possible_loads(mut db: bsqlite.Database, files: [str], globs: Globs) -> 
         let path = text_cell(rows, row, 0)?
         if !globs.allow(path) { continue }
         let pattern = load_pattern(path, text_cell(rows, row, 4)?)
-        if pattern.prefix.is_empty() && pattern.suffix.is_empty() { broad = broad + 1; continue }
+        if pattern.package { continue }
+        if pattern.unbounded() { broad = broad + 1; continue }
         let targets: Vec<str> = []
+        let more: u64 = 0
         for file in files {
-            if pattern.exact && file != pattern.prefix { continue }
-            if file.len() >= pattern.prefix.len() + pattern.suffix.len() && file.starts_with(pattern.prefix) && file.ends_with(pattern.suffix) {
-                targets.push(file.clone())
-                if targets.len() == MAX_UNPROVEN { break }
-            }
+            if !pattern.matches(file) { continue }
+            if targets.len() < MAX_UNPROVEN { targets.push(file.clone()) } else { more = more + 1 }
         }
         if targets.is_empty() { continue }
         sites.push(Site {
             call: Call {
                 caller: text_cell(rows, row, 1)?, expression: text_cell(rows, row, 3)?, path, line: int_cell(rows, row, 2)?,
                 relation: "import", status: "unresolved", method: "computed_import", targets, source: "",
+                more_targets: if more == 0 { .None } else { .Some(more) },
             },
             target: "", fingerprint: text_cell(rows, row, 5)?,
         })

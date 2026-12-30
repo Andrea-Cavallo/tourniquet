@@ -26,7 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Blood
-        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
       - name: Fetch dependencies
         run: blood pkg fetch
       - name: Check
@@ -37,3 +37,5 @@ jobs:
         run: blood test
       - name: Build
         run: blood build
+      - name: Check CLI and MCP over stdio
+        run: python3 tools/mcp_check.py

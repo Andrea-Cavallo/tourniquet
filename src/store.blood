@@ -4,7 +4,7 @@ pub const INDEX_DIR: str = ".tourniquet"
 
 /// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
 /// `index` starts again from nothing.
-pub const SCHEMA_VERSION: str = "12"
+pub const SCHEMA_VERSION: str = "13"
 
 /// How long to wait for another process that is using the index.
 priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)
@@ -117,8 +117,9 @@ pub struct Saved {
     pub ambiguous_calls: u64
 }
 
-/// The rows of one file, in every table but `files`.
-priv struct Rows { loaders: Vec<bsqlite.OwnedVal> = [], symbols: Vec<bsqlite.OwnedVal>, imports: Vec<bsqlite.OwnedVal>, relations: Vec<bsqlite.OwnedVal>, digest: str, calls: CallCount }
+/// The rows of one file, in every table but `files`. With `left_out` there are none, because the
+/// index has the same: only `digest` and `calls` say anything.
+priv struct Rows { left_out: bool = false, loaders: Vec<bsqlite.OwnedVal> = [], symbols: Vec<bsqlite.OwnedVal>, imports: Vec<bsqlite.OwnedVal>, relations: Vec<bsqlite.OwnedVal>, digest: str, calls: CallCount }
 
 /// Past this many files, writing everything again beats replacing rows, if they are most of them.
 priv const MANY_FILES: u64 = 100
@@ -139,7 +140,7 @@ priv struct Changes {
 pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -> Saved needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
     // Everything slow comes before the database is open, and with it locked.
-    let (rows, count) = all_rows(linker)
+    let (rows, count) = all_rows(linker, Map.new<str, str>())
     let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
     let revision = unchanged_revision(root, linker, rows.view_of(), now)?
     let updated: u64 = 0
@@ -157,8 +158,14 @@ pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -
     Saved { revision: revision ?? 0, updated, resolved_calls: count.resolved, ambiguous_calls: count.ambiguous }
 }
 
-priv fn all_rows(linker: Linker) -> (Vec<Rows>, CallCount) needs { std.tasks.Tasks } {
-    let rows = std.tasks.for_n_bounded<Rows>(linker.files.len(), WORKERS) { at => file_rows(linker, at) }
+/// Leaves out the rows of files whose digest in `stored` is still right. Keeping them until the end
+/// costs more than making them.
+priv fn all_rows(linker: Linker, stored: Map<str, str>) -> (Vec<Rows>, CallCount) needs { std.tasks.Tasks } {
+    let rows = std.tasks.for_n_bounded<Rows>(linker.files.len(), WORKERS) { at =>
+        let rows = file_rows(linker, at)
+        if (stored.lookup(linker.files[at].path) ?? "") != rows.digest { rows }
+        else { Rows { left_out: true, symbols: [], imports: [], relations: [], digest: rows.digest.clone(), calls: rows.calls } }
+    }
     let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
     for r in rows {
         count.resolved = count.resolved + r.calls.resolved
@@ -171,12 +178,16 @@ priv fn all_rows(linker: Linker) -> (Vec<Rows>, CallCount) needs { std.tasks.Tas
 /// The same for an index that only this process uses. `revision` is the one to give it, instead of
 /// the next.
 pub fn put_index(mut db: bsqlite.Database, linker: Linker, found: Discovery, revision: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
-    let (rows, count) = all_rows(linker)
+    let stored = if stored_metadata(mut db)? is .None { Map.new<str, str>() } else { stored_digests(mut db)? }
+    let (rows, count) = all_rows(linker, stored)
     let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
     db.transaction_immediate() { mut tx =>
         let _ = write_changes(mut tx, linker, rows.view_of(), now)?
         if revision is .Some(n) { let _ = tx.exec_params("UPDATE metadata SET value = ? WHERE key = 'revision'", [text("$n")])? }
     }?
+    // The first deletion after filling a database takes `bsqlite` 100 ms with 1,000 files. This one
+    // deletes nothing, so that the first question after an edit doesn't pay for it.
+    if stored.is_empty() { db.transaction_immediate() { mut tx => delete_file(mut tx, "")? }? }
 }
 
 priv fn copy_path(root: str) -> str { "${index_path(root)}.new" }
@@ -274,10 +285,8 @@ priv fn write_changes(mut tx: bsqlite.Database, linker: Linker, rows: [Rows], fo
     for at in changed {
         let f = linker.files[at]
         into[0].add(mut tx, [text(f.path), text("javascript"), text(f.status), text(f.fingerprint), text(rows[at].digest)])?
-        into[1].add(mut tx, rows[at].symbols.view_of())?
-        into[2].add(mut tx, rows[at].imports.view_of())?
-        into[3].add(mut tx, rows[at].relations.view_of())?
-        into[4].add(mut tx, rows[at].loaders.view_of())?
+        // Only when everything is written anew.
+        if rows[at].left_out { add_rows(mut into, mut tx, file_rows(linker, at))? } else { add_rows(mut into, mut tx, rows[at])? }
     }
     for at in 0..into.len() { into[at].flush(mut tx)? }
     if anew { let _ = tx.exec(INDEXES)? }
@@ -290,6 +299,14 @@ priv fn write_changes(mut tx: bsqlite.Database, linker: Linker, rows: [Rows], fo
         let _ = tx.exec_params("INSERT INTO metadata VALUES (?, ?)", [text(key), text(value)])?
     }
     (now.revision, updated)
+}
+
+/// `into` has a batch for each table, in the order `write_changes` makes them.
+priv fn add_rows(mut into: [Batch; 5], mut tx: bsqlite.Database, rows: Rows) needs { std.sys.Fs } fails { bsqlite.Error } {
+    into[1].add(mut tx, rows.symbols.view_of())?
+    into[2].add(mut tx, rows.imports.view_of())?
+    into[3].add(mut tx, rows.relations.view_of())?
+    into[4].add(mut tx, rows.loaders.view_of())?
 }
 
 priv fn stored_digests(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {

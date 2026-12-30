@@ -136,14 +136,18 @@ priv fn lookup_in(mut db: bsqlite.Database, meta: Metadata, root: str, name: str
             if globs.allow(place.path) && !places.contains(place) { places.push(place) }
         }
     }
-    places.sort_by() { (a: Place, b: Place) -> std.Ordering =>
-        if a.path != b.path { a.path.cmp(b.path) } else { a.start_byte.cmp(b.start_byte) }
-    }
+    places.sort_by() { (a: Place, b: Place) -> std.Ordering => a.cmp(b) }
     symbol_page(mut db, meta, root, [p.id.clone() for p in places], body_lines, page)?
 }
 
 @derive(Eq)
 priv struct Place { path: str, start_byte: i64, id: str }
+
+priv fn Place.cmp(a: Place, b: Place) -> std.Ordering {
+    if a.path != b.path { a.path.cmp(b.path) }
+    else if a.start_byte != b.start_byte { a.start_byte.cmp(b.start_byte) }
+    else { a.id.cmp(b.id) }
+}
 
 /// The page of definitions out of all the matching `ids`.
 priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Vec<str>, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -206,6 +210,7 @@ pub fn fingerprints(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.F
 
 /// Definitions whose qualified name contains the letters of `query` in order. Whole names come
 /// first, then the best fuzzy scores.
+/// Only what matches is sorted: sorting every symbol took longer than all the rest.
 /// ponytail: scores every symbol; add a trigram table if big repositories make this slow.
 pub fn search_symbols(root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let (answer, outdated) = with_outdated<Result<SymbolPage, Failure>>(root) { mut db, meta => try answer_search(mut db, meta, root, query, page) }?
@@ -222,7 +227,7 @@ pub fn answer_search(mut db: bsqlite.Database, meta: Metadata, root: str, query:
 }
 
 priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    let names = db.query("SELECT id, qualified, name, path FROM symbols ORDER BY path, start_byte, id")?
+    let names = db.query("SELECT id, qualified, name, path, start_byte FROM symbols")?
     let matcher = fuzzy.Matcher.new(.Insensitive)
     let needle = std.bytes.of_str(query)
     let ranked: Vec<Ranked> = []
@@ -235,21 +240,19 @@ priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: st
             let rank = if short == query || full == query { std.i64.MAX }
                 else if std.text.eq_fold(short, query) || std.text.eq_fold(full, query) { std.i64.MAX - 1 }
                 else { score }
-            ranked.push(Ranked { row, score: rank, len: name.len() })
+            let place = Place { path: text_cell(names, row, 3)?, start_byte: int_cell(names, row, 4)?, id: text_cell(names, row, 0)? }
+            ranked.push(Ranked { place, score: rank, len: name.len() })
         }
     }
     ranked.sort_by() { (a: Ranked, b: Ranked) -> std.Ordering =>
         if a.score != b.score { b.score.cmp(a.score) }
         else if a.len != b.len { a.len.cmp(b.len) }
-        else { a.row.cmp(b.row) }
+        else { a.place.cmp(b.place) }
     }
-    let ids: Vec<str> = []
-    for r in ranked { ids.push(text_cell(names, r.row, 0)?) }
-    symbol_page(mut db, meta, root, ids, .None, page)?
+    symbol_page(mut db, meta, root, [r.place.id.clone() for r in ranked], .None, page)?
 }
 
-@derive(Copy)
-priv struct Ranked { row: u64, score: i64, len: u64 }
+priv struct Ranked { place: Place, score: i64, len: u64 }
 
 /// The files of the repository with what each imports and defines.
 pub fn map_repository(root: str, page: Page, max_symbols: u64 = DEFAULT_MAP_SYMBOLS) -> MapPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {

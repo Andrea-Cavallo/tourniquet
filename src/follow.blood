@@ -1,0 +1,129 @@
+namespace tourniquet
+
+/// How long an answer waits for the system to report the marker. Reading everything takes less than
+/// twice as long, so there is no point in waiting more.
+priv const MARK_WAIT_MS: u64 = 50
+
+/// A program that keeps a file open can write to it again without any event, so what changed is
+/// looked at again for this long.
+priv const RECENT_NS: u64 = 60_000_000_000
+
+/// Everything is read this often whatever the events say. It bounds what they can't tell: a write
+/// through a memory mapping not flushed yet, or an ignore file outside the repository.
+priv const RECONCILE_NS: u64 = 300_000_000_000
+
+/// Knows which files changed since the last answer, without opening the others.
+///
+/// Before an answer it writes a marker file and waits for the event about it. The system reports
+/// changes in order, so every change made before the question has been reported by then.
+pub linear struct Follower {
+    priv watcher: Option<watch.Watch>
+    /// Tells the markers of this process from those of others.
+    priv id: str
+    priv marks: u64
+    /// Paths reported since `settle`, or nothing when only reading everything will do.
+    priv news: Option<Vec<str>>
+    priv recent: Map<str, u64>
+    priv settled: u64
+}
+
+/// Follows nothing, and always asks to read everything, where markers weren't measured: `watch` needs
+/// one handle per folder on Linux, and macOS delays its events.
+pub fn Follower.open(root: str) -> Follower needs { std.sys.Clock, std.sys.Fs } {
+    let watcher: Option<watch.Watch> = if std.os.target() == .Windows { attached(root) } else { .None }
+    Follower { watcher: move watcher, id: "${std.sys.Clock.now()}", marks: 0, news: .None, recent: Map.new<str, u64>(), settled: 0 }
+}
+
+priv fn attached(root: str) -> Option<watch.Watch> needs { std.sys.Fs } {
+    let config = watch.Config.new()
+    // Waiting for more events would delay every answer.
+    config.coalesce_ms = 0
+    let watcher = try { watch.Watch.open(move config)? } catch { std.sys.IoError { .. } => return .None }
+    if watcher.attach(root) is .Some(_) { return .Some(move watcher) }
+    watch.Watch.close(move watcher)
+    .None
+}
+
+pub fn Follower.close(move f: Follower) needs { std.sys.Fs } {
+    let Follower { watcher, .. } = move f
+    drop_watcher(move watcher)
+}
+
+/// The files to look at so that `x` follows the disk, or nothing when it has to read everything.
+pub fn Follower.touched(mut f: Follower, root: str, x: Indexer) -> Option<Vec<str>> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let caught = f.catch_up(root)
+    let fresh = (caught ?? []).clone()
+    for path in fresh { if is_javascript(path) { f.recent.insert(path.clone(), now) } }
+    let before = std.mem.replace(mut f.news, .None)
+    if caught is .Some(_) && before is .Some(known) {
+        let all = known.clone()
+        for path in fresh { if !all.contains(path) { all.push(path.clone()) } }
+        f.news = .Some(move all)
+    }
+    if now - f.settled > RECONCILE_NS { return .None }
+    let .Some(news) = f.news.clone() else { return .None }
+    let .Some(out) = x.touched(news) else { return .None }
+    let old: Vec<str> = [path.clone() for (path, at) in f.recent.entries() if now - at > RECENT_NS]
+    for path in old { let _ = f.recent.remove(path) }
+    for (path, _) in f.recent.entries() { if !out.contains(path) { out.push(path.clone()) } }
+    .Some(out)
+}
+
+/// Says that the index follows the disk as of the last `touched`. Until then its paths are kept.
+pub fn Follower.settle(mut f: Follower, all: bool) needs { std.sys.Clock } {
+    f.news = .Some([])
+    if all { f.settled = std.sys.Clock.now() }
+}
+
+/// Every path reported up to now. Nothing when some may be missing.
+priv fn Follower.catch_up(mut f: Follower, root: str) -> Option<Vec<str>> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let .Some(watcher) = std.mem.replace(mut f.watcher, .None) else { return .None }
+    f.marks = f.marks + 1
+    let mark = "$INDEX_DIR/mark-${f.id}-${f.marks}"
+    let seen = marked(root, mut watcher, mark)
+    let none = std.mem.replace(mut f.watcher, .Some(move watcher))
+    drop_watcher(move none)
+    seen
+}
+
+priv fn drop_watcher(move w: Option<watch.Watch>) needs { std.sys.Fs } {
+    match move w { .Some(it) => watch.Watch.close(move it), .None => () }
+}
+
+priv fn marked(root: str, mut watcher: watch.Watch, mark: str) -> Option<Vec<str>> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    let full = std.path.join(root, mark)
+    try {
+        std.sys.Fs.write(full, [])?
+        let seen = until_marked(mut watcher, mark)?
+        std.sys.Fs.remove(full)?
+        seen
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn until_marked(mut watcher: watch.Watch, mark: str) -> Option<Vec<str>> needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.sys.Clock.now() + MARK_WAIT_MS * 1_000_000
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    while true {
+        let from = events.len()
+        let _ = watcher.next_batch(mut events, MARK_WAIT_MS)?
+        if watcher.take_overflow(mut lost) > 0 { return .None }
+        for at in from..events.len() {
+            let path = events[at].path.replace("\\", "/")
+            if !path.ends_with("/$mark") { continue }
+            let root = path[0..path.len() - mark.len()].clone()
+            let out: Vec<str> = []
+            for e in events {
+                let one = e.path.replace("\\", "/")
+                if !one.starts_with(root) { return .None }
+                out.push(one[root.len()..].clone())
+            }
+            return .Some(out)
+        }
+        if std.sys.Clock.now() > end { return .None }
+    }
+    .None
+}

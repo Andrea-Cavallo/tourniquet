@@ -259,3 +259,119 @@ test "the index in memory equals a rebuilt one, whatever changed" {
         }
     }
 }
+
+/// Refreshes `db`, and fails unless it then equals an index built from nothing. Returns the revision.
+priv fn refresh_like_new(root: str, mut indexer: Indexer, mut db: bsqlite.Database) -> i64 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure, bsqlite.Error } {
+    indexer.refresh(mut db, .None)?
+    let _ = index_repository(root)?
+    assert contents_of(mut db)? == contents(root)?
+    read_open<i64>(mut db) { mut _db, meta => .Ok(meta.revision) }?
+}
+
+test "no change on disk escapes a refresh, whatever the last one saw" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-refresh")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+        put(root, "a.js", "function one() {}\n")?
+        put(root, "lib/b.js", "export function two() {}\n")?
+        put(root, "lib/deep/c.js", "import { two } from '../b.js';\ntwo();\n")?
+        let indexer = Indexer.new(root)
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        indexer.refresh(mut db, .Some(1))?
+        assert refresh_like_new(root, mut indexer, mut db)? == 1
+
+        // As many bytes and the same time as before.
+        let edited = std.path.join(root, "a.js")
+        let before = std.sys.Fs.stat(edited)?.modified
+        put(root, "a.js", "function two() {}\n")?
+        std.sys.Fs.set_times(edited, .Omit, .At { value: before })?
+        assert std.sys.Fs.stat(edited)?.modified == before
+        assert refresh_like_new(root, mut indexer, mut db)? == 2
+
+        // Edits with nothing in between.
+        for n in 0..5 {
+            put(root, "a.js", "function f$n() {}\n")?
+            assert refresh_like_new(root, mut indexer, mut db)? == 3 + n.to_i64()
+        }
+
+        // Added in a folder already listed, in a new one, and in a folder that was empty of JavaScript.
+        put(root, "lib/new.js", "function added() {}\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 8
+        put(root, "fresh/x/y.js", "function added2() {}\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 9
+        put(root, "fresh/z.js", "function added3() {}\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 10
+
+        // Files and folders renamed and removed, and a folder that takes the place of a file.
+        std.sys.Fs.rename(std.path.join(root, "lib/new.js"), std.path.join(root, "lib/newer.js"))?
+        assert refresh_like_new(root, mut indexer, mut db)? == 11
+        std.sys.Fs.rename(std.path.join(root, "lib/deep"), std.path.join(root, "lib/moved"))?
+        assert refresh_like_new(root, mut indexer, mut db)? == 12
+        std.sys.Fs.remove_tree(std.path.join(root, "fresh/x"))?
+        assert refresh_like_new(root, mut indexer, mut db)? == 13
+        std.sys.Fs.remove(edited)?
+        put(root, "a.js/inner.js", "function inner() {}\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 14
+
+        // Ignore files: new, edited to as many bytes, nested, and removed.
+        put(root, ".gitignore", "lib\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 15
+        put(root, ".gitignore", "a.j\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 16
+        put(root, "lib/moved/.ignore", "*.js\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 17
+        std.sys.Fs.remove(std.path.join(root, "lib/moved/.ignore"))?
+        assert refresh_like_new(root, mut indexer, mut db)? == 18
+        put(root, ".git/info/exclude", "fresh\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 19
+
+        // What says where imports lead, edited to as many bytes.
+        put(root, "use.js", "import { two } from '#two';\ntwo();\nimport { added } from '@/new.js';\nadded();\n")?
+        put(root, "package.json", r##"{"imports":{"#two":"./lib/x.js"}}"##)?
+        put(root, "tsconfig.json", r#"{"compilerOptions":{"paths":{"@/*":["./lax/*"]}}}"#)?
+        put(root, "lib/new.js", "export function added() {}\n")?
+        assert refresh_like_new(root, mut indexer, mut db)? == 20
+        put(root, "package.json", r##"{"imports":{"#two":"./lib/b.js"}}"##)?
+        assert refresh_like_new(root, mut indexer, mut db)? == 21
+        put(root, "tsconfig.json", r#"{"compilerOptions":{"paths":{"@/*":["./lib/*"]}}}"#)?
+        assert refresh_like_new(root, mut indexer, mut db)? == 22
+        assert refresh_like_new(root, mut indexer, mut db)? == 22
+    }
+}
+
+test "search orders equal matches by place, also after an edit moved their rows" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-order")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        for name in ["a", "b", "c"] { put(root, "$name.js", "function item2() {}\nfunction item1() {}\n")? }
+        let indexer = Indexer.new(root)
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        indexer.refresh(mut db, .Some(1))?
+        put(root, "a.js", "\nfunction item2() {}\nfunction item1() {}\n")?
+        indexer.refresh(mut db, .None)?
+        let page = read_open<Result<SymbolPage, Failure>>(mut db) { mut db, meta => try answer_search(mut db, meta, root, "itm", ALL) }?
+        let found = (move page)?
+        assert ids(found.symbols.view_of()) == ["a.js#item2", "a.js#item1", "b.js#item2", "b.js#item1", "c.js#item2", "c.js#item1"]
+    }
+}
+
+test "a refresh that changes most of many files writes them all" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-many")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "same.js", "export function same() {}\nsame();\n")?
+        for n in 0..MANY_FILES + 1 { put(root, "f$n.js", "function f$n() {}\n")? }
+        let indexer = Indexer.new(root)
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        indexer.refresh(mut db, .Some(1))?
+        for n in 0..MANY_FILES + 1 { put(root, "f$n.js", "function g$n() {}\n")? }
+        assert refresh_like_new(root, mut indexer, mut db)? == 2
+    }
+}

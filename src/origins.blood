@@ -1,0 +1,127 @@
+namespace tourniquet
+
+/// A name as code spells it, without the quotes it can have in an object or an export.
+priv fn plain_name(text: [u8]) -> str { if text.len > 2 && text[0] is 34 | 39 { unquoted(text) } else { text_of(text) } }
+
+/// Reads `a.b.c`, `a["b"]`, `(a).b`, `require("x").a`, `await import("x")` or `(await import("x")).a`, which starts at
+/// byte `at` of its file. Anything else has no origin.
+priv fn read_origin(text: [u8], at: i64) -> Option<Origin> {
+    let next = skip_space(text, 0)
+    let grouped = next < text.len && text[next] == 40
+    if grouped { next = skip_space(text, next + 1) }
+    let start = next
+    next = word_end(text, start)
+    if next == start || std.text.is_ascii_digit(text[start]) { return .None }
+    let origin = Origin { base: text_of(text[start..next]), at: at + start.to_i64(), source: "", required: false, path: [], unsure: false }
+    let after = skip_space(text, next)
+    let waited = origin.base == "await"
+    if waited {
+        next = word_end(text, after)
+        if text_of(text[after..next]) != "import" { return .None }
+        after = skip_space(text, next)
+    }
+    let closed = !grouped
+    if waited || (origin.base == "require" && after < text.len && text[after] == 40) {
+        let .Some((source, end)) = read_argument(text, after) else { return .None }
+        origin.required = !waited
+        origin.base = ""
+        origin.source = source
+        next = end
+        if grouped && waited {
+            next = skip_space(text, next)
+            if next == text.len || text[next] != 41 { return .None }
+            next = next + 1
+            closed = true
+        }
+    }
+    while true {
+        next = skip_space(text, next)
+        if next == text.len { return if closed { .Some(origin) } else { .None } }
+        if text[next] == 41 && !closed { closed = true; next = next + 1; continue }
+        if text[next] == 63 { next = next + 1 }
+        if next < text.len && text[next] == 91 && !(waited && !grouped) {
+            let .Some((key, end)) = read_quoted(text, next, 93) else { return .None }
+            origin.path.push(key)
+            next = end
+            continue
+        }
+        // `await import("x").a` waits for `a` of a promise.
+        if next == text.len || text[next] != 46 || (waited && !grouped) { return .None }
+        let from = skip_space(text, next + 1)
+        next = word_end(text, from)
+        if next == from { return .None }
+        origin.path.push(text_of(text[from..next]))
+    }
+    .None
+}
+
+/// Where a value written as `text` may come from: every name in it, when it isn't a plain chain of them.
+/// Too many do no harm to what only looks for writes.
+priv fn possible_origins(text: [u8], at: i64) -> Vec<Origin> {
+    if read_origin(text, at) is .Some(origin) { return [origin] }
+    let out: Vec<Origin> = []
+    let next: u64 = 0
+    while next < text.len {
+        let b = text[next]
+        if b is 34 | 39 | 96 {
+            next = next + 1
+            while next < text.len && text[next] != b { next = next + if text[next] == 92 { 2 } else { 1 } }
+            next = next + 1
+            continue
+        }
+        let end = chain_end(text, next)
+        if end == next { next = next + 1; continue }
+        // `.b` of something that isn't a name.
+        let after = skip_space(text, end)
+        // In `this.#list[0]` the value is something inside `this`.
+        let inside = after < text.len && (text[after] is 46 | 91 | 40 || (text[after] == 63 && after + 1 < text.len && text[after + 1] == 46))
+        if !inside && (next == 0 || text[next - 1] != 46) && read_origin(text[next..end], at + next.to_i64()) is .Some(origin) { out.push(origin) }
+        next = end
+    }
+    out
+}
+
+/// Where the names joined by dots that start at `from` end.
+priv fn chain_end(text: [u8], from: u64) -> u64 {
+    let end = word_end(text, from)
+    while end > from && end + 1 < text.len && text[end] == 46 && word_end(text, end + 1) > end + 1 { end = word_end(text, end + 1) }
+    end
+}
+
+/// The text of the only argument in `("x")`, and the byte after it.
+priv fn read_argument(text: [u8], at: u64) -> Option<(str, u64)> {
+    if at == text.len || text[at] != 40 { return .None }
+    read_quoted(text, at, 41)
+}
+
+/// The only string between the bracket at byte `at` and the byte `closing`, and where the next begins.
+priv fn read_quoted(text: [u8], at: u64, closing: u8) -> Option<(str, u64)> {
+    let start = skip_space(text, at + 1)
+    if start == text.len || !(text[start] is 34 | 39 | 96) { return .None }
+    let end = start + 1
+    while end < text.len && text[end] != text[start] { end = end + if text[end] == 92 { 2 } else { 1 } }
+    if end >= text.len { return .None }
+    let close = skip_space(text, end + 1)
+    if close == text.len || text[close] != closing || end == start + 1 { return .None }
+    if text[start] == 96 && text_of(text[start..end]).contains("\x24{") { return .None }
+    .Some((text_of(text[start + 1..end]), close + 1))
+}
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len {
+        if text[at] is 32 | 9 | 10 | 13 { at = at + 1; continue }
+        if text[at] != 47 || at + 1 == text.len || !(text[at + 1] is 42 | 47) { break }
+        let block = text[at + 1] == 42
+        at = at + 2
+        while at < text.len && !(if block { text[at] == 47 && text[at - 1] == 42 } else { text[at] == 10 }) { at = at + 1 }
+        if at < text.len { at = at + 1 }
+    }
+    at
+}
+
+priv fn word_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && (std.text.is_ascii_lower(text[at] | 32) || std.text.is_ascii_digit(text[at]) || text[at] is 36 | 95 || text[at] >= 128) { at = at + 1 }
+    at
+}

@@ -24,6 +24,9 @@ pub struct Call {
     /// Only in `callees`: the definition reached, or every candidate of an ambiguous call.
     @std.Json(omit_empty)
     pub targets: Vec<str>
+    /// How many more files a computed import could load.
+    @std.Json(omit_empty)
+    pub more_targets: Option<u64> = .None
     @std.Json(omit_empty)
     pub source: str
     /// The code around a use that isn't `resolved`, when it can tell what the index can't.
@@ -300,16 +303,14 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
     let sites = uses_of(mut db, target.ids[0], target.is_file)?
     let globs = page.globs()
     let maybe: Vec<Site> = []
-    let broad: u64 = 0
-    if target.is_file {
-        let (loads, count) = possible_loads(mut db, [target.file.clone()], globs)?
-        maybe = move loads
-        broad = count
-    } else {
+    if !target.is_file {
         let ids: Set<str> = Set.new<str>()
         let _ = ids.insert(target.ids[0].clone())
         maybe = possible_uses(mut db, target.name, ids)?
     }
+    // Whoever loads the file can use what is in it.
+    let (loads, broad) = possible_loads(mut db, [target.file.clone()], globs)?
+    maybe.append_move(move loads)
     sites.retain() { s => globs.allow(s.call.path) }
     maybe.retain() { s => globs.allow(s.call.path) }
     let count = maybe.len()

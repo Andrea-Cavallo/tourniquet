@@ -1,0 +1,167 @@
+namespace tourniquet
+
+/// One file's facts, arranged for lookup.
+pub struct Module {
+    /// Definitions by where they end and their name: a declaration and its symbol end together. With
+    /// several, the outermost.
+    definitions: Map<str, str>
+    /// The same, with where they start too.
+    exact: Map<str, str>
+    starts: Map<str, i64>
+    /// Classes by where they end, as their bodies do.
+    classes: Map<i64, str>
+    /// Identifiers of the variables that hold something else than a function or class.
+    variables: Set<str>
+    /// Declared names, numbered.
+    names: Map<str, u64>
+    /// Bindings by scope and name.
+    bindings: Map<u64, Vec<u64>>
+    reassigned: Set<u64>
+    exports: Map<str, Vec<u64>>
+    /// `module.exports = ...` leaves behind what was added to `exports`.
+    replaces_exports: bool
+    /// Import strings, as written, and where they lead.
+    imports: Map<str, Resolution>
+}
+
+/// Only what the file itself says: `imports` is left empty.
+pub fn Module.new(file: IndexedFile) -> Module {
+    let names = file.facts.names
+    let m = Module {
+        definitions: Map.new<str, str>(), exact: Map.new<str, str>(), starts: Map.new<str, i64>(), classes: Map.new<i64, str>(), variables: Set.new<str>(), names: Map.new<str, u64>(),
+        bindings: Map.new<u64, Vec<u64>>(), reassigned: Set.new<u64>(), exports: Map.new<str, Vec<u64>>(), replaces_exports: false,
+        imports: Map.new<str, Resolution>(),
+    }
+    for s in file.facts.symbols {
+        let key = "${s.end_byte} ${s.name}"
+        m.exact.insert("${s.start_byte} $key", s.id.clone())
+        // Symbols come outer first.
+        if !m.definitions.contains(key) { m.definitions.insert(key, s.id.clone()); m.starts.insert(s.id.clone(), s.start_byte) }
+        if s.kind == "variable" { let _ = m.variables.insert(s.id.clone()) }
+        if s.kind == "class" { m.classes.insert(s.end_byte, s.id.clone()) }
+    }
+    for at in 0..names.bindings.len() {
+        let b = names.bindings[at]
+        let number = m.names.lookup(b.name) ?? m.names.len()
+        m.names.insert(b.name.clone(), number)
+        let .Some(scope) = names.binding_scope(b) else { continue }
+        // Default values of parameters don't see what the body declares, unless a parameter has that name.
+        if names.body_of(b, scope) is .Some(body) && !m.bindings.contains(name_key(scope, number)) { scope = body }
+        append<u64>(mut m.bindings, name_key(scope, number), at)
+        if !b.outside || names.strict || names.scopes[scope].kind != .Block { continue }
+        // Outside strict code, running the block also gives its functions to the function around it.
+        let inner = scope
+        while names.scopes[scope].kind is .Block | .Var { scope = names.scopes[scope].parent }
+        scope = names.body_of(b, scope) ?? scope
+        if scope == inner || names.in_class(scope) { continue }
+        append<u64>(mut m.bindings, name_key(scope, number), at)
+        let _ = m.reassigned.insert(name_key(scope, number))
+    }
+    m.join_repeats(names)
+    for a in names.assigned { m.reassign(names, a.name, a.start) }
+    for b in names.bindings { if names.scopes[names.scope_at(b.at)].kind == .Assigned { m.reassign(names, b.name, b.at) } }
+    for at in 0..names.exports.len() { append<str>(mut m.exports, names.exports[at].name, at) }
+    // `exports = module.exports = ...` keeps the two together.
+    m.replaces_exports = m.exports.contains("=") && !names.assigned.any({ a => a.name == "exports" })
+    m
+}
+
+/// The symbol that a binding declares.
+pub fn Module.declared(m: Module, b: Binding) -> Option<str> {
+    if b.end < 0 { return .None }
+    let key = "${b.end} ${b.name}"
+    if m.exact.lookup("${b.start} $key") is .Some(id) { return .Some(id) }
+    // `const go = function go() {}` is one symbol. In `const go = x ? y : function go() {}` the function
+    // isn't what `go` declares.
+    if m.definitions.lookup(key) is .Some(id) && (m.starts.lookup(id) ?? 0) <= b.start { return .Some(id) }
+    // `const A = class B {}` is called A from outside, and B inside.
+    m.classes.lookup(b.end)
+}
+
+/// Every use of a name goes through all its declarations: generated code can repeat `var self = this`
+/// thousands of times. Two of a kind are kept, as one alone could pass for a constant. A name declared
+/// with two different values counts as assigned again.
+priv fn Module.join_repeats(mut m: Module, names: Names) {
+    for key in m.bindings.keys() {
+        let entries = m.bindings.lookup(key) ?? []
+        if entries.len() == 1 { continue }
+        let seen = Map.new<str, u64>()
+        let values = Set.new<str>()
+        let kept: Vec<u64> = []
+        for index in entries {
+            let b = names.bindings[index]
+            let id = m.declared(b)
+            let value = match b.origin {
+                .Some(o) => "${m.source_scope(names, o)} ${o.required} ${o.unsure} ${o.source}\n${o.base}\n${std.text.join(o.path, "\n")}"
+                .None => ""
+            }
+            if names.valued.contains(b.at) {
+                // Values that aren't followed are never known to be the same.
+                let _ = values.insert(if value.is_empty() { "${b.at}" } else { value.clone() })
+            }
+            if match id { .Some(id) => m.variables.contains(id), .None => true } {
+                let kind = "${id is .Some(_)} $value"
+                let times = seen.lookup(kind) ?? 0
+                if times == 2 { continue }
+                seen.insert(kind, times + 1)
+            }
+            kept.push(index)
+        }
+        if values.len() > 1 { let _ = m.reassigned.insert(key) }
+        m.bindings.insert(key, move kept)
+    }
+}
+
+/// The scope that decides what the words of `o` mean: read anywhere in it, they mean the same.
+priv fn Module.source_scope(m: Module, names: Names, o: Origin) -> u64 {
+    let scope = names.scope_at(o.at)
+    if !names.dynamic.is_empty() { return scope }
+    if o.base is "this" | "super" { return names.this_scope(scope) }
+    let .Some(number) = m.names.lookup(o.base) else { return 0 }
+    declaring_scope(names, m, scope, number) ?? 0
+}
+
+priv fn Module.reassign(mut m: Module, names: Names, name: str, at: i64) {
+    let .Some(number) = m.names.lookup(name) else { return }
+    if declaring_scope(names, m, names.scope_at(at), number) is .Some(scope) { let _ = m.reassigned.insert(name_key(scope, number)) }
+}
+
+priv fn append<K: std.Hash + std.Eq + std.Clone>(mut lists: Map<K, Vec<u64>>, key: K, value: u64) {
+    let list = lists.lookup(key) ?? []
+    list.push(value)
+    lists.insert(key.clone(), move list)
+}
+
+priv fn name_key(scope: u64, name: u64) -> u64 { scope * 4294967296 + name }
+
+/// The nearest scope from `scope` outwards that declares the name.
+priv fn declaring_scope(names: Names, m: Module, scope: u64, name: u64) -> Option<u64> {
+    let at = scope
+    while true {
+        if m.bindings.contains(name_key(at, name)) { return .Some(at) }
+        if at == 0 { return .None }
+        at = names.scopes[at].parent
+    }
+    .None
+}
+
+pub fn Module.bound_at(m: Module, names: Names, name: str, at: i64) -> Option<u64> {
+    let .Some(number) = m.names.lookup(name) else { return .None }
+    let .Some(scope) = declaring_scope(names, m, names.scope_at(at), number) else { return .None }
+    .Some(name_key(scope, number))
+}
+
+/// Narrow a write only for an unescaped string or a single lexical const binding.
+pub fn Module.property_key(m: Module, names: Names, r: Use) -> str {
+    let raw = r.name
+    if raw.len() >= 2 && raw[0..1] is "'" | "\"" | "`" && raw.ends_with(raw[0..1]) {
+        let inner = raw[1..raw.len() - 1].clone()
+        if !inner.contains("\\") && !inner.contains(raw[0..1]) && !(raw.starts_with("`") && inner.contains("\x24{")) { return inner }
+        return "*"
+    }
+    if raw.starts_with("Symbol.") || (!raw.is_empty() && std.text.is_ascii_digit(std.bytes.of_str(raw)[0])) { return raw.clone() }
+    let .Some(key) = m.bound_at(names, raw, r.start) else { return "*" }
+    let entries = m.bindings.lookup(key) ?? []
+    if entries.len() != 1 || m.reassigned.contains(key) { return "*" }
+    names.constant_keys.lookup(names.bindings[entries[0]].at) ?? "*"
+}

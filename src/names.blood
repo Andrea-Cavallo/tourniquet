@@ -73,8 +73,12 @@ priv enum PartKind {
 
 /// A name read at `start`. With an `owner`, which can be any expression, the use is `owner.name`.
 pub struct Use {
+    /// `name` is the expression between the brackets of `owner[...]`.
     pub key_expression: bool = false
-    pub define_property: bool = false
+    /// Written through a function of this object, `Object` or `Reflect`.
+    pub through: str = ""
+    /// Only taken away: what is found instead can only come from a parent.
+    pub removed: bool = false
     pub name: str
     pub owner: str
     pub line: i64
@@ -137,17 +141,33 @@ pub struct Names {
     /// owner.
     pub replaced: Vec<Use>
     pub constant_keys: Map<i64, str> = Map.new<i64, str>()
+    /// Where getters start: calling `a.b()` runs what the getter `b` returns.
+    pub getters: Set<i64> = Set.new<i64>()
+    /// Scopes that can hold names nobody declared: the body of a `with`, and a function that calls `eval`.
+    pub dynamic: Set<u64> = Set.new<u64>()
+    pub strict: bool = false
+    /// Where assignments to CommonJS exports start.
+    pub offers: Set<i64> = Set.new<i64>()
     /// What each `extends` names, by where the body of the class ends; nothing when that isn't followed.
     pub parents: Map<i64, Option<Origin>>
     /// Where static methods and fields start.
     pub statics: Set<i64>
+    /// Where variables declared with a value start.
+    pub valued: Set<i64> = Set.new<i64>()
     /// Names that only declare or export something, by first byte.
     pub not_uses: Set<i64>
     /// Only until `finish`.
     priv shadows_by_scope: Vec<(str, u64)> = []
     priv last_write: Map<str, i64> = Map.new<str, i64>()
     priv literal_assign: Set<i64> = Set.new<i64>()
+    /// Where assignments of nothing to an export end. Those around one, as in `exports.a = exports.b = void 0`, end there too.
+    priv voided: Set<i64> = Set.new<i64>()
+    priv dynamic_at: Vec<(i64, bool)> = []
+    /// `require` made by `createRequire` for this very file.
+    priv real_requires: Set<i64> = Set.new<i64>()
     priv parts: Vec<Part>
+    /// Calls that write to their first argument if the function called is a renamed `Object.assign` or the like.
+    priv maybe_writes: Vec<NameMatch> = []
 }
 
 pub fn Names.new() -> Names {
@@ -167,6 +187,9 @@ priv const NAMES_QUERY: str = r#"
 (field_definition) @field
 (class_static_block) @static_block
 (class name: (identifier)) @block
+(with_statement body: (_) @with)
+(program (expression_statement (string) @directive))
+(method_definition "get") @getter
 (object) @object
 (variable_declaration) @var
 (for_in_statement kind: "var" left: (_) @var)
@@ -182,6 +205,7 @@ priv const NAMES_QUERY: str = r#"
 (class_declaration name: (identifier) @name) @declared
 (class name: (identifier) @name) @declared
 (variable_declarator name: (identifier) @name) @declared
+(variable_declarator name: (identifier) @name value: (_)) @valued
 (formal_parameters (identifier) @local)
 (arrow_function parameter: (identifier) @local)
 (catch_clause parameter: (identifier) @local)
@@ -193,6 +217,9 @@ priv const NAMES_QUERY: str = r#"
 [(array_pattern) (rest_pattern)] @lost
 [(assignment_pattern right: (_) @fallback) (object_assignment_pattern right: (_) @fallback)] @default
 (variable_declarator name: [(identifier) (object_pattern)] @bound value: (_) @value) @whole
+(variable_declarator name: (identifier) @bound value: (assignment_expression left: [(identifier) (member_expression)] @value)) @whole
+(variable_declarator name: (identifier) @name value: (call_expression
+  function: [(identifier) @wanted (member_expression property: (property_identifier) @wanted)] arguments: (arguments) @property)) @made_by
 (pair_pattern value: (identifier) @local)
 (assignment_pattern left: (identifier) @local)
 (rest_pattern (identifier) @local)
@@ -234,28 +261,36 @@ priv const NAMES_QUERY: str = r#"
   right: (object (shorthand_property_identifier) @name)) @export_key
 (assignment_expression
   left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-  right: (object (pair key: (property_identifier) @wanted value: (identifier) @name))) @export_key
+  right: (object (pair key: [(property_identifier) (string)] @wanted value: (identifier) @name))) @export_key
 (assignment_expression
   left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-  right: (object (pair key: (property_identifier) @wanted value: [(member_expression) (call_expression)] @value))) @export_key
+  right: (object (pair key: [(property_identifier) (string)] @wanted value: [(member_expression) (call_expression)] @value))) @export_key
 (assignment_expression
   left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
   right: (object [
-    (pair key: (property_identifier) @wanted value: [(function_expression) (arrow_function)])
-    (method_definition name: (property_identifier) @wanted)] @part)) @export_function
+    (pair key: [(property_identifier) (string)] @wanted value: [(function_expression) (arrow_function)])
+    (method_definition name: [(property_identifier) (string)] @wanted)] @part)) @export_function
 
 (variable_declarator name: (identifier) @owner value: (object [
-  (pair key: (property_identifier) @wanted value: [(function_expression) (arrow_function)])
-  (method_definition name: (property_identifier) @wanted)] @part)) @member
-(variable_declarator name: (identifier) @owner value: (object [
-  (pair key: [(property_identifier) (string)] @key)
+  (pair key: [(property_identifier) (string)] @wanted value: [(function_expression) (arrow_function)])
+  (method_definition name: [(property_identifier) (string)] @wanted)] @part)) @member
+[(variable_declarator name: (identifier) @owner value: (object [
+  (pair key: [(property_identifier) (string) (computed_property_name)] @key)
+  (method_definition name: (computed_property_name) @key)
   (shorthand_property_identifier) @key
-  (spread_element)
-  (pair key: (computed_property_name))] @part)) @literal_write
-(call_expression function: (member_expression object: (identifier) @module property: (property_identifier) @wanted)
-  arguments: (arguments . [(identifier) (member_expression)] @owner (_))) @assign_object
-(call_expression function: (member_expression object: (identifier) @module property: (property_identifier) @wanted)
-  arguments: (arguments . [(identifier) (member_expression)] @owner . (object [
+  (spread_element)] @part))
+ (assignment_expression left: (member_expression object: (identifier) @module property: (property_identifier) @owner) right: (object [
+  (pair key: [(property_identifier) (string) (computed_property_name)] @key)
+  (method_definition name: (computed_property_name) @key)
+  (shorthand_property_identifier) @key
+  (spread_element)] @part))
+] @literal_write
+(call_expression function: [(identifier) @wanted (member_expression object: (identifier) @module property: (property_identifier) @wanted)
+    (subscript_expression object: (identifier) @module index: (string) @wanted)]
+  arguments: (arguments . (_) @owner . (_) @property)) @mutate
+(call_expression function: [(identifier) @wanted (member_expression object: (identifier) @module property: (property_identifier) @wanted)
+    (subscript_expression object: (identifier) @module index: (string) @wanted)]
+  arguments: (arguments . (_) @owner . (object [
     (pair key: [(property_identifier) (string)] @key)
     (method_definition name: (property_identifier) @key)
     (shorthand_property_identifier) @key
@@ -263,24 +298,40 @@ priv const NAMES_QUERY: str = r#"
     (pair key: (computed_property_name))
     (method_definition name: (computed_property_name))]) .)) @assign_key
 (lexical_declaration "const" (variable_declarator name: (identifier) @name value: (string) @key)) @constant_key
+(lexical_declaration "const" (variable_declarator name: (identifier) @name value: (call_expression function: (identifier) @module))) @constant_key
 [(assignment_expression left: (subscript_expression object: (_) @owner index: (_) @property))
  (augmented_assignment_expression left: (subscript_expression object: (_) @owner index: (_) @property))
 ] @index_write
-(call_expression function: (member_expression object: (identifier) @module property: (property_identifier) @wanted)
-  arguments: (arguments . [(identifier) (member_expression) (this)] @owner . (_) @property (_) )) @define_property
+[(array_pattern [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
+ (pair_pattern value: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
+ (assignment_pattern left: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
+ (rest_pattern [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
+ (for_in_statement left: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
+] @write
+(unary_expression "delete" argument: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)]) @delete
 (class_declaration (class_heritage (_) @value)) @extends
 (class (class_heritage (_) @value)) @extends
-(field_definition property: (property_identifier) @name) @own
+(field_definition property: [(property_identifier) (private_property_identifier) (string)] @name) @own
+[(field_definition property: (computed_property_name (_) @property)) (method_definition name: (computed_property_name (_) @property))] @own_key
 (assignment_expression left: (identifier) @assigned)
+(assignment_expression left: (parenthesized_expression (identifier) @assigned))
 (augmented_assignment_expression left: (identifier) @assigned)
-[(assignment_expression left: (member_expression object: (_) @owner property: (property_identifier) @name) right: (_) @value)
- (augmented_assignment_expression left: (member_expression object: (_) @owner property: (property_identifier) @name) right: (_) @value)
+[(assignment_expression left: (member_expression object: (_) @owner property: [(property_identifier) (private_property_identifier)] @name) right: (_) @value)
+ (augmented_assignment_expression left: (member_expression object: (_) @owner property: [(property_identifier) (private_property_identifier)] @name) right: (_) @value)
 ] @replaced
 (assignment_expression
   left: (member_expression
     object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
     property: (property_identifier) @name)
   right: (_) @value) @replaced
+(assignment_expression
+  left: (member_expression object: (identifier) @owner property: (property_identifier) @name)
+  right: (assignment_expression left: (member_expression) @value)) @replaced
+(assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+    property: (property_identifier) @name)
+  right: (assignment_expression left: (member_expression) @value)) @replaced
 
 (jsx_closing_element name: (identifier) @ignored)
 (jsx_opening_element name: (identifier) @tag)
@@ -303,6 +354,7 @@ priv struct NameMatch {
     owner: str = ""
     module: str = ""
     from: str = ""
+    part_start: i64 = -1
     part_end: i64 = -1
     key: str = ""
     key_start: i64 = -1
@@ -322,8 +374,8 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
         let start = c.node.start_byte.to_i64()
         let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
         match label {
-            "name" => { m.name = text_of(text); m.name_start = start }
-            "wanted" => { m.wanted = text_of(text); m.wanted_start = start }
+            "name" => { m.name = plain_name(text); m.name_start = start }
+            "wanted" => { m.wanted = plain_name(text); m.wanted_start = start }
             "owner" => m.owner = if text.len > MAX_RECEIVER { "(expression)" } else { text_of(text) }
             "module" => m.module = text_of(text)
             "property" => m.key = if text.len > MAX_RECEIVER { "*" } else { text_of(text) }
@@ -335,15 +387,15 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
             }
             "bound" => { m.bound = start; m.bound_end = c.node.end_byte.to_i64() }
             "fallback" => { m.fallback = start; m.fallback_end = c.node.end_byte.to_i64() }
-            "value" => { m.origin = read_origin(text, start); m.voided = text_of(text[0..std.num.min(text.len, 4)]) == "void" }
+            "value" => { m.origin = read_origin(text, start); m.voided = text_of(text[0..word_end(text, 0)]) is "void" | "undefined" }
             "from" => m.from = unquoted(text)
-            "part" => m.part_end = c.node.end_byte.to_i64()
+            "part" => { m.part_start = start; m.part_end = c.node.end_byte.to_i64() }
             _ => {
                 m.start = start
                 m.end = c.node.end_byte.to_i64()
                 m.line = c.node.start_point.row.to_i64() + 1
                 // The name is the whole match: `(identifier) @use`.
-                if label is "use" | "local" | "assigned" | "tag" | "shorthand" { m.name = text_of(text); m.name_start = start }
+                if label is "use" | "local" | "assigned" | "tag" | "shorthand" | "directive" { m.name = text_of(text); m.name_start = start }
                 m.kind = label
             }
         }
@@ -373,27 +425,37 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "static" => { let _ = names.statics.insert(m.start) }
             "ignored" => { let _ = names.not_uses.insert(m.start) }
             "replaced" => names.replace(m)
-            "constant_key" => if !m.key.contains("\\") { names.constant_keys.insert(m.name_start, m.key.clone()) }
-            "index_write" | "define_property" => if m.kind == "index_write" || (m.module == "Object" && m.wanted == "defineProperty") {
-                names.replaced.push(Use { name: m.key.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end, key_expression: true, define_property: m.kind == "define_property" })
+            "getter" => { let _ = names.getters.insert(m.start) }
+            "with" => { names.open_scope(.Block, m); names.dynamic_at.push((m.start, false)) }
+            "directive" => if m.name is "'use strict'" | "\"use strict\"" { names.strict = true }
+            "made_by" => if m.name == "require" && m.wanted == "createRequire" && m.key is "(import.meta.url)" | "(__filename)" | "(fileURLToPath(import.meta.url))" {
+                let _ = names.real_requires.insert(m.name_start)
             }
-            "assign_object" => if m.module == "Object" && m.wanted == "assign" {
-                names.replaced.push(Use { name: "*", owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
-            }
-            "assign_key" => if m.module == "Object" && m.wanted == "assign" {
-                let _ = names.literal_assign.insert(m.start)
-                names.replaced.push(Use { name: if m.key.is_empty() { "*" } else { m.key.clone() }, owner: m.owner.clone(), line: m.line, start: m.start, end: -1 })
-            }
-            "literal_write" => {
-                let key = "${m.start} ${m.key}"
-                names.last_write.insert(key.clone(), std.num.max(m.part_end, names.last_write.lookup(key) ?? 0))
+            // Every symbol is a key of its own.
+            "constant_key" => if m.key_start < 0 { if m.module == "Symbol" { names.constant_keys.insert(m.name_start, "Symbol ${m.name_start}") } }
+                else if !m.key.contains("\\") { names.constant_keys.insert(m.name_start, m.key.clone()) }
+            "index_write" => names.replaced.push(Use { name: m.key.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end, key_expression: true })
+            "write" | "delete" => names.replaced.push(Use {
+                name: if m.name.is_empty() { m.key.clone() } else { m.name.clone() }, owner: m.owner.clone(), line: m.line, start: m.start, end: -1, key_expression: m.name.is_empty(),
+                removed: m.kind == "delete",
+            })
+            "valued" => { let _ = names.valued.insert(m.name_start) }
+            "own_key" => names.replaced.push(Use { name: m.key.clone(), owner: "", line: m.line, start: m.start, end: m.end, key_expression: true })
+            "mutate" | "assign_key" => if m.module.is_empty() && mutation(m) == .No { names.maybe_writes.push(move m) } else { names.mutate(m) }
+            // `[Symbol.iterator]` is no method's name, any other computed key may be.
+            "literal_write" => if !m.key.starts_with("[Symbol.") && (m.module.is_empty() || (m.module == "module" && m.owner == "exports")) {
+                let key = "${m.start} ${if m.key.starts_with("[") { "" } else { m.key }}"
+                names.last_write.insert(key.clone(), std.num.max(m.part_start, names.last_write.lookup(key) ?? 0))
             }
             // A field hides the method it would inherit. Those that hold a function are methods too.
             "own" => names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
             "extends" => names.parents.insert(m.end, m.origin.clone())
             // `<div>` is an element of the page, `<Item>` a component.
             "tag" => if std.text.is_ascii_lower(source[m.start.to_u64()]) { let _ = names.not_uses.insert(m.start) }
-            "use" => names.uses.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
+            "use" => {
+                if m.name == "eval" { names.dynamic_at.push((m.start, true)) }
+                names.uses.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
+            }
             "access" => names.uses.push(Use { name: m.name.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
             "assigned" => names.assigned.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
             "member" => names.members.push(Member { owner: m.owner.clone(), at: m.start, name: m.wanted.clone(), end: m.part_end })
@@ -420,6 +482,40 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             }
         }
     }
+}
+
+@derive(Copy, Eq)
+priv enum Mutation { No, Key, Keys, Prototype }
+
+/// Which properties of its first argument a call of a well-known function writes.
+priv fn mutation(m: NameMatch) -> Mutation {
+    if !(m.module is "" | "Object" | "Reflect") { return .No }
+    match m.wanted {
+        "defineProperty" | "deleteProperty" => .Key
+        "set" => if m.module == "Reflect" { .Key } else { .No }
+        "assign" | "defineProperties" => .Keys
+        "setPrototypeOf" => .Prototype
+        _ => .No
+    }
+}
+
+priv fn Names.mutate(mut names: Names, m: NameMatch) {
+    if m.wanted is "__defineGetter__" | "__defineSetter__" {
+        names.replaced.push(Use { name: m.owner.clone(), owner: m.module.clone(), line: m.line, start: m.start, end: -1, key_expression: true })
+        return
+    }
+    let what = mutation(m)
+    if m.kind == "assign_key" {
+        if what != .Keys { return }
+        let _ = names.literal_assign.insert(m.start)
+        names.replaced.push(Use { name: if m.key.is_empty() { "*" } else { m.key.clone() }, owner: m.owner.clone(), line: m.line, start: m.start, end: -1, through: m.module.clone() })
+        return
+    }
+    if what == .No { return }
+    names.replaced.push(Use {
+        name: match what { .Key => m.key.clone(), .Prototype => "__proto__", _ => "*" }, owner: m.owner.clone(), line: m.line, start: m.start, end: if what == .Keys { m.end } else { -1 },
+        key_expression: what == .Key, through: m.module.clone(), removed: m.wanted == "deleteProperty",
+    })
 }
 
 priv fn Names.open_scope(mut names: Names, kind: ScopeKind, m: NameMatch) {
@@ -452,8 +548,9 @@ priv fn Names.replace(mut names: Names, m: NameMatch) {
     let whole = m.module.is_empty() && m.owner == "module" && m.name == "exports"
     let on_exports = if m.module.is_empty() { m.owner == "exports" } else { m.module == "module" && m.owner == "exports" }
     if whole || on_exports {
-        // Compilers write `exports.a = void 0` before the real value.
-        if m.voided { return }
+        let _ = names.offers.insert(m.start)
+        // Compilers write `exports.a = void 0`, or `undefined`, before the real value.
+        if m.voided { let _ = names.voided.insert(m.end); return }
         if m.origin is .Some(o) && o.source.is_empty() && o.path.is_empty() { let _ = names.not_uses.insert(o.at) }
         names.exports.push(Export {
             name: if whole { "=" } else { m.name.clone() }, local: "", at: m.start, commonjs: true, statement_start: m.start, detachable: m.module.is_empty() && !whole, in_object: false,
@@ -494,11 +591,21 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
 /// where each binding's value comes from.
 pub fn Names.finish(mut names: Names) {
     names.trace_patterns()
+    let renamed = Map.new<str, str>()
+    for b in names.bindings { if b.origin is .Some(o) && o.base is "Object" | "Reflect" && o.path.len() == 1 { renamed.insert(b.name.clone(), o.path[0].clone()) } }
+    let maybe = std.mem.take(mut names.maybe_writes)
+    for m in mut maybe {
+        let .Some(function) = renamed.lookup(m.wanted) else { continue }
+        // Any binding of that name will do: this only adds doubt.
+        m.wanted = function
+        names.mutate(m)
+    }
     // An assignment that was understood is not an unknown one: both end at the same byte.
     let known: Set<i64> = Set.new<i64>()
     for e in names.exports { if !e.unknown && !e.in_object { let _ = known.insert(e.statement_end) } }
     for m in names.members { let _ = known.insert(m.end) }
-    names.exports.retain() { e => !e.unknown || !known.contains(e.end) }
+    let voided = names.voided
+    names.exports.retain() { e => (!e.unknown || !known.contains(e.end)) && !(e.commonjs && voided.contains(e.statement_end)) }
     let precise = names.literal_assign
     names.replaced.retain() { r => (r.key_expression || !known.contains(r.end)) && !(r.name == "*" && r.end >= 0 && precise.contains(r.start)) }
     // A later key or spread can overwrite a function. Earlier spreads cannot.
@@ -508,6 +615,12 @@ pub fn Names.finish(mut names: Names) {
         if std.num.max(spread, key) > member.end {
             names.replaced.push(Use { name: member.name.clone(), owner: member.owner.clone(), line: 0, start: member.at, end: member.end })
         }
+    }
+    for e in names.exports {
+        if !e.in_object { continue }
+        let from = std.num.max(e.end, std.num.max(e.at, match e.origin { .Some(o) => o.at, .None => -1 }))
+        let later = std.num.max(names.last_write.lookup("${e.statement_start} ") ?? 0, names.last_write.lookup("${e.statement_start} ${e.name}") ?? 0)
+        if later > from { names.replaced.push(Use { name: e.name.clone(), owner: "module.exports", line: 0, start: e.statement_start, end: -1 }) }
     }
     names.last_write = Map.new<str, i64>()
     names.literal_assign = Set.new<i64>()
@@ -521,7 +634,14 @@ pub fn Names.finish(mut names: Names) {
         names.scopes[at].parent = open[open.len() - 1]
         open.push(at)
     }
+    for (at, everywhere) in names.dynamic_at {
+        let scope = names.scope_at(at)
+        while everywhere && names.scopes[scope].kind is .Block | .Arrow | .Var | .Object | .Assigned { scope = names.scopes[scope].parent }
+        let _ = names.dynamic.insert(scope)
+    }
+    names.strict = names.strict || names.exports.any({ e => !e.commonjs }) || names.bindings.any({ b => b.origin is .Some(o) && !o.source.is_empty() && !o.required && b.end < 0 })
     for b in names.bindings {
+        if names.real_requires.contains(b.at) { continue }
         if b.name is "module" | "exports" | "require" {
             if names.binding_scope(b) is .Some(scope) { names.shadows_by_scope.push((b.name.clone(), scope)) }
         }
@@ -542,11 +662,35 @@ pub fn Names.binding_scope(names: Names, b: Binding) -> Option<u64> {
     .Some(scope)
 }
 
+/// The body of the function `scope` when the binding is in it rather than among the parameters.
+pub fn Names.body_of(names: Names, b: Binding, scope: u64) -> Option<u64> {
+    if scope == 0 || !(names.scopes[scope].kind is .Function | .Arrow | .Method) { return .None }
+    let at = names.scope_at(b.at)
+    if b.outside { at = names.scopes[at].parent }
+    let below: Option<u64> = .None
+    while at != scope { below = .Some(at); at = names.scopes[at].parent }
+    if below is .Some(body) && names.scopes[body].kind == .Block { below } else { .None }
+}
+
+/// Whether the scope is part of a class, whose code is always strict.
+pub fn Names.in_class(names: Names, scope: u64) -> bool {
+    let at = scope
+    while at != 0 { if names.scopes[at].kind == .Class { return true }; at = names.scopes[at].parent }
+    false
+}
+
 pub fn Names.shadows(names: Names, name: str, at: i64) -> bool {
     for (local, scope) in names.shadows_by_scope {
         if name == local && names.scopes[scope].start <= at && at < names.scopes[scope].end { return true }
     }
     false
+}
+
+/// The scope around `scope` that decides what `this` is.
+pub fn Names.this_scope(names: Names, scope: u64) -> u64 {
+    let at = scope
+    while names.scopes[at].kind is .Block | .Arrow | .Var | .Object | .Assigned { at = names.scopes[at].parent }
+    at
 }
 
 /// The innermost scope around byte `at`.
@@ -620,73 +764,4 @@ priv fn taken_from(parts: [Part], open: [u64]) -> Option<str> {
     let owner = origin.base.clone()
     for i in 0..origin.path.len() - 1 { owner.push(".${origin.path[i]}") }
     .Some(owner)
-}
-
-/// Reads `a.b.c`, `require("x").a`, `await import("x")` or `(await import("x")).a`, which starts at
-/// byte `at` of its file. Anything else has no origin.
-priv fn read_origin(text: [u8], at: i64) -> Option<Origin> {
-    let next = skip_space(text, 0)
-    let grouped = next < text.len && text[next] == 40
-    if grouped { next = skip_space(text, next + 1) }
-    let start = next
-    next = word_end(text, start)
-    if next == start || std.text.is_ascii_digit(text[start]) { return .None }
-    let origin = Origin { base: text_of(text[start..next]), at: at + start.to_i64(), source: "", required: false, path: [], unsure: false }
-    let after = skip_space(text, next)
-    let waited = origin.base == "await"
-    if waited {
-        next = word_end(text, after)
-        if text_of(text[after..next]) != "import" { return .None }
-        after = skip_space(text, next)
-    }
-    if grouped && !waited { return .None }
-    if waited || (origin.base == "require" && after < text.len && text[after] == 40) {
-        let .Some((source, end)) = read_argument(text, after) else { return .None }
-        origin.required = !waited
-        origin.base = ""
-        origin.source = source
-        next = end
-        if grouped {
-            next = skip_space(text, next)
-            if next == text.len || text[next] != 41 { return .None }
-            next = next + 1
-        }
-    }
-    while true {
-        next = skip_space(text, next)
-        if next == text.len { return .Some(origin) }
-        if text[next] == 63 { next = next + 1 }
-        // `await import("x").a` waits for `a` of a promise.
-        if next == text.len || text[next] != 46 || (waited && !grouped) { return .None }
-        let from = skip_space(text, next + 1)
-        next = word_end(text, from)
-        if next == from { return .None }
-        origin.path.push(text_of(text[from..next]))
-    }
-    .None
-}
-
-/// The text of the only argument in `("x")`, and the byte after it.
-priv fn read_argument(text: [u8], at: u64) -> Option<(str, u64)> {
-    if at == text.len || text[at] != 40 { return .None }
-    let start = skip_space(text, at + 1)
-    if start == text.len || !(text[start] == 34 || text[start] == 39) { return .None }
-    let end = start + 1
-    while end < text.len && text[end] != text[start] { end = end + if text[end] == 92 { 2 } else { 1 } }
-    if end >= text.len { return .None }
-    let close = skip_space(text, end + 1)
-    if close == text.len || text[close] != 41 || end == start + 1 { return .None }
-    .Some((text_of(text[start + 1..end]), close + 1))
-}
-
-priv fn skip_space(text: [u8], from: u64) -> u64 {
-    let at = from
-    while at < text.len && text[at] is 32 | 9 | 10 | 13 { at = at + 1 }
-    at
-}
-
-priv fn word_end(text: [u8], from: u64) -> u64 {
-    let at = from
-    while at < text.len && (std.text.is_ascii_lower(text[at] | 32) || std.text.is_ascii_digit(text[at]) || text[at] is 36 | 95 || text[at] >= 128) { at = at + 1 }
-    at
 }

@@ -21,6 +21,7 @@ pub struct Relation {
 }
 
 /// What a name can stand for: a definition, or a whole module.
+@derive(std.Eq)
 priv enum Meaning { Symbol(str), Module(u64) }
 
 /// `method` says how the meanings were found or, with none, why not.
@@ -46,9 +47,9 @@ priv fn Meanings.of(ids: Vec<str>, method: str) -> Meanings {
 priv fn Meanings.add(mut m: Meanings, move other: Meanings) {
     m.unsure = m.unsure || other.unsure
     m.rebound = m.rebound || other.rebound
-    m.method = other.method.clone()
-    for meaning in other.found { m.found.push(meaning.clone()) }
-    for id in other.named { m.named.push(id.clone()) }
+    if !other.found.is_empty() || m.found.is_empty() { m.method = other.method.clone() }
+    for meaning in other.found { if !m.found.contains(meaning) { m.found.push(meaning.clone()) } }
+    for id in other.named { if !m.named.contains(id) { m.named.push(id.clone()) } }
 }
 
 priv fn Meanings.symbols(m: Meanings) -> Vec<str> {
@@ -65,30 +66,6 @@ priv const MAX_FOLLOWED: u64 = 32
 
 priv fn Trail.new(left: u64) -> Trail { Trail { visited: Set.new<str>(), left } }
 
-/// One file's facts, arranged for lookup.
-pub struct Module {
-    /// Definitions by where they end and their name: a declaration and its symbol end together. With
-    /// several, the outermost.
-    definitions: Map<str, str>
-    /// The same, with where they start too.
-    exact: Map<str, str>
-    starts: Map<str, i64>
-    /// Classes by where they end, as their bodies do.
-    classes: Map<i64, str>
-    /// Identifiers of the variables that hold something else than a function or class.
-    variables: Set<str>
-    /// Declared names, numbered.
-    names: Map<str, u64>
-    /// Bindings by scope and name.
-    bindings: Map<u64, Vec<u64>>
-    reassigned: Set<u64>
-    exports: Map<str, Vec<u64>>
-    /// `module.exports = ...` leaves behind what was added to `exports`.
-    replaces_exports: bool
-    /// Import strings, as written, and where they lead.
-    imports: Map<str, Resolution>
-}
-
 /// Resolves names across every file of one indexing run.
 pub struct Linker {
     priv files: Vec<IndexedFile>
@@ -104,6 +81,8 @@ pub struct Linker {
     priv children: Map<str, Vec<str>>
     /// Names of every function, class and method.
     priv callables: Set<str>
+    /// Identifiers of the getters.
+    priv getters: Set<str>
 }
 
 pub fn Linker.new(root: str, move files: Vec<IndexedFile>, configs: Vec<str>) -> Linker needs { std.sys.Fs } {
@@ -117,7 +96,7 @@ pub fn Linker.unlinked(move files: Vec<IndexedFile>) -> Linker {
     let modules = [Module.new(f) for f in files]
     Linker {
         files: move files, modules, by_path: Map.new<str, u64>(), members: Map.new<str, Vec<str>>(), replaced: Set.new<str>(),
-        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(),
+        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(), getters: Set.new<str>(),
     }
 }
 
@@ -127,8 +106,9 @@ pub fn Linker.replace(mut l: Linker, at: u64, move file: IndexedFile) {
     l.files[at] = move file
 }
 
-/// Works out again all that depends on more than one file, whatever changed.
-pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>) needs { std.sys.Fs } {
+/// Works out again all that depends on more than one file, whatever changed. With `same_files`, neither
+/// the list of files nor `configs` did, so what was imported leads where it led.
+pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>, same_files: bool = false) needs { std.sys.Fs } {
     let known = KnownFiles.new(root, l.files.view_of(), configs)
     l.by_path = Map.new<str, u64>()
     l.members = Map.new<str, Vec<str>>()
@@ -136,8 +116,11 @@ pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>) needs { std.sys.
     l.parents = Map.new<str, Option<str>>()
     l.children = Map.new<str, Vec<str>>()
     l.callables = Set.new<str>()
+    l.getters = Set.new<str>()
     for at in 0..l.files.len() {
         l.by_path.insert(l.files[at].path.clone(), at)
+        // A file just replaced has no imports worked out yet.
+        if same_files && l.modules[at].imports.len() > 0 { continue }
         l.modules[at].imports = import_targets(root, l.files[at], mut known)
     }
     for at in 0..l.files.len() { l.add_methods(at) }
@@ -167,73 +150,6 @@ pub fn import_targets(root: str, file: IndexedFile, mut known: KnownFiles) -> Ma
 /// `require` and `import` of the same name can lead to different files.
 priv fn import_key(source: str, required: bool) -> str { if required { "\n$source" } else { source.clone() } }
 
-/// Only what the file itself says: `imports` is left empty.
-pub fn Module.new(file: IndexedFile) -> Module {
-    let names = file.facts.names
-    let m = Module {
-        definitions: Map.new<str, str>(), exact: Map.new<str, str>(), starts: Map.new<str, i64>(), classes: Map.new<i64, str>(), variables: Set.new<str>(), names: Map.new<str, u64>(),
-        bindings: Map.new<u64, Vec<u64>>(), reassigned: Set.new<u64>(), exports: Map.new<str, Vec<u64>>(), replaces_exports: false,
-        imports: Map.new<str, Resolution>(),
-    }
-    for s in file.facts.symbols {
-        let key = "${s.end_byte} ${s.name}"
-        m.exact.insert("${s.start_byte} $key", s.id.clone())
-        // Symbols come outer first.
-        if !m.definitions.contains(key) { m.definitions.insert(key, s.id.clone()); m.starts.insert(s.id.clone(), s.start_byte) }
-        if s.kind == "variable" { let _ = m.variables.insert(s.id.clone()) }
-        if s.kind == "class" { m.classes.insert(s.end_byte, s.id.clone()) }
-    }
-    for at in 0..names.bindings.len() {
-        let b = names.bindings[at]
-        let number = m.names.lookup(b.name) ?? m.names.len()
-        m.names.insert(b.name.clone(), number)
-        let .Some(scope) = names.binding_scope(b) else { continue }
-        append<u64>(mut m.bindings, name_key(scope, number), at)
-    }
-    for a in names.assigned { m.reassign(names, a.name, a.start) }
-    for b in names.bindings { if names.scopes[names.scope_at(b.at)].kind == .Assigned { m.reassign(names, b.name, b.at) } }
-    for at in 0..names.exports.len() { append<str>(mut m.exports, names.exports[at].name, at) }
-    // `exports = module.exports = ...` keeps the two together.
-    m.replaces_exports = m.exports.contains("=") && !names.assigned.any({ a => a.name == "exports" })
-    m
-}
-
-/// The symbol that a binding declares.
-priv fn Module.declared(m: Module, b: Binding) -> Option<str> {
-    if b.end < 0 { return .None }
-    let key = "${b.end} ${b.name}"
-    if m.exact.lookup("${b.start} $key") is .Some(id) { return .Some(id) }
-    // `const go = function go() {}` is one symbol. In `const go = x ? y : function go() {}` the function
-    // isn't what `go` declares.
-    if m.definitions.lookup(key) is .Some(id) && (m.starts.lookup(id) ?? 0) <= b.start { return .Some(id) }
-    // `const A = class B {}` is called A from outside, and B inside.
-    m.classes.lookup(b.end)
-}
-
-priv fn Module.reassign(mut m: Module, names: Names, name: str, at: i64) {
-    let .Some(number) = m.names.lookup(name) else { return }
-    if declaring_scope(names, m, names.scope_at(at), number) is .Some(scope) { let _ = m.reassigned.insert(name_key(scope, number)) }
-}
-
-priv fn append<K: std.Hash + std.Eq + std.Clone>(mut lists: Map<K, Vec<u64>>, key: K, value: u64) {
-    let list = lists.lookup(key) ?? []
-    list.push(value)
-    lists.insert(key.clone(), move list)
-}
-
-priv fn name_key(scope: u64, name: u64) -> u64 { scope * 4294967296 + name }
-
-/// The nearest scope from `scope` outwards that declares the name.
-priv fn declaring_scope(names: Names, m: Module, scope: u64, name: u64) -> Option<u64> {
-    let at = scope
-    while true {
-        if m.bindings.contains(name_key(at, name)) { return .Some(at) }
-        if at == 0 { return .None }
-        at = names.scopes[at].parent
-    }
-    .None
-}
-
 /// Methods of a class are reached through an instance or, when static, through the class; an object
 /// literal's functions through the variable it was assigned to.
 priv fn member_key(owner: str, name: str, instance: bool) -> str { if instance { "$owner\n$name" } else { "$owner\t$name" } }
@@ -245,6 +161,7 @@ priv fn Linker.add_methods(mut l: Linker, file: u64) {
     for s in l.files[file].facts.symbols {
         if s.kind != "variable" { let _ = l.callables.insert(s.name.clone()) }
         if s.kind != "method" { continue }
+        if names.getters.contains(s.start_byte) { let _ = l.getters.insert(s.id.clone()) }
         let scope = names.scope_at(s.start_byte)
         if names.scopes[scope].kind is .Method | .Field { scope = names.scopes[scope].parent }
         if names.scopes[scope].kind != .Class { continue }
@@ -284,26 +201,6 @@ priv fn Linker.add_parents(mut l: Linker, file: u64) -> bool {
     grown
 }
 
-priv fn Module.bound_at(m: Module, names: Names, name: str, at: i64) -> Option<u64> {
-    let .Some(number) = m.names.lookup(name) else { return .None }
-    let .Some(scope) = declaring_scope(names, m, names.scope_at(at), number) else { return .None }
-    .Some(name_key(scope, number))
-}
-
-/// Narrow a write only for an unescaped string or a single lexical const binding.
-priv fn Module.property_key(m: Module, names: Names, r: Use) -> str {
-    let raw = r.name
-    if raw.len() >= 2 && ((raw.starts_with("'") && raw.ends_with("'")) || (raw.starts_with("\"") && raw.ends_with("\""))) {
-        let inner = raw[1..raw.len() - 1].clone()
-        if !inner.contains("\\") && !inner.contains(raw[0..1]) { return inner }
-        return "*"
-    }
-    let .Some(key) = m.bound_at(names, raw, r.start) else { return "*" }
-    let entries = m.bindings.lookup(key) ?? []
-    if entries.len() != 1 || m.reassigned.contains(key) { return "*" }
-    names.constant_keys.lookup(names.bindings[entries[0]].at) ?? "*"
-}
-
 /// Adds the functions given to known definitions, and says whether there were new ones.
 priv fn Linker.add_members(mut l: Linker, file: u64) -> bool {
     let m = l.modules[file]
@@ -311,27 +208,92 @@ priv fn Linker.add_members(mut l: Linker, file: u64) -> bool {
     let grown = false
     for member in names.members {
         let .Some(id) = m.definitions.lookup("${member.end} ${member.name}") else { continue }
-        for owner in l.name(file, member.owner, member.at).symbols() {
+        for owner in l.behind(l.name(file, member.owner, member.at).found) {
             if l.add_member(member_key(owner, member.name, false), id) { grown = true }
         }
     }
+    // What `module.exports` holds may have a name too: `module.exports = api; module.exports.go = ...`.
+    for e in names.exports {
+        if !e.commonjs || e.in_object || e.detachable || e.name == "=" { continue }
+        let id = m.definitions.lookup("${e.end} ${e.name}")
+        for owner in l.behind([Meaning.Module(file)]) {
+            if owner == "$file" { continue }
+            let key = member_key(owner, e.name, false)
+            if if id is .Some(known) && !e.unknown { l.add_member(key, known) } else { l.replaced.insert(key) } { grown = true }
+        }
+    }
     for r in names.replaced {
-        if r.define_property && m.bound_at(names, "Object", r.start) is .Some(_) { continue }
+        if !r.through.is_empty() && m.bound_at(names, r.through, r.start) is .Some(_) { continue }
         let key_name = if r.key_expression { m.property_key(names, r) } else { r.name.clone() }
         // A field that holds a function was added with the methods.
         if r.owner.is_empty() && m.exact.contains("${r.start} ${r.end} ${key_name}") { continue }
-        if r.owner is "" | "this" {
-            if l.own_class(file, r.start) is .Some((owner, instance)) { if l.replaced.insert(member_key(owner, key_name, instance)) { grown = true } }
-            continue
-        }
-        let instance = r.owner.ends_with(".prototype")
-        for owner in l.expression(file, if instance { r.owner[0..r.owner.len() - 10].clone() } else { r.owner }, r.start).found {
-            // `lib.run = stub` changes what every file gets from that module.
-            let key = match owner { .Symbol(id) => member_key(id, key_name, instance), .Module(at) => member_key("$at", key_name, false) }
-            if l.replaced.insert(key) { grown = true }
+        // `[key]() {}` of a class is nearly always a symbol from another file, not one of its methods' names.
+        if r.owner.is_empty() && key_name == "*" { continue }
+        let owner = std.bytes.of_str(if r.owner.is_empty() { "this" } else { r.owner })
+        for origin in possible_origins(owner.view_of(), r.start) {
+            for (id, instance) in l.holders(file, origin, HOLDER_STEPS) {
+                if r.removed && !l.parents.contains(id) { continue }
+                if l.replaced.insert(member_key(id, key_name, instance)) { grown = true }
+            }
         }
     }
     grown
+}
+
+priv const HOLDER_STEPS: u64 = 8
+
+/// Whose members a write to a property of `origin` changes, and whether those of its instances.
+priv fn Linker.holders(l: Linker, file: u64, origin: Origin, left: u64) -> Vec<(str, bool)> {
+    let o = origin.clone()
+    let instance = o.path.len() > 0 && o.path[o.path.len() - 1] == "prototype"
+    if instance { o.path.truncate(o.path.len() - 1) }
+    let names = l.files[file].facts.names
+    // `super.go = ...` writes to `this`.
+    if o.base is "this" | "super" && o.path.is_empty() {
+        if l.own_class(file, o.at) is .Some((owner, of_instance)) { return [(owner, instance || of_instance)] }
+        return [(id.clone(), instance) for id in l.own_object(file, o.at)]
+    }
+    // `const self = this` and `const proto = A.prototype` have no meaning of their own.
+    if !instance && left > 0 && o.source.is_empty() && o.path.is_empty() && l.modules[file].bound_at(names, o.base, o.at) is .Some(key) {
+        let out: Vec<(str, bool)> = []
+        for index in l.modules[file].bindings.lookup(key) ?? [] {
+            let .Some(from) = names.bindings[index].origin else { continue }
+            if (from.base == "this" && from.path.is_empty()) || (from.path.len() > 0 && from.path[from.path.len() - 1] == "prototype") { out.append_move(l.holders(file, from, left - 1)) }
+        }
+        if !out.is_empty() { return out }
+    }
+    let trail = Trail.new(MAX_FOLLOWED)
+    [(id.clone(), instance) for id in l.behind(l.follow(file, o, mut trail).found)]
+}
+
+/// The definitions in `found`, and its modules, by number, with what their `module.exports` holds:
+/// `lib.run = stub` changes what every file gets from that module.
+priv fn Linker.behind(l: Linker, found: Vec<Meaning>) -> Vec<str> {
+    let out: Vec<str> = []
+    let left = found.clone()
+    let next: u64 = 0
+    while next < left.len() {
+        let id = match left[next] { .Symbol(id) => id.clone(), .Module(at) => "$at" }
+        if !out.contains(id) {
+            out.push(id)
+            if left[next] is .Module(at) { left.append_move(move l.offered(at, "=").found) }
+        }
+        next = next + 1
+    }
+    out
+}
+
+/// The object whose function, written in it or assigned to it, is around byte `at`: what `this` is
+/// when that function is called on it. Outside functions, `this` is the module's `exports`.
+priv fn Linker.own_object(l: Linker, file: u64, at: i64) -> Vec<str> {
+    let names = l.files[file].facts.names
+    let scope = names.this_scope(names.scope_at(at))
+    if scope == 0 { return l.behind([Meaning.Module(file)]) }
+    let out: Vec<str> = []
+    let end = names.scopes[scope].end
+    for m in names.members { if m.end == end { out.append_move(l.behind(l.name(file, m.owner, m.at).found)) } }
+    if out.is_empty() && names.exports.any({ e => e.commonjs && e.end == end && e.name != "=" }) { return l.behind([Meaning.Module(file)]) }
+    out
 }
 
 /// Where the import written as `source` in `file` leads.
@@ -347,7 +309,12 @@ pub fn Linker.relations(l: Linker, file: u64) -> Vec<Relation> {
     for site in facts.calls {
         let _ = called.insert(site.callee_end)
         let first = out.len()
-        relate(mut out, site, "call", l.called(file, site))
+        let got = l.called(file, site)
+        if l.any_getter(got) {
+            relate(mut out, site, "reference", move got)
+            got = Meanings.none("unknown_member")
+        }
+        relate(mut out, site, "call", move got)
         // Keep the class as the callee. A separate reverse edge records the constructor
         // invoked by new or super, including delegation through implicit constructors.
         if site.construct || (site.receiver.is_empty() && site.callee == "super") {
@@ -370,8 +337,10 @@ pub fn Linker.relations(l: Linker, file: u64) -> Vec<Relation> {
     let uses: Vec<CallSite> = []
     for u in facts.names.uses {
         if called.contains(u.end) || (u.owner.is_empty() && facts.names.not_uses.contains(u.start)) { continue }
+        // `exports.go = ...` offers `go`, it doesn't use it.
+        if u.owner is "exports" | "module" | "module.exports" && facts.names.offers.contains(u.start) && !facts.names.shadows(u.base(), u.start) { continue }
         // Most identifiers are local values: leave them before copying anything.
-        let known = l.modules[file].names.contains(u.base())
+        let known = l.modules[file].names.contains(u.base()) || u.owner is "exports" | "module" | "module.exports"
         if !known && (u.owner.is_empty() || !l.callables.contains(u.name)) { continue }
         uses.push(CallSite {
             caller: "", callee: u.name.clone(), receiver: u.owner.clone(), line: u.line,
@@ -408,6 +377,8 @@ priv fn relate(mut out: Vec<Relation>, site: CallSite, kind: str, move meanings:
         relate(mut out, site, "reference", Meanings { found: [], named: variables, method: meanings.method, unsure: meanings.unsure, rebound: false })
     }
 }
+
+priv fn Linker.any_getter(l: Linker, m: Meanings) -> bool { !l.getters.is_empty() && m.found.any({ f => f is .Symbol(id) && l.getters.contains(id) }) }
 
 /// What a call reaches.
 priv fn Linker.called(l: Linker, file: u64, site: CallSite) -> Meanings {
@@ -463,18 +434,23 @@ priv fn Linker.member(l: Linker, owner: str, name: str, instance: bool, method: 
     let seen: Set<str> = Set.new<str>()
     while seen.insert(at.clone()) {
         let key = member_key(at, name, instance)
-        let replaced = l.replaced.contains(key) || l.replaced.contains(member_key(at, "*", instance))
+        let replaced = l.may_replace(at, name, instance)
         if l.members.lookup(key) is .Some(ids) {
             let out = Meanings.of(ids, if at == owner || method.starts_with("inherited:") { method.clone() } else { "inherited:$method" })
             out.unsure = replaced
             return out
         }
         // Something unknown hides what comes from further up.
-        if replaced { break }
+        if replaced || l.replaced.contains(member_key(at, "__proto__", instance)) { break }
         let .Some(.Some(parent)) = l.parents.lookup(at) else { break }
         at = parent
     }
     Meanings.none("unknown_member")
+}
+
+/// Whether something unknown was assigned to that member. A computed key never reaches a private name.
+priv fn Linker.may_replace(l: Linker, owner: str, name: str, instance: bool) -> bool {
+    l.replaced.contains(member_key(owner, name, instance)) || (!name.starts_with("#") && l.replaced.contains(member_key(owner, "*", instance)))
 }
 
 /// What `this.name` reaches in `owner`: the object can belong to any class that extends it.
@@ -488,7 +464,7 @@ priv fn Linker.own_member(l: Linker, owner: str, name: str, instance: bool) -> M
         let key = member_key(below[next], name, instance)
         let overrides = l.members.lookup(key) ?? []
         if !overrides.is_empty() { out.add(Meanings.of(overrides, "this")) }
-        if !overrides.is_empty() || l.replaced.contains(key) || l.replaced.contains(member_key(below[next], "*", instance)) { out.unsure = true }
+        if !overrides.is_empty() || l.may_replace(below[next], name, instance) { out.unsure = true }
         for child in l.children.lookup(below[next]) ?? [] { if !below.contains(child) { below.push(child.clone()) } }
         next = next + 1
     }
@@ -523,6 +499,12 @@ priv fn Linker.follow(l: Linker, file: u64, origin: Origin, mut trail: Trail) ->
         if !origin.path.is_empty() && l.super_class(file, origin.at) is .Some((parent, instance)) { now = l.member(parent, origin.path[0], instance, "inherited:super") }
         done = 1
     } else if imported { now = l.imported(file, origin.source, origin.required, "*", mut inner) }
+    else if l.own_exports(file, origin) is .Some(steps) {
+        // After `exports = ...` it may be another object, but a write to it must still count.
+        let given = l.files[file].facts.names.assigned.any({ a => a.name == origin.base })
+        now = Meanings { found: [Meaning.Module(file)], named: [], method: "import", unsure: given, rebound: false }
+        done = steps
+    }
     else { now = l.lookup(file, origin.base, origin.at, mut inner) }
     for step in done..origin.path.len() {
         if now.found.is_empty() {
@@ -543,19 +525,19 @@ priv fn Linker.follow(l: Linker, file: u64, origin: Origin, mut trail: Trail) ->
     now
 }
 
-/// What the expression `text`, at byte `at` of a file, is.
-priv fn Linker.expression(l: Linker, file: u64, text: str, at: i64) -> Meanings {
-    let bytes = std.bytes.of_str(text)
-    let .Some(origin) = read_origin(bytes.view_of(), at) else { return Meanings.none("unknown_receiver") }
-    let trail = Trail.new(MAX_FOLLOWED)
-    l.follow(file, origin, mut trail)
+/// How many steps of `origin` name this file's own CommonJS exports, when it starts with them.
+priv fn Linker.own_exports(l: Linker, file: u64, o: Origin) -> Option<u64> {
+    let names = l.files[file].facts.names
+    let whole = o.base == "module" && !o.path.is_empty() && o.path[0] == "exports"
+    if !whole && (o.base != "exports" || l.modules[file].replaces_exports) { return .None }
+    if names.shadows(o.base, o.at) || !names.exports.any({ e => e.commonjs }) { return .None }
+    .Some(if whole { 1 } else { 0 })
 }
 
 /// The class that `this` belongs to at byte `at`, and whether it is an instance or the class itself.
 priv fn Linker.own_class(l: Linker, file: u64, at: i64) -> Option<(str, bool)> {
     let names = l.files[file].facts.names
-    let scope = names.scope_at(at)
-    while names.scopes[scope].kind is .Block | .Arrow | .Var | .Object | .Assigned { scope = names.scopes[scope].parent }
+    let scope = names.this_scope(names.scope_at(at))
     let around = names.scopes[scope]
     if !(around.kind is .Method | .Field | .StaticBlock) || names.scopes[around.parent].kind != .Class { return .None }
     let .Some(owner) = l.modules[file].classes.lookup(names.scopes[around.parent].end) else { return .None }
@@ -580,15 +562,21 @@ priv fn Linker.lookup(l: Linker, file: u64, name: str, at: i64, mut trail: Trail
     let .Some(number) = m.names.lookup(name) else { return Meanings.none("global") }
     let .Some(scope) = declaring_scope(names, m, names.scope_at(at), number) else { return Meanings.none("global") }
     let out = Meanings.none("local_value")
+    let first: Option<str> = .None
     // A variable stays the same variable whatever it holds. A function's name may now hold another.
     let reassigned = m.reassigned.contains(name_key(scope, number))
     for index in m.bindings.lookup(name_key(scope, number)) ?? [] {
         let b = names.bindings[index]
         let one = match b.origin { .Some(o) => l.follow(file, o, mut trail), .None => Meanings.none("local_value") }
+        // What a getter returned is not the getter.
+        if l.any_getter(one) { one = Meanings.none("local_value") }
         if m.declared(b) is .Some(id) {
             let variable = m.variables.contains(id)
-            if one.found.is_empty() { one = Meanings.of([id.clone()], "scope") }
-            one.named = [id]
+            // `var p = 1; var p = 2` declares one variable, known by its first declaration.
+            if variable && first is .None { first = .Some(id.clone()) }
+            let known = if variable { (first ?? id).clone() } else { id.clone() }
+            if one.found.is_empty() { one = Meanings.of([known.clone()], "scope") }
+            one.named = [move known]
             one.method = "scope"
             one.rebound = one.rebound || one.unsure || (reassigned && variable)
             one.unsure = reassigned && !variable
@@ -603,6 +591,10 @@ priv fn Linker.lookup(l: Linker, file: u64, name: str, at: i64, mut trail: Trail
             }
         }
         out.add(move one)
+    }
+    if !names.dynamic.is_empty() {
+        let from = names.scope_at(at)
+        while from != scope { if names.dynamic.contains(from) { out.unsure = true }; from = names.scopes[from].parent }
     }
     out
 }
@@ -639,6 +631,10 @@ priv fn Linker.exported(l: Linker, file: u64, name: str, mut trail: Trail) -> Me
         else if m.definitions.lookup("${e.end} ${if name == "=" { "exports" } else { name }}") is .Some(id) {
             out.add(Meanings.of([id], "import"))
         }
+    }
+    // Functions given to it through another name: `const app = module.exports = {}; app.go = ...`.
+    for id in l.members.lookup(member_key("$file", name, false)) ?? [] {
+        if !out.found.any({ m => m is .Symbol(known) && known == id }) { out.add(Meanings.of([id.clone()], "import")) }
     }
     if out.found.is_empty() && name != "=" {
         if name == "default" {

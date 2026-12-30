@@ -1,0 +1,136 @@
+namespace tourniquet
+
+/// Refreshes `db` from events, and fails unless it then equals an index built from nothing. Returns
+/// how many files it looked at, or -1 for all.
+priv fn follow_like_new(root: str, mut f: Follower, mut x: Indexer, mut db: bsqlite.Database) -> i64 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure, bsqlite.Error } {
+    let touched = f.touched(root, x)
+    x.refresh(mut db, .None, touched)?
+    f.settle(touched is .None)
+    let _ = index_repository(root)?
+    assert contents_of(mut db)? == contents(root)?
+    match touched { .Some(paths) => paths.len().to_i64(), .None => -1 }
+}
+
+test "following events gives the same index as reading everything" {
+    if std.os.target() != .Windows { return }
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-follow")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function one() {}\n")?
+        put(root, "lib/b.js", "export function two() {}\n")?
+        put(root, "lib/deep/c.js", "import { two } from '../b.js';\ntwo();\n")?
+        put(root, "notes.txt", "text")?
+        put(root, "$INDEX_DIR/keep", "")?
+        let f = Follower.open(root)
+        defer Follower.close(move f)
+        let x = Indexer.new(root)
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        x.refresh(mut db, .Some(1))?
+        // Nothing is known before the first settled answer.
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        assert follow_like_new(root, mut f, mut x, mut db)? == 0
+
+        // As many bytes and the same time as before.
+        let edited = std.path.join(root, "a.js")
+        let before = std.sys.Fs.stat(edited)?.modified
+        put(root, "a.js", "function two() {}\n")?
+        std.sys.Fs.set_times(edited, .Omit, .At { value: before })?
+        assert follow_like_new(root, mut f, mut x, mut db)? == 1
+        for n in 0..20 {
+            put(root, "lib/b.js", "export function two() {}\nfunction f$n() {}\n")?
+            assert follow_like_new(root, mut f, mut x, mut db)? == 2
+        }
+
+        // The way most editors save: a file next to it takes its place.
+        put(root, "lib/b.js.tmp", "export function two() {}\nfunction saved() {}\n")?
+        std.sys.Fs.rename(std.path.join(root, "lib/b.js.tmp"), std.path.join(root, "lib/b.js"))?
+        assert follow_like_new(root, mut f, mut x, mut db)? == 2
+        put(root, "notes.txt", "other text")?
+        assert follow_like_new(root, mut f, mut x, mut db)? >= 0
+        // An ignore file could ask for a new hidden folder, but not for what a skipped one gets later.
+        put(root, ".hidden/x.js", "function no() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, ".hidden/y.js", "function no() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? >= 0
+
+        // All that can change which files count needs a full look.
+        put(root, "lib/new.js", "function added() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, "fresh/x/y.js", "function added2() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        std.sys.Fs.rename(std.path.join(root, "lib/deep"), std.path.join(root, "lib/moved"))?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        std.sys.Fs.rename(std.path.join(root, "lib/moved"), std.path.join(root, "$INDEX_DIR/away"))?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        std.sys.Fs.remove_tree(std.path.join(root, "fresh"))?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        std.sys.Fs.remove(std.path.join(root, "notes.txt"))?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, ".ignore", "new.js\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, "package.json", r##"{"imports":{"#two":"./lib/b.js"}}"##)?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, "$PROJECT_FILE", "{}")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        std.sys.Fs.remove(edited)?
+        put(root, "a.js/inner.js", "function inner() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+
+        // An ignore file can ask for hidden files, and a repository inside this one has rules of its own.
+        put(root, ".ignore", "!.config.js\n!.kept/\n")?
+        put(root, ".kept/a.js", "function kept() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, ".config.js", "function settings() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, ".kept/b.js", "function kept2() {}\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        assert lookup_symbol(root, "kept2", .None, ALL)?.total == 1
+        put(root, ".gitignore", "built.js\n")?
+        put(root, "sub/built.js", "function built() {}\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git/info"))?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub/.git/info"))?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        put(root, "sub/.git/info/exclude", "built.js\n")?
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+        // Windows can report the short name of what was deleted.
+        assert x.touched(["AVERYL~1.JS"]) is .None
+
+        // More changes than the system can report at once.
+        for n in 0..3000 { put(root, "many/with_a_name_long_enough_to_fill_the_buffer_$n.js", "")? }
+        assert follow_like_new(root, mut f, mut x, mut db)? == -1
+
+        // What an unused answer reported is not forgotten.
+        put(root, "lib/b.js", "export function three() {}\n")?
+        let _ = f.touched(root, x)
+        assert follow_like_new(root, mut f, mut x, mut db)? >= 1
+        assert lookup_symbol(root, "three", .None, ALL)?.total == 1
+        // No marker stays behind.
+        assert std.sys.Fs.list(std.path.join(root, INDEX_DIR))?.all({ e => !e.name.starts_with("mark-") })
+    }
+}
+
+test "an index that can't be written doesn't hide an edit from later answers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-unwritten")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function before() {}\n")?
+        let x = Indexer.new(root)
+        let _ = x.update()?
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        x.refresh(mut db, .Some(1))?
+        put(root, "a.js", "function after() {}\n")?
+        // A folder where the new index is written first.
+        put(root, "$INDEX_DIR/index.db.new/x", "")?
+        assert (try x.update()) is .Err(_)
+        assert x.is_unsaved()
+        x.refresh(mut db, .None)?
+        std.sys.Fs.remove_tree(std.path.join(root, "$INDEX_DIR/index.db.new"))?
+        let _ = index_repository(root)?
+        assert contents_of(mut db)? == contents(root)?
+    }
+}

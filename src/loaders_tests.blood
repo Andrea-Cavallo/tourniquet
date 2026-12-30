@@ -1,0 +1,53 @@
+namespace tourniquet
+
+priv fn loads(argument: str, file: str) -> bool { load_pattern("app/a.js", argument).matches(file) }
+
+test "computed loads match the names that a loader completes" {
+    assert loads("`./cmd/\x24{n}`", "app/cmd/run.js")
+    assert loads("`./loc/\x24{l}/messages`", "app/loc/it/messages.mjs")
+    assert loads("'./cmd/' + n + '/index'", "app/cmd/run/index.js")
+    assert loads("`./cmd/\x24{n}`", "app/cmd/sub/index.js")
+    assert loads("`./x/\x24{n}/sub`", "app/x/y/sub/index.cjs")
+    assert loads("__dirname + '/cmd/' + n", "app/cmd/run.js")
+    assert loads("`\x24{__dirname}/cmd/\x24{n}.js`", "app/cmd/run.js")
+    assert loads("__dirname + '/cmd/run'", "app/cmd/run.js")
+    assert loads("'./cmd/' + 'run'", "app/cmd/run.js")
+    assert loads("'./a+b/' + n", "app/a+b/run.js")
+    assert !loads("'./cmd/' + 'run'", "app/cmd/run2.js")
+    assert !loads("`./cmd/\x24{n}`", "app/other/run.js")
+    assert !loads("`./loc/\x24{l}/messages`", "app/loc/it/other.js")
+    for text in ["name", "a ? './x' : './y' + z", "dir + name"] { assert load_pattern("a.js", text).unbounded() }
+}
+
+test "loads of a symbol's file are counted, and every load is found" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "cmd/run.js", "exports.go = function () {}\n")?
+        put(root, "a.js", "function load(n) { return require(`./cmd/\x24{n}`) }\nfunction any(n) { return require(n) }\n")?
+        put(root, "static.js", "const t = require(`./cmd/run`), d = import(/* webpackChunkName: \"x\" */ './cmd/run.js')\nfunction use() { t.go() }\nconst lazy = n => import(/* webpackChunkName: 'y' */ `./cmd/\x24{n}.js`)\n")?
+        put(root, "esm.mjs", "import { createRequire } from 'node:module'\nconst require = createRequire(import.meta.url)\nconst lib = require('./cmd/run.js')\nfunction use() { lib.go() }\nfunction load(n) { return require('./cmd/' + n) }\n")?
+        put(root, "else.mjs", "import { createRequire } from 'node:module'\nconst require = createRequire('/elsewhere/')\nconst lib = require('./cmd/run.js')\nfunction use() { lib.go() }\n")?
+        let _ = index_repository(root)?
+        let shown = find_callers(root, "cmd/run.js#go", true, ALL)?
+        assert (shown.possible, shown.unbounded_imports) == (.Some(4), 1)
+        assert who(shown) == ["esm.mjs#use", "static.js#use", "else.mjs#use", "a.js#load", "esm.mjs#load", "static.js#lazy"]
+        assert incoming(root, "cmd/run.js")? == ["esm.mjs:3 import resolved", "static.js:1 import resolved", "static.js:1 import resolved"]
+        assert find_impact(root, "cmd/run.js#go", 3, ALL)?.possible_imports.len() == 3
+    }
+}
+
+test "files left out of a load's list are counted" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "base.js", "exports.go = () => {}\n")?
+        for at in 0..25 { put(root, "cmd/c$at.js", "require('../base').go()\n")? }
+        put(root, "load.js", "const load = n => require(`./cmd/\x24{n}.js`)\n")?
+        let _ = index_repository(root)?
+        let load = find_impact(root, "base.js", 3, ALL)?.possible_imports[0].clone()
+        assert (load.targets.len(), load.more_targets) == (20, .Some(5))
+    }
+}

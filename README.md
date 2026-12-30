@@ -2,7 +2,7 @@
 
 # tourniquet
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![GitHub stars](https://img.shields.io/github/stars/Andrea-Cavallo/tourniquet)](https://github.com/Andrea-Cavallo/tourniquet/stargazers) [![GitHub release](https://img.shields.io/github/v/release/Andrea-Cavallo/tourniquet)](https://github.com/Andrea-Cavallo/tourniquet/releases) [![CI](https://img.shields.io/github/actions/workflow/status/Andrea-Cavallo/tourniquet/ci.yml?branch=main&label=CI)](https://github.com/Andrea-Cavallo/tourniquet/actions/workflows/ci.yml) [![Language: Blood](https://img.shields.io/badge/language-Blood-red.svg)](https://github.com/anomalyco/blood) [![MCP compatible](https://img.shields.io/badge/MCP-compatible-purple.svg)](#connect-an-ai-agent-mcp)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![CI](https://github.com/Andrea-Cavallo/tourniquet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Andrea-Cavallo/tourniquet/actions/workflows/ci.yml) [![Language: Blood](https://img.shields.io/badge/language-Blood-red.svg)](https://github.com/anomalyco/blood) [![MCP compatible](https://img.shields.io/badge/MCP-compatible-purple.svg)](#connect-an-ai-agent-mcp)
 
 **A local code index that helps AI coding agents find definitions, callers and the impact of a change.**
 
@@ -10,7 +10,7 @@ Text search only finds matching lines, so agents often chain searches and read w
 
 ## Build
 
-Requires [Blood](https://github.com/anomalyco/blood) `0.0.25`; on Windows, also Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK.
+Requires [Blood](https://github.com/anomalyco/blood) `0.0.28`; on Windows, also Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK.
 
 ```sh
 blood build
@@ -40,6 +40,48 @@ tourniquet mcp
 ```
 
 Exposed tools: `index`, `map`, `symbol`, `search`, `callers`, `callees`, `impact`.
+
+Use an absolute executable path and start the server in the repository to index. Run
+`index` once for a new repository. Use `map` to pick a file and definition, then pass
+the same identifier (for example `lib/math.js#area`) to `symbol` as `name` and to
+`impact` as `target`. Close stdin to save pending edits.
+
+Codex CLI 0.180.0 (`config.toml`, all seven tools checked via app-server):
+
+```toml
+[mcp_servers.tourniquet]
+command = "/absolute/path/to/tourniquet"
+args = ["mcp"]
+cwd = "/absolute/path/to/repository"
+```
+
+Claude Code 2.1.356 (project MCP configuration, launch from the repository root):
+
+```json
+{"mcpServers":{"tourniquet":{"command":"/absolute/path/to/tourniquet","args":["mcp"]}}}
+```
+
+OpenCode 2.1.3 (`opencode.json`, connection verified):
+
+```json
+{"mcp":{"tourniquet":{"type":"local","command":["/absolute/path/to/tourniquet","mcp"],"enabled":true}}}
+```
+
+On Windows use a path such as `C:/tools/tourniquet.exe`. The pinned MCP packages
+support initialization with `2025-06-18` or `2025-11-25` and per-request metadata
+with `2026-07-28`. Run `python3 tools/mcp_check.py` after building to exercise all
+three versions in temporary Git repositories.
+
+Answers follow your edits without running `index` again. On Windows the server relies on file
+events and reads everything again every 5 minutes, so these can go unnoticed until then: a
+write by a program that keeps the file open or maps it into memory, a write through a hard
+link outside the repository, a change of the hidden attribute, and a change to an ignore file
+outside the repository. On Linux and macOS every query reads all files.
+
+For timing diagnostics set `TOURNIQUET_PROFILE=1`. Each successful MCP query emits
+`tourniquet profile <refresh_ns> <query_ns>` on stderr. Run
+`python3 -B tools/mcp_profile.py` for a 400-file fixture or append a source directory
+to benchmark a disposable copy. The script compares the final map with a clean build.
 
 ## Commands
 

@@ -1,0 +1,321 @@
+namespace tourniquet
+
+/// Files under a folder of their own, so that one index answers for every case.
+priv fn put_cases(root: str, cases: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, source) in cases { put(root, path, "function swap() {}\n$source\n")? }
+}
+
+/// The calls in the function `use` of a file, as `expression status`.
+priv fn used(root: str, path: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    ["${c.expression} ${c.status}" for c in find_callees(root, "$path#use", ALL)?.calls if c.relation == "call"]
+}
+
+/// Names the case in a failure.
+priv fn said(about: str, calls: Vec<str>) -> str { "$about: ${std.text.join(calls, ", ")}" }
+
+test "any write to a member makes it uncertain" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let writes = [
+            "[o.go] = [swap]", "({ a: o.go } = { a: swap })", "for (o.go of [swap]) {}", "[o['go'] = 1] = [swap]",
+            "(o).go = swap", "(o)['go'] = swap", "o[`go`] = swap", "Reflect.set(o, 'go', swap)", "Reflect.defineProperty(o, 'go', { value: swap })",
+            "Object.defineProperties(o, { go: { value: swap } })", "o.__defineGetter__('go', () => swap)",
+            "const { assign } = Object; assign(o, { go: swap })", "const p = o; p['go'] = swap",
+        ]
+        for at in 0..writes.len { put(root, "w$at.js", "function swap() {}\nconst o = { go() {}, keep() {} };\n${writes[at]};\nfunction use() { o.go(); o.keep() }\n")? }
+        let _ = index_repository(root)?
+        for at in 0..writes.len { assert said(writes[at], used(root, "w$at.js")?) == said(writes[at], ["o.go ambiguous", "o.keep resolved"]) }
+    }
+}
+
+test "writes through this, self and a prototype reach the class or object" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let inside = [
+            "Object.assign(this, { go: swap })", "const self = this; self.go = swap", "[this.go] = [swap]", "Object.defineProperties(this, { go: { value: swap } })",
+        ]
+        for at in 0..inside.len { put(root, "i$at.js", "function swap() {}\nclass A { constructor() { ${inside[at]} } go() {} keep() {} use() { this.go(); this.keep() } }\n")? }
+        let outside = ["const p = A.prototype; p.go = swap", "A['prototype'].go = swap", "const { prototype: p } = A; p.go = swap", "Object.defineProperties(A.prototype, { go: { value: swap } })"]
+        for at in 0..outside.len { put(root, "o$at.js", "function swap() {}\nclass A { go() {} keep() {} use() { this.go(); this.keep() } }\n${outside[at]}\n")? }
+        put_cases(root, [
+            ("private.js", "class A { #go = () => {}; #keep() {} set() { this.#go = swap } use() { this.#go(); this.#keep() } }"),
+            ("literal.js", "const o = { go() {}, keep() {}, set() { const f = () => { this.go = swap }; f() } };\nfunction use() { o.go(); o.keep() }"),
+            ("added.js", "function o() {}\no.go = function () {}; o.keep = function () {}; o.set = function () { this.go = swap };\nfunction use() { o.go(); o.keep() }"),
+            ("field.js", "const k = 'go';\nclass A { go() {} keep() {} [k] = swap; use() { this.go(); this.keep() } }"),
+            ("quoted.js", "class A { go() {} keep() {} 'go' = swap; use() { this.go(); this.keep() } }"),
+            ("method.js", "const k = 'go';\nclass A { go() {} keep() {} [k]() {} use() { this.go(); this.keep() } }"),
+        ])?
+        put(root, "lib.js", "module.exports = class A { go() {} keep() {} use() { this.go(); this.keep() } }\n")?
+        put(root, "patch.js", "function swap() {}\nrequire('./lib').prototype.go = swap\n")?
+        put(root, "chain.js", "class P { static go() {} }\nclass C { static go() {} }\nclass A extends P { static own() {} }\nclass B extends P {}\nObject.setPrototypeOf(A, C)\nB.__proto__ = C\nfunction use() { A.go(); B.go(); A.own() }\n")?
+        put(root, "gone.js", "class P { static go() {} }\nclass A extends P { static go() {} static run() {} }\nclass B { static go() {} }\ndelete A.go; delete A['run']; Reflect.deleteProperty(A, 'fly'); delete B.go\nfunction use() { A.go(); A.run(); B.go() }\n")?
+        let _ = index_repository(root)?
+        for name in ["i0", "i1", "i2", "i3", "o0", "o1", "o2", "o3", "quoted", "field", "method"] {
+            assert said(name, calls_with_status(root, "$name.js#A.use")?) == said(name, ["this.go ambiguous", "this.keep resolved"])
+        }
+        assert calls_with_status(root, "private.js#A.use")? == ["this.#go ambiguous", "this.#keep resolved"]
+        assert calls_with_status(root, "lib.js#A.use")? == ["this.go ambiguous", "this.keep resolved"]
+        for name in ["literal", "added"] { assert said(name, used(root, "$name.js")?) == said(name, ["o.go ambiguous", "o.keep resolved"]) }
+        assert used(root, "chain.js")? == ["A.go unresolved", "B.go unresolved", "A.own resolved"]
+        // Without a parent nothing else can take the place of what was deleted.
+        assert used(root, "gone.js")? == ["A.go ambiguous", "A.run ambiguous", "B.go resolved"]
+    }
+}
+
+priv fn calls_with_status(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    ["${c.expression} ${c.status}" for c in find_callees(root, from, ALL)?.calls if c.relation == "call"]
+}
+
+test "keys that can't be the method's name leave it alone" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "const kX = Symbol('x')\nclass A { constructor() { this[0] = 1; this[kX] = 1; this[Symbol.iterator] = null } go() {} [kX]() {} [Symbol.iterator]() {} use() { this.go() } }\n")?
+        let _ = index_repository(root)?
+        assert calls_with_status(root, "a.js#A.use")? == ["this.go resolved"]
+    }
+}
+
+test "a computed key never reaches a private method" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "class A { constructor(x) { Object.assign(this, x); this[x] = 1 } #go() {} run() {} use() { this.#go(); this.run() } }\n")?
+        let _ = index_repository(root)?
+        assert calls_with_status(root, "a.js#A.use")? == ["this.#go resolved", "this.run ambiguous"]
+    }
+}
+
+test "writes to a module's own exports reach whoever imports them" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let writes = [
+            "exports['go'] = swap", "module.exports['go'] = swap", "Object.defineProperty(exports, 'go', { value: swap })", "Object.defineProperty(module.exports, 'go', { value: swap })",
+            "Object.assign(exports, { go: swap })", "Reflect.set(exports, 'go', swap)", "this.go = swap", "const e = exports; e.go = swap",
+        ]
+        for at in 0..writes.len {
+            put(root, "w$at.js", "function swap() {}\nexports.go = function () {}\nexports.keep = function () {}\n${writes[at]}\n")?
+            put(root, "u$at.js", "const lib = require('./w$at')\nfunction use() { lib.go(); lib.keep() }\n")?
+        }
+        let wholes = [
+            "const api = { go() {}, keep() {} }; module.exports = api; module.exports['go'] = swap",
+            "module.exports = { go() {}, keep() {}, 'go': swap }", "const k = 'go'; module.exports = { go() {}, [k]: swap, keep() {} }", "module.exports = { go() {}, ...other, keep() {} }",
+            "const self = module.exports = { go() {}, keep() {} }; self.go = swap", "module.exports = { go() {}, keep() {}, set() { this.go = swap } }",
+        ]
+        for at in 0..wholes.len {
+            put(root, "m$at.js", "function swap() {}\n${wholes[at]}\n")?
+            put(root, "v$at.js", "const lib = require('./m$at')\nfunction use() { lib.go(); lib.keep() }\n")?
+        }
+        put(root, "a.js", "exports.go = () => {}\nexports.keep = () => {}\n")?
+        put(root, "again.js", "module.exports = require('./a')\nmodule.exports.go = () => {}\n")?
+        put(root, "v.js", "const lib = require('./a')\nfunction use() { lib.go(); lib.keep() }\n")?
+        put(root, "inner.js", "function swap() {}\nconst api = { go() {}, keep() {} }\nmodule.exports = api\nfunction use() { api.go(); api.keep() }\n")?
+        put(root, "own.js", "function swap() {}\nconst api = { go() {}, keep() {} }\nmodule.exports = api\nmodule.exports.go = swap\nfunction use() { api.go(); api.keep() }\n")?
+        put(root, "of_own.js", "const lib = require('./own')\nfunction use() { lib.go() }\n")?
+        put(root, "outer.js", "function swap() {}\nrequire('./inner').go = swap\n")?
+        let _ = index_repository(root)?
+        for at in 0..writes.len { assert said(writes[at], used(root, "u$at.js")?) == said(writes[at], ["lib.go ambiguous", "lib.keep resolved"]) }
+        for at in 0..wholes.len { assert said(wholes[at], used(root, "v$at.js")?) == said(wholes[at], ["lib.go ambiguous", "lib.keep resolved"]) }
+        assert used(root, "v.js")? == ["lib.go ambiguous", "lib.keep resolved"]
+        assert used(root, "own.js")? == ["api.go ambiguous", "api.keep resolved"]
+        assert calls_of(root, "of_own.js#use")? == ["lib.go resolved own.js#swap"]
+        assert used(root, "inner.js")? == ["api.go ambiguous", "api.keep resolved"]
+    }
+}
+
+test "functions added to exports under another name are found" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "app.js", "const app = module.exports = {}\napp.go = function () {}\nfunction use() { app.go(); module.exports.go() }\n")?
+        put(root, "fn.cjs", "module.exports = function go() {}\nmodule.exports.run = () => {}\n")?
+        put(root, "both.js", "exports.a = exports.b = undefined\nexports.a = exports.b = function () {}\n")?
+        put(root, "names.mjs", "function go() {}\nexport { go as 'x-y', go as \"z\" }\n")?
+        put(root, "b.mjs", "import app from './app.js'\nimport fn from './fn.cjs'\nimport { \"x-y\" as g, z } from './names.mjs'\nimport { a, b } from './both.js'\nfunction use() { app.go(); fn.run(); g(); z(); a(); b() }\n")?
+        let _ = index_repository(root)?
+        assert calls_of(root, "b.mjs#use")? == [
+            "app.go resolved app.js#go", "fn.run resolved fn.cjs#run", "g resolved names.mjs#go", "z resolved names.mjs#go", "a resolved both.js#b", "b resolved both.js#b",
+        ]
+        assert calls_of(root, "app.js#use")? == ["app.go resolved app.js#go", "module.exports.go resolved app.js#go"]
+        assert incoming(root, "app.js#go")? == ["app.js#go:2 reference resolved", "app.js#use:3 call resolved", "app.js#use:3 call resolved", "b.mjs#use:5 call resolved"]
+        // Writing an export doesn't use it.
+        assert incoming(root, "both.js#b")? == ["b.mjs#use:5 call resolved", "b.mjs#use:5 call resolved"]
+    }
+}
+
+test "calling what a getter returns only uses the getter" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function real() {}\nclass A { get run() { return real } use() { this.run() } }\nconst o = { get go() { return real } }\nfunction use() { o.go() }\nfunction kept() { const { go } = o; go() }\nmodule.exports = { get lazy() { return real } }\n")?
+        put(root, "b.js", "const lib = require('./a')\nfunction use() { lib.lazy() }\n")?
+        let _ = index_repository(root)?
+        assert outgoing(root, "a.js#A.use")? == ["this.run:2 call unresolved unknown_member ", "this.run:2 reference resolved this a.js#A.run"]
+        assert outgoing(root, "a.js#use")? == ["o:4 reference resolved scope a.js#o", "o.go:4 call unresolved unknown_member ", "o.go:4 reference resolved member a.js#o.go"]
+        assert outgoing(root, "a.js#kept")? == ["o.go:5 reference resolved member a.js#o.go", "o:5 reference resolved scope a.js#o", "go:5 call unresolved local_value "]
+        assert outgoing(root, "b.js#use")? == ["lib.lazy:2 call unresolved unknown_member ", "lib.lazy:2 reference resolved import a.js#lazy"]
+    }
+}
+
+test "scopes follow JavaScript's older rules" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        // Outside strict code a function declared in a block is also seen around it.
+        put(root, "block.js", "function go() {}\nfunction f() { if (x) { function go() {} } go() }\nfunction g() { go() }\n")?
+        put(root, "strict.mjs", "export function go() {}\nfunction f() { if (x) { function go() {} } go() }\n")?
+        put(root, "strict.js", "'use strict'\nfunction go() {}\nfunction f() { if (x) { function go() {} } go() }\n")?
+        put(root, "param.js", "function go() {}\nfunction f(a = () => go()) { var go = function () {}; go() }\nfunction g(go) { if (!go) var go = function () {}; go() }\n")?
+        put(root, "with.js", "function go() {}\nfunction f(o) { with (o) { go(); { let go = () => {}; go() } } go() }\n")?
+        put(root, "eval.js", "function go() {}\nfunction f(x) { const own = () => {}; eval(x); go(); own() }\nfunction g() { go() }\n")?
+        put(root, "paren.js", "function go() {}\n(go) = null\nfunction f() { go() }\n")?
+        let _ = index_repository(root)?
+        assert [c.status.clone() for c in find_callees(root, "block.js#f", ALL)?.calls] == ["ambiguous"]
+        assert calls_of(root, "block.js#g")? == ["go resolved block.js#go"]
+        assert calls_of(root, "strict.mjs#f")? == ["go resolved strict.mjs#go"]
+        assert calls_of(root, "strict.js#f")? == ["go resolved strict.js#go"]
+        assert calls_of(root, "param.js#f")? == ["go resolved param.js#go", "go resolved param.js#f.go"]
+        assert calls_with_status(root, "param.js#g")? == ["go ambiguous"]
+        assert calls_with_status(root, "with.js#f")? == ["go ambiguous", "go resolved", "go resolved"]
+        assert calls_with_status(root, "eval.js#f")? == ["eval unresolved", "go ambiguous", "own resolved"]
+        assert calls_with_status(root, "eval.js#g")? == ["go resolved"]
+        assert calls_with_status(root, "paren.js#f")? == ["go ambiguous"]
+    }
+}
+
+test "quoted and bracketed names and comments are only spelling" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "class A { static 'go'() {} }\nconst o = { 'run'() {}, 'fly': () => {}, in: 1 }\nconst go = A['go'], run = (o).run, fly = /* a */ o // b\n  .fly\nfunction use() { A.go(); o.run(); o.fly(); go(); run(); fly() }\n")?
+        let _ = index_repository(root)?
+        assert calls_of(root, "a.js#use")? == [
+            "A.go resolved a.js#A.go", "o.run resolved a.js#o.run", "o.fly resolved a.js#o.fly", "go resolved a.js#A.go", "run resolved a.js#o.run", "fly resolved a.js#o.fly",
+        ]
+    }
+}
+
+test "every call leaves a trace, whatever is called" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "exports.go = function () {}\n")?
+        put(root, "b.js", "const a_1 = require('./a')\nfunction own() {}\nclass A { static make() { return new this() } }\nfunction f() { (0, a_1.go)(); (0, own)(); (a_1.go)(); (own)(); new (A)() }\nasync function g(x) { (await x)(); (x = own)(); new x['A'](); new (x())(); ((x))() }\n(function () {})()\n")?
+        let _ = index_repository(root)?
+        assert calls_of(root, "b.js#f")? == ["a_1.go resolved a.js#go", "own resolved b.js#own", "a_1.go resolved a.js#go", "own resolved b.js#own", "A resolved b.js#A"]
+        assert find_callees(root, "b.js#A.make", ALL)?.calls.len() == 1
+        assert [c.method.clone() for c in find_callees(root, "b.js#g", ALL)?.calls if c.relation == "call"] == ["computed", "computed", "computed", "computed", "local_value", "computed"]
+        assert incoming(root, "a.js#go")? == ["b.js#f:4 call resolved", "b.js#f:4 call resolved"]
+    }
+}
+
+test "super writes to this, and classes are always strict" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "class A { go() {} }\nclass B extends A { constructor() { super(); super.go = null } use() { this.go() } }\nfunction go() {}\nclass C { use() { { function go() {} } go() } }\n")?
+        let _ = index_repository(root)?
+        assert calls_with_status(root, "a.js#B.use")? == ["this.go unresolved"]
+        assert calls_of(root, "a.js#C.use")? == ["go resolved a.js#go"]
+    }
+}
+
+test "exports given another value are uncertain, and writes to them still count" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put_cases(root, [
+            ("exports.js", "exports.go = function go() {}\nexports = { go: swap }\nfunction use() { exports.go() }"),
+            ("module.js", "exports.go = function go() {}\nmodule = { exports: { go: swap } }\nfunction use() { module.exports.go() }"),
+            ("kept.js", "exports.go = function go() {}\nfunction use() { exports.go(); module.exports.go() }"),
+            ("both.js", "exports = module.exports = { go() {}, keep() {} }\nObject.assign(exports, { go: swap })"),
+            ("user.js", "const lib = require('./both')\nfunction use() { lib.go() }"),
+        ])?
+        let _ = index_repository(root)?
+        assert used(root, "exports.js")? == ["exports.go ambiguous"]
+        assert used(root, "module.js")? == ["module.exports.go ambiguous"]
+        assert used(root, "kept.js")? == ["exports.go resolved", "module.exports.go resolved"]
+        assert used(root, "user.js")? == ["lib.go ambiguous"]
+    }
+}
+
+test "a variable declared again and again is one variable, with all it held" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let again = std.text.join(["var p = A.prototype; p.x = 1;" for _n in 0..400], "\n")
+        let keys = std.text.join(["var k = 'x'; var self = this;" for _n in 0..20], "\n")
+        put_cases(root, [
+            ("top.js", "class A { go() {} }\n$again\nfunction use() { p.go() }"),
+            ("inner.js", "class A { go() {} keep() {} use() { this.go(); this.keep() } }\nfunction f() {\n$again\np.go = swap }"),
+            ("last.js", "const a = { go() {} }, b = { go() {} };\nfunction use() {\n${std.text.join(["var o = a;" for _n in 0..20], "\n")}\nvar o = b; o.go() }"),
+            ("key.js", "const o = { go() {} };\nfunction f() {\n$keys\nvar k = 'go'; o[k] = swap }\nfunction use() { o.go() }"),
+            ("self.js", "class A { go() {} use() { this.go() } set() {\n$keys\nself.go = swap } }"),
+        ])?
+        let _ = index_repository(root)?
+        let uses = find_callers(root, "top.js#p", true, ALL)?
+        assert uses.total == 401 && uses.calls.all({ c => c.status == "resolved" })
+        assert calls_with_status(root, "inner.js#A.use")? == ["this.go ambiguous", "this.keep resolved"]
+        assert used(root, "last.js")? == ["o.go ambiguous"]
+        assert used(root, "key.js")? == ["o.go ambiguous"]
+        assert calls_with_status(root, "self.js#A.use")? == ["this.go ambiguous"]
+    }
+}
+
+test "a variable given two values is uncertain, however often it is declared" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let zeros = std.text.join(["var p = 0" for _n in 0..9], "\n")
+        put_cases(root, [
+            ("lib.js", "exports.go = function go() {}"),
+            ("loop.js", "var p = { go() {} }\n$zeros\nfor (var p of [{ go() {} }]) { }\nfunction use() { p.go() }"),
+            ("module.js", "var api = require('./lib')\nvar api = make()\nfunction use() { api.go() }"),
+            ("object.js", "var api = { go() {} }\nvar api = make()\nfunction use() { api.go() }"),
+            ("same.js", "var api = require('./lib')\nvar api = require('./lib')\nvar api\nfunction use() { api.go() }"),
+            ("block.js", "class A { go() {} use(a) { ${std.text.join(["if (a) { var s = this; s.x = 1 }" for _n in 0..20], "\n")}\ns.go() } }"),
+        ])?
+        let _ = index_repository(root)?
+        assert used(root, "loop.js")? == ["p.go ambiguous"]
+        assert used(root, "module.js")? == ["api.go ambiguous"]
+        assert used(root, "object.js")? == ["api.go ambiguous"]
+        assert used(root, "same.js")? == ["api.go resolved"]
+        assert said("block", calls_with_status(root, "block.js#A.use")?) == "block: s.go unresolved"
+    }
+}
+
+test "writes through an expression or a renamed function count" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let writes = [
+            "(c ? api : null).go = stub", "(api || {}).go = stub", "(0, api).go = stub", "(c && api)['go'] = stub", "Object['assign'](api, { go: stub })",
+            "const { assign: extend } = Object; extend(api, { go: stub })", "const put = Object.defineProperty; put(api, 'go', { value: stub })",
+        ]
+        for at in 0..writes.len() { put(root, "w$at.js", "const api = { go() {} }\nfunction use() { api.go() }\n${writes[at]}\n")? }
+        put(root, "other.js", "const api = { go() {} }\nfunction use() { api.go() }\n('api').go = stub; (x.api || {}).go = stub; extend(api, { go: stub })\n")?
+        put(root, "inside.js", "class A { #list = []; go() {} use(i) { this.go(); this.#list[i] = 1; this.make().go = 1 } }\n")?
+        let _ = index_repository(root)?
+        for at in 0..writes.len() { assert said(writes[at], used(root, "w$at.js")?) == "${writes[at]}: api.go ambiguous" }
+        assert used(root, "other.js")? == ["api.go resolved"]
+        assert calls_with_status(root, "inside.js#A.use")? == ["this.go resolved", "this.make unresolved"]
+    }
+}
