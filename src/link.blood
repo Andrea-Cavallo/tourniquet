@@ -73,17 +73,47 @@ pub struct Linker {
 }
 
 pub fn Linker.new(root: str, move files: Vec<IndexedFile>) -> Linker needs { std.sys.Fs } {
-    let known = KnownFiles.new(files.view_of())
-    let linker = Linker { files: move files, modules: [], by_path: Map.new<str, u64>(), members: Map.new<str, Vec<str>>(), replaced: Set.new<str>(), callables: Set.new<str>() }
-    for at in 0..linker.files.len() {
-        linker.by_path.insert(linker.files[at].path.clone(), at)
-        linker.modules.push(Module.new(root, linker.files[at], mut known))
-    }
-    for at in 0..linker.files.len() { linker.add_members(at) }
+    let linker = Linker.unlinked(move files)
+    linker.link(root)
     linker
 }
 
-pub fn Module.new(root: str, file: IndexedFile, mut known: KnownFiles) -> Module needs { std.sys.Fs } {
+/// Needs `link` before it can answer.
+pub fn Linker.unlinked(move files: Vec<IndexedFile>) -> Linker {
+    let modules = [Module.new(f) for f in files]
+    Linker { files: move files, modules, by_path: Map.new<str, u64>(), members: Map.new<str, Vec<str>>(), replaced: Set.new<str>(), callables: Set.new<str>() }
+}
+
+/// Puts another version of a file in place of number `at`. Needs `link` afterwards.
+pub fn Linker.replace(mut l: Linker, at: u64, move file: IndexedFile) {
+    l.modules[at] = Module.new(file)
+    l.files[at] = move file
+}
+
+/// Works out again all that depends on more than one file, whatever changed.
+pub fn Linker.link(mut l: Linker, root: str) needs { std.sys.Fs } {
+    let known = KnownFiles.new(l.files.view_of())
+    l.by_path = Map.new<str, u64>()
+    l.members = Map.new<str, Vec<str>>()
+    l.replaced = Set.new<str>()
+    l.callables = Set.new<str>()
+    for at in 0..l.files.len() {
+        l.by_path.insert(l.files[at].path.clone(), at)
+        l.modules[at].imports = import_targets(root, l.files[at], mut known)
+    }
+    for at in 0..l.files.len() { l.add_members(at) }
+}
+
+pub fn import_targets(root: str, file: IndexedFile, mut known: KnownFiles) -> Map<str, Resolution> needs { std.sys.Fs } {
+    let out = Map.new<str, Resolution>()
+    for i in file.facts.imports {
+        if out.lookup(i.source) is .None { out.insert(i.source.clone(), resolve_import(root, file.path, string_value(i.source), mut known)) }
+    }
+    out
+}
+
+/// Only what the file itself says: `imports` is left empty.
+pub fn Module.new(file: IndexedFile) -> Module {
     let names = file.facts.names
     let m = Module {
         definitions: Map.new<str, str>(), classes: Map.new<i64, str>(), variables: Set.new<str>(), names: Map.new<str, u64>(),
@@ -94,9 +124,6 @@ pub fn Module.new(root: str, file: IndexedFile, mut known: KnownFiles) -> Module
         m.definitions.insert("${s.end_byte} ${s.name}", s.id.clone())
         if s.kind == "variable" { let _ = m.variables.insert(s.id.clone()) }
         if s.kind == "class" { m.classes.insert(s.end_byte, s.id.clone()) }
-    }
-    for i in file.facts.imports {
-        if m.imports.lookup(i.source) is .None { m.imports.insert(i.source.clone(), resolve_import(root, file.path, string_value(i.source), mut known)) }
     }
     for at in 0..names.bindings.len() {
         let b = names.bindings[at]

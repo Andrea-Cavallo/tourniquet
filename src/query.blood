@@ -110,11 +110,17 @@ pub struct MapPage {
 /// The definitions whose name, qualified name or identifier is exactly `name`, with at most
 /// `body_lines` lines of source each when given.
 pub fn lookup_symbol(root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
-    check_page(page)?
-    if body_lines == .Some(0) { fail Failure { message: "max lines must be at least 1" } }
-    let (answer, outdated) = with_outdated<SymbolPage>(root) { mut db, meta => try lookup_in(mut db, meta, root, name, body_lines, page) }?
-    answer.outdated_files = .Some(outdated)
-    answer
+    let (answer, outdated) = with_outdated<Result<SymbolPage, Failure>>(root) { mut db, meta => try answer_symbol(mut db, meta, root, name, body_lines, page) }?
+    let found = (move answer)?
+    found.outdated_files = .Some(outdated)
+    found
+}
+
+/// The same on an index already open, taken to be up to date.
+pub fn answer_symbol(mut db: bsqlite.Database, meta: Metadata, root: str, name: str, body_lines: Option<u64>, page: Page) -> Result<SymbolPage, Failure> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if page_fault(page) is .Some(bad) { return .Err(bad) }
+    if body_lines == .Some(0) { return .Err(Failure { message: "max lines must be at least 1" }) }
+    .Ok(lookup_in(mut db, meta, root, name, body_lines, page)?)
 }
 
 priv fn lookup_in(mut db: bsqlite.Database, meta: Metadata, root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -151,7 +157,7 @@ priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Ve
     }
     SymbolPage {
         revision: meta.revision, total, next_offset: next_offset(page, total),
-        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, outdated_files: .None, symbols,
+        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, outdated_files: .Some(0), symbols,
     }
 }
 
@@ -200,12 +206,17 @@ pub fn fingerprints(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.F
 /// first, then the best fuzzy scores.
 /// ponytail: scores every symbol; add a trigram table if big repositories make this slow.
 pub fn search_symbols(root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
-    check_page(page)?
+    let (answer, outdated) = with_outdated<Result<SymbolPage, Failure>>(root) { mut db, meta => try answer_search(mut db, meta, root, query, page) }?
+    let found = (move answer)?
+    found.outdated_files = .Some(outdated)
+    found
+}
+
+pub fn answer_search(mut db: bsqlite.Database, meta: Metadata, root: str, query: str, page: Page) -> Result<SymbolPage, Failure> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if page_fault(page) is .Some(bad) { return .Err(bad) }
     let needle = query.trim()
-    if needle.is_empty() { fail Failure { message: "search needs at least one letter" } }
-    let (answer, outdated) = with_outdated<SymbolPage>(root) { mut db, meta => try search_in(mut db, meta, root, needle, page) }?
-    answer.outdated_files = .Some(outdated)
-    answer
+    if needle.is_empty() { return .Err(Failure { message: "search needs at least one letter" }) }
+    .Ok(search_in(mut db, meta, root, needle, page)?)
 }
 
 priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -240,11 +251,16 @@ priv struct Ranked { row: u64, score: i64, len: u64 }
 
 /// The files of the repository with what each imports and defines.
 pub fn map_repository(root: str, page: Page, max_symbols: u64 = DEFAULT_MAP_SYMBOLS) -> MapPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
-    check_page(page)?
-    if max_symbols > MAX_MAP_SYMBOLS { fail Failure { message: "max symbols must be at most $MAX_MAP_SYMBOLS" } }
-    let (answer, outdated) = with_outdated<MapPage>(root) { mut db, meta => try map_in(mut db, meta, root, max_symbols, page) }?
-    answer.outdated_files = .Some(outdated)
-    answer
+    let (answer, outdated) = with_outdated<Result<MapPage, Failure>>(root) { mut db, meta => try answer_map(mut db, meta, root, max_symbols, page) }?
+    let found = (move answer)?
+    found.outdated_files = .Some(outdated)
+    found
+}
+
+pub fn answer_map(mut db: bsqlite.Database, meta: Metadata, root: str, max_symbols: u64, page: Page) -> Result<MapPage, Failure> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if page_fault(page) is .Some(bad) { return .Err(bad) }
+    if max_symbols > MAX_MAP_SYMBOLS { return .Err(Failure { message: "max symbols must be at most $MAX_MAP_SYMBOLS" }) }
+    .Ok(map_in(mut db, meta, root, max_symbols, page)?)
 }
 
 priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, max_symbols: u64, page: Page) -> MapPage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -268,7 +284,7 @@ priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, max_symbols:
     }
     MapPage {
         revision: meta.revision, total, next_offset: next_offset(page, total),
-        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, outdated_files: .None, files,
+        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, outdated_files: .Some(0), files,
     }
 }
 
@@ -343,9 +359,10 @@ pub fn Sources.excerpt(s: Sources, start: u64, end: u64) -> str {
     if start <= end && end <= s.bytes.len() { text_of(s.bytes.view_of()[start..end]) } else { "" }
 }
 
-priv fn check_page(page: Page) fails { Failure } {
-    if page.limit == 0 || page.limit > MAX_LIMIT { fail Failure { message: "limit must be between 1 and $MAX_LIMIT" } }
-    if page.offset > 1000000000 { fail Failure { message: "offset is too large" } }
+priv fn page_fault(page: Page) -> Option<Failure> {
+    if page.limit == 0 || page.limit > MAX_LIMIT { return .Some(Failure { message: "limit must be between 1 and $MAX_LIMIT" }) }
+    if page.offset > 1000000000 { return .Some(Failure { message: "offset is too large" }) }
+    .None
 }
 
 priv fn next_offset(page: Page, total: u64) -> Option<u64> {

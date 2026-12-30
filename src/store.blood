@@ -133,13 +133,7 @@ priv struct Changes {
 pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -> Saved needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
     // Everything slow comes before the database is open, and with it locked.
-    let rows = std.tasks.for_n_bounded<Rows>(linker.files.len(), WORKERS) { at => file_rows(linker, at) }
-    let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
-    for r in rows {
-        count.resolved = count.resolved + r.calls.resolved
-        count.ambiguous = count.ambiguous + r.calls.ambiguous
-        count.computed = count.computed + r.calls.computed
-    }
+    let (rows, count) = all_rows(linker)
     let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
     let revision = unchanged_revision(root, linker, rows.view_of(), now)?
     let updated: u64 = 0
@@ -155,6 +149,28 @@ pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -
         updated = files
     }
     Saved { revision: revision ?? 0, updated, resolved_calls: count.resolved, ambiguous_calls: count.ambiguous }
+}
+
+priv fn all_rows(linker: Linker) -> (Vec<Rows>, CallCount) needs { std.tasks.Tasks } {
+    let rows = std.tasks.for_n_bounded<Rows>(linker.files.len(), WORKERS) { at => file_rows(linker, at) }
+    let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
+    for r in rows {
+        count.resolved = count.resolved + r.calls.resolved
+        count.ambiguous = count.ambiguous + r.calls.ambiguous
+        count.computed = count.computed + r.calls.computed
+    }
+    (rows, count)
+}
+
+/// The same for an index that only this process uses. `revision` is the one to give it, instead of
+/// the next.
+pub fn put_index(mut db: bsqlite.Database, linker: Linker, found: Discovery, revision: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let (rows, count) = all_rows(linker)
+    let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
+    db.transaction_immediate() { mut tx =>
+        let _ = write_changes(mut tx, linker, rows.view_of(), now)?
+        if revision is .Some(n) { let _ = tx.exec_params("UPDATE metadata SET value = ? WHERE key = 'revision'", [text("$n")])? }
+    }?
 }
 
 priv fn copy_path(root: str) -> str { "${index_path(root)}.new" }
@@ -407,6 +423,19 @@ pub fn with_index<T>(
         std.sys.IoError { path, .. } => fail Failure { message: "can't access $path" }
         e => fail index_failure(e)
     }
+}
+
+/// An index still empty, for `put_index`.
+pub fn open_in_memory() -> bsqlite.Database needs { std.sys.Fs } fails { Failure } {
+    try { bsqlite.Database.open_memory_rw()? } catch { e => fail index_failure(e) }
+}
+
+/// Runs `body` on an index already open, which only this process uses.
+pub fn read_open<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database, Metadata| -> Result<T, bsqlite.Error> from {}) -> T needs { std.sys.Fs } fails { Failure } {
+    try {
+        let .Some(meta) = stored_metadata(mut db)? else { fail bsqlite.Error.Corrupt }
+        body(mut db, meta)?
+    } catch { e => fail index_failure(e) }
 }
 
 pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }

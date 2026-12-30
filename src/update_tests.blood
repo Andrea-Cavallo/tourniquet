@@ -4,6 +4,10 @@ namespace tourniquet
 priv fn contents(root: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(index_path(root))?
     defer bsqlite.Database.close(move db)
+    contents_of(mut db)?
+}
+
+priv fn contents_of(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<str> = []
     for query in [
         "SELECT * FROM files ORDER BY path", "SELECT * FROM symbols ORDER BY path, start_byte, id",
@@ -213,5 +217,41 @@ test "a reader starts again when the index is replaced under it" {
             meta.revision
         } }?
         assert (tries, revision) == (2, 1)
+    }
+}
+
+test "the index in memory equals a rebuilt one, whatever changed" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "core.js", "export function area(w) { return w }\nexport class Shape { size() { return area(1) } }\n")?
+        put(root, "app.js", "import { area, Shape } from './core.js';\nimport { extra } from './extra.js';\nfunction run(x) { area(2); extra(); x.fresh(); return new Shape() }\n")?
+        put(root, "big.js", "//${"x".repeat(MAX_FILE_BYTES)}")?
+        // Enough files to be parsed on several threads.
+        for n in 0..20 { put(root, "many/f$n.js", "import { area } from '../core.js';\nexport function f$n() { area($n) }\n")? }
+        let indexer = Indexer.new(root)
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        indexer.refresh(mut db, .Some(7))?
+        assert read_open<i64>(mut db) { mut _db, meta => .Ok(meta.revision) }? == 7
+        // The file, its new text (none to remove it), and the revision then.
+        let steps: Vec<(str, str, i64)> = [
+            ("none", "", 7),
+            ("core.js", "// moved\nexport function area(w, h) { return w * h }\nexport class Shape { size() { return area(1) } }\n", 8),
+            ("extra.js", "export function extra() {}\n", 9),
+            ("core.js", "export function surface(w) { return w }\nexport class Shape { size() { return surface(1) } fresh() {} }\n", 10),
+            ("app.js", "import { surface } from './core.js';\nsurface(1;\n", 11),
+            ("extra.js", "", 12),
+            ("big.js", "export function small() {}\n", 13),
+            ("notes.md", "x", 14),
+        ]
+        for (path, body, revision) in steps {
+            if path != "none" { if body.is_empty() { std.sys.Fs.remove(std.path.join(root, path))? } else { put(root, path, body)? } }
+            indexer.refresh(mut db, .None)?
+            let _ = index_repository(root)?
+            assert contents_of(mut db)? == contents(root)?
+            assert read_open<i64>(mut db) { mut _db, meta => .Ok(meta.revision) }? == revision
+        }
     }
 }

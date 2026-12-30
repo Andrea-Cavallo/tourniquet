@@ -427,7 +427,8 @@ priv fn Side.users(s: Side, root: str, before: Set<str>, after: Set<str>) -> Set
     if before.is_empty() && after.is_empty() { return out }
     let names = s.file.facts.names
     let known = KnownFiles.new([s.file.clone()])
-    let module = Module.new(root, s.file, mut known)
+    let module = Module.new(s.file)
+    module.imports = import_targets(root, s.file, mut known)
     let uses: Vec<CallSite> = []
     let declared: Set<i64> = Set.new<i64>()
     for b in names.bindings { let _ = declared.insert(b.at) }
