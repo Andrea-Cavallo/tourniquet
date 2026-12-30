@@ -273,9 +273,8 @@ priv fn uses_of(mut db: bsqlite.Database, id: str, is_file: bool) -> Vec<Site> n
         db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.target = ? ORDER BY r.path, r.start_byte, r.end_byte", [text(id)])?
     }
     let sites = read_sites(rows)?
-    // `new A()` runs `A.constructor`.
-    if !is_file && id.contains(".constructor") {
-        for site in uses_of(mut db, id.replace(".constructor", ""), false)? { if site.call.relation == "call" { sites.push(site.clone()) } }
+    for at in 0..sites.len() {
+        if sites[at].call.relation == "construct" { sites[at].call.relation = "call" }
     }
     sites
 }
@@ -318,7 +317,7 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
 priv fn callees_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, page: Page) -> CallPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let sites: Vec<Site> = []
     if !target.ids.is_empty() {
-        let rows = db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.caller = ? ORDER BY r.start_byte, r.end_byte, r.kind, r.target", [text(target.ids[0])])?
+        let rows = db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.caller = ? AND r.kind != 'construct' ORDER BY r.start_byte, r.end_byte, r.kind, r.target", [text(target.ids[0])])?
         let last: (u64, u64, str) = (0, 0, "")
         let all = read_sites(rows)?
         for row in 0..all.len() {

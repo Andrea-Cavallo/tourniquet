@@ -39,6 +39,7 @@ pub struct CallSite {
     pub start_byte: i64
     pub end_byte: i64
     /// Where the name called ends.
+    pub construct: bool = false
     pub callee_end: i64
 }
 
@@ -101,8 +102,8 @@ priv const JAVASCRIPT_QUERY: str = r#"
 (call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call
 (call_expression function: [(subscript_expression) (call_expression)
   (parenthesized_expression [(ternary_expression) (binary_expression) (sequence_expression)])] @receiver) @call
-(new_expression constructor: (identifier) @callee) @call
-(new_expression constructor: (member_expression object: (_) @receiver property: (_) @callee)) @call
+(new_expression constructor: (identifier) @callee) @construct
+(new_expression constructor: (member_expression object: (_) @receiver property: (_) @callee)) @construct
 
 (ERROR) @error
 (MISSING) @error
@@ -166,13 +167,16 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
         for i in before..facts.symbols.len() { facts.symbols[i].recovered = true }
         resumes = resumes + 1
     }
+    facts.names.finish()
+    let names = facts.names
+    facts.imports.retain() { i => i.kind != "require" || !names.shadows("require", i.start_byte) }
+    facts.calls.retain() { c => c.callee != "require" || !c.receiver.is_empty() || names.shadows("require", c.start_byte) }
     // `const fs = require("fs")` is an import, not a variable of this module.
-    facts.symbols.retain() { s => s.kind != "variable" || !required.contains(s.start_byte) }
+    facts.symbols.retain() { s => s.kind != "variable" || !required.contains(s.start_byte) || names.shadows("require", s.start_byte) }
     name_symbols(mut facts.symbols)
     facts.imports.sort_by() { (a: Import, b: Import) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
     facts.calls.sort_by() { (a: CallSite, b: CallSite) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
     assign_callers(path, facts.symbols.view_of(), mut facts.calls)
-    facts.names.finish()
     facts
 }
 
@@ -190,7 +194,7 @@ priv fn Extractor.scan(mut x: Extractor, path: str, source: [u8], mut facts: Fil
             "import" | "export" | "dynamic" => facts.imports.push(found.dependency())
             "require" => if found.name == "require" { facts.imports.push(found.dependency()) }
             "binding" => if found.name == "require" { let _ = required.insert(found.start_byte) }
-            "call" => if found.name != "require" || !found.receiver.is_empty() { facts.calls.push(found.call_site()) }
+            "call" | "construct" => facts.calls.push(found.call_site())
             "error" => {
                 facts.syntax_errors = true
                 // The unread tail is the innermost error that reaches the end of the file.
@@ -263,7 +267,7 @@ priv fn Match.dependency(m: Match) -> Import {
 
 priv fn Match.call_site(m: Match) -> CallSite {
     CallSite {
-        caller: "", callee: m.name.clone(), receiver: m.receiver.clone(),
+        caller: "", construct: m.kind == "construct", callee: m.name.clone(), receiver: m.receiver.clone(),
         line: m.start_line, start_byte: m.start_byte, end_byte: m.end_byte, callee_end: m.name_end,
     }
 }

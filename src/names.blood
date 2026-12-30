@@ -96,6 +96,7 @@ pub struct Export {
     /// Where `local` is read.
     pub at: i64
     /// Made by assigning to `exports` or `module.exports`.
+    pub statement_start: i64 = -1
     pub commonjs: bool
     /// Added to `exports`, which stops counting when `module.exports` is replaced.
     pub detachable: bool
@@ -140,6 +141,9 @@ pub struct Names {
     /// Names that only declare or export something, by first byte.
     pub not_uses: Set<i64>
     /// Only until `finish`.
+    priv shadows_by_scope: Vec<(str, u64)> = []
+    priv last_write: Map<str, i64> = Map.new<str, i64>()
+    priv literal_assign: Set<i64> = Set.new<i64>()
     priv parts: Vec<Part>
 }
 
@@ -240,6 +244,24 @@ priv const NAMES_QUERY: str = r#"
 (variable_declarator name: (identifier) @owner value: (object [
   (pair key: (property_identifier) @wanted value: [(function_expression) (arrow_function)])
   (method_definition name: (property_identifier) @wanted)] @part)) @member
+(variable_declarator name: (identifier) @owner value: (object [
+  (pair key: [(property_identifier) (string)] @key)
+  (shorthand_property_identifier) @key
+  (spread_element)
+  (pair key: (computed_property_name))] @part)) @literal_write
+(call_expression function: (member_expression object: (identifier) @module property: (property_identifier) @wanted)
+  arguments: (arguments . [(identifier) (member_expression)] @owner (_))) @assign_object
+(call_expression function: (member_expression object: (identifier) @module property: (property_identifier) @wanted)
+  arguments: (arguments . [(identifier) (member_expression)] @owner . (object [
+    (pair key: [(property_identifier) (string)] @key)
+    (method_definition name: (property_identifier) @key)
+    (shorthand_property_identifier) @key
+    (spread_element)
+    (pair key: (computed_property_name))
+    (method_definition name: (computed_property_name))]) .)) @assign_key
+[(assignment_expression left: (subscript_expression object: (_) @owner index: (string) @key))
+ (augmented_assignment_expression left: (subscript_expression object: (_) @owner index: (string) @key))
+] @index_write
 (class_declaration (class_heritage (_) @value)) @extends
 (class (class_heritage (_) @value)) @extends
 (field_definition property: (property_identifier) @name) @own
@@ -344,6 +366,18 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "static" => { let _ = names.statics.insert(m.start) }
             "ignored" => { let _ = names.not_uses.insert(m.start) }
             "replaced" => names.replace(m)
+            "index_write" => names.replaced.push(Use { name: m.key.clone(), owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
+            "assign_object" => if m.module == "Object" && m.wanted == "assign" {
+                names.replaced.push(Use { name: "*", owner: m.owner.clone(), line: m.line, start: m.start, end: m.end })
+            }
+            "assign_key" => if m.module == "Object" && m.wanted == "assign" {
+                let _ = names.literal_assign.insert(m.start)
+                names.replaced.push(Use { name: if m.key.is_empty() { "*" } else { m.key.clone() }, owner: m.owner.clone(), line: m.line, start: m.start, end: -1 })
+            }
+            "literal_write" => {
+                let key = "${m.start} ${m.key}"
+                names.last_write.insert(key.clone(), std.num.max(m.part_end, names.last_write.lookup(key) ?? 0))
+            }
             // A field hides the method it would inherit. Those that hold a function are methods too.
             "own" => names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
             "extends" => names.parents.insert(m.end, m.origin.clone())
@@ -412,7 +446,7 @@ priv fn Names.replace(mut names: Names, m: NameMatch) {
         if m.voided { return }
         if m.origin is .Some(o) && o.source.is_empty() && o.path.is_empty() { let _ = names.not_uses.insert(o.at) }
         names.exports.push(Export {
-            name: if whole { "=" } else { m.name.clone() }, local: "", at: m.start, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false,
+            name: if whole { "=" } else { m.name.clone() }, local: "", at: m.start, commonjs: true, statement_start: m.start, detachable: m.module.is_empty() && !whole, in_object: false,
             origin: m.origin.clone(), unknown: m.origin is .None, statement_end: m.end, end: if m.origin is .None { m.end } else { -1 }, source: "",
         })
     } else if m.module.is_empty() {
@@ -432,12 +466,12 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
         "assign_function" | "assign_class" => {
             let whole = m.module.is_empty() && m.owner == "module" && m.wanted == "exports"
             if !whole && !from_module && !(m.module.is_empty() && m.owner == "exports") { return }
-            Export { name: if whole { "=" } else { wanted.clone() }, local: "", at: -1, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: m.end, source: "", of_class: m.kind == "assign_class" }
+            Export { name: if whole { "=" } else { wanted.clone() }, local: "", at: -1, commonjs: true, statement_start: m.start, detachable: m.module.is_empty() && !whole, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: m.end, source: "", of_class: m.kind == "assign_class" }
         }
         "export_key" | "export_function" => {
             // A call that isn't `require` says nothing about the value.
             if !from_module || (m.name.is_empty() && m.part_end < 0 && m.origin is .None) { return }
-            Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: true, detachable: false, in_object: true, origin: m.origin.clone(), unknown: false, statement_end: m.end, end: m.part_end, source: "" }
+            Export { name: wanted.clone(), local: m.name.clone(), at: m.name_start, commonjs: true, statement_start: m.start, detachable: false, in_object: true, origin: m.origin.clone(), unknown: false, statement_end: m.end, end: m.part_end, source: "" }
         }
         _ => return
     }
@@ -455,7 +489,18 @@ pub fn Names.finish(mut names: Names) {
     for e in names.exports { if !e.unknown && !e.in_object { let _ = known.insert(e.statement_end) } }
     for m in names.members { let _ = known.insert(m.end) }
     names.exports.retain() { e => !e.unknown || !known.contains(e.end) }
-    names.replaced.retain() { r => !known.contains(r.end) }
+    let precise = names.literal_assign
+    names.replaced.retain() { r => !known.contains(r.end) && !(r.name == "*" && r.end >= 0 && precise.contains(r.start)) }
+    // A later key or spread can overwrite a function. Earlier spreads cannot.
+    for member in names.members {
+        let spread = names.last_write.lookup("${member.at} ") ?? 0
+        let key = names.last_write.lookup("${member.at} ${member.name}") ?? 0
+        if std.num.max(spread, key) > member.end {
+            names.replaced.push(Use { name: member.name.clone(), owner: member.owner.clone(), line: 0, start: member.at, end: member.end })
+        }
+    }
+    names.last_write = Map.new<str, i64>()
+    names.literal_assign = Set.new<i64>()
     names.scopes.push(Scope { kind: .Function, start: -1, end: std.i64.MAX, parent: 0 })
     names.scopes.sort_by() { (a: Scope, b: Scope) -> std.Ordering =>
         if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) }
@@ -466,6 +511,32 @@ pub fn Names.finish(mut names: Names) {
         names.scopes[at].parent = open[open.len() - 1]
         open.push(at)
     }
+    for b in names.bindings {
+        if b.name is "module" | "exports" | "require" {
+            if names.binding_scope(b) is .Some(scope) { names.shadows_by_scope.push((b.name.clone(), scope)) }
+        }
+    }
+    if !names.shadows_by_scope.is_empty() {
+        let exports = names.exports.clone()
+        exports.retain() { e => !e.commonjs || !names.shadows(if e.detachable { "exports" } else { "module" }, e.statement_start) }
+        names.exports = move exports
+    }
+}
+
+pub fn Names.binding_scope(names: Names, b: Binding) -> Option<u64> {
+    let scope = names.scope_at(b.at)
+    if names.scopes[scope].kind == .Assigned { return .None }
+    if b.outside { scope = names.scopes[scope].parent }
+    // var belongs to the enclosing function.
+    if names.scopes[scope].kind == .Var { while names.scopes[scope].kind is .Var | .Block { scope = names.scopes[scope].parent } }
+    .Some(scope)
+}
+
+pub fn Names.shadows(names: Names, name: str, at: i64) -> bool {
+    for (local, scope) in names.shadows_by_scope {
+        if name == local && names.scopes[scope].start <= at && at < names.scopes[scope].end { return true }
+    }
+    false
 }
 
 /// The innermost scope around byte `at`.

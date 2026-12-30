@@ -4,7 +4,7 @@ namespace tourniquet
 /// an unresolved one has a single relation with no `target`.
 pub struct Relation {
     pub site: CallSite
-    /// `call`, or `reference` when a function, class or variable is used without calling it.
+    /// `call`, `reference`, or `construct` for the reverse edge to a constructor.
     pub kind: str
     /// `resolved`, `ambiguous` or `unresolved`.
     pub status: str
@@ -187,11 +187,7 @@ pub fn Module.new(file: IndexedFile) -> Module {
         let b = names.bindings[at]
         let number = m.names.lookup(b.name) ?? m.names.len()
         m.names.insert(b.name.clone(), number)
-        let scope = names.scope_at(b.at)
-        if names.scopes[scope].kind == .Assigned { continue }
-        if b.outside { scope = names.scopes[scope].parent }
-        // `var` and what it destructures belong to the whole function.
-        if names.scopes[scope].kind == .Var { while names.scopes[scope].kind is .Var | .Block { scope = names.scopes[scope].parent } }
+        let .Some(scope) = names.binding_scope(b) else { continue }
         append<u64>(mut m.bindings, name_key(scope, number), at)
     }
     for a in names.assigned { m.reassign(names, a.name, a.start) }
@@ -328,7 +324,26 @@ pub fn Linker.relations(l: Linker, file: u64) -> Vec<Relation> {
     let called: Set<i64> = Set.new<i64>()
     for site in facts.calls {
         let _ = called.insert(site.callee_end)
+        let first = out.len()
         relate(mut out, site, "call", l.called(file, site))
+        // Keep the class as the callee. A separate reverse edge records the constructor
+        // invoked by new or super, including delegation through implicit constructors.
+        if site.construct || (site.receiver.is_empty() && site.callee == "super") {
+            let seen = Set.new<str>()
+            for at in first..out.len() {
+                if out[at].kind != "call" || out[at].target.is_empty() { continue }
+                let ctor = l.member(out[at].target, "constructor", true, "member")
+                let ids = ctor.symbols()
+                for id in ids {
+                    if !seen.insert(id.clone()) { continue }
+                    let edge = out[at].clone()
+                    edge.kind = "construct"
+                    edge.target = id.clone()
+                    if ctor.unsure || ids.len() > 1 { edge.status = "ambiguous"; edge.method = "reassigned" }
+                    out.push(move edge)
+                }
+            }
+        }
     }
     let uses: Vec<CallSite> = []
     for u in facts.names.uses {
@@ -426,7 +441,7 @@ priv fn Linker.member(l: Linker, owner: str, name: str, instance: bool, method: 
     let seen: Set<str> = Set.new<str>()
     while seen.insert(at.clone()) {
         let key = member_key(at, name, instance)
-        let replaced = l.replaced.contains(key)
+        let replaced = l.replaced.contains(key) || l.replaced.contains(member_key(at, "*", instance))
         if l.members.lookup(key) is .Some(ids) {
             let out = Meanings.of(ids, if at == owner || method.starts_with("inherited:") { method.clone() } else { "inherited:$method" })
             out.unsure = replaced
@@ -451,7 +466,7 @@ priv fn Linker.own_member(l: Linker, owner: str, name: str, instance: bool) -> M
         let key = member_key(below[next], name, instance)
         let overrides = l.members.lookup(key) ?? []
         if !overrides.is_empty() { out.add(Meanings.of(overrides, "this")) }
-        if !overrides.is_empty() || l.replaced.contains(key) { out.unsure = true }
+        if !overrides.is_empty() || l.replaced.contains(key) || l.replaced.contains(member_key(below[next], "*", instance)) { out.unsure = true }
         for child in l.children.lookup(below[next]) ?? [] { if !below.contains(child) { below.push(child.clone()) } }
         next = next + 1
     }
@@ -467,6 +482,7 @@ priv fn Linker.super_class(l: Linker, file: u64, at: i64) -> Option<(str, bool)>
 
 /// The value read from `origin`.
 priv fn Linker.follow(l: Linker, file: u64, origin: Origin, mut trail: Trail) -> Meanings {
+    if origin.required && l.files[file].facts.names.shadows("require", origin.at) { return Meanings.none("local_value") }
     let imported = !origin.source.is_empty()
     if imported && origin.path.len() < 2 {
         let out = l.imported(file, origin.source, origin.required, if origin.path.is_empty() { "*" } else { origin.path[0] }, mut trail)

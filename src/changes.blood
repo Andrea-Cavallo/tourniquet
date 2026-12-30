@@ -479,7 +479,7 @@ pub fn WorkingTree.previous_uses(w: WorkingTree, root: str) -> Map<str, Vec<Call
         }
         for u in then.relations(at) {
             if u.target.is_empty() || uses.contains(use_key(u, w.id_now(u.site.caller), w.id_now(u.target))) { continue }
-            w.keep_use(mut out, u.target, past_use(path, u.site.caller, u.site.line, if u.kind == "call" { "called" } else { "used" }, u.status))
+            w.keep_use(mut out, u.target, past_use(path, u.site.caller, u.site.line, if u.kind is "call" | "construct" { "called" } else { "used" }, u.status))
         }
     }
     out

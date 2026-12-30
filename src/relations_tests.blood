@@ -638,3 +638,71 @@ test "unproven uses come a few at a time, after every proven one" {
         assert find_callers(root, "a.js#find", false, page)?.calls.len() == 30
     }
 }
+
+test "CommonJS names respect local bindings" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "lib.js", "module.exports = class Real { static exec() {} }")?
+        put(root, "shadow.js", "function init(module, exports) { module.exports = class Wrong { static run() {} }; exports.go = function() {} }")?
+        put(root, "use.js", r#"const Real = require('./lib')
+function good() { Real.exec() }
+function fake(require) { const Fake = require('./lib'); Fake.exec(); require('./lib').exec() }
+const X = require('./shadow')
+function wrong() { X.run(); X.go() }
+"#)?
+        put(root, "only.js", "function local(require) { return require('./lib') }")?
+        let _ = index_repository(root)?
+        assert incoming(root, "Real.exec")? == ["use.js#good:2 call resolved"]
+        assert incoming(root, "lib.js")? == ["use.js:1 import resolved"]
+        assert incoming(root, "Wrong.run")?.is_empty()
+        assert !find_callees(root, "wrong", ALL)?.calls.any({ c => c.status == "resolved" })
+        assert find_callees(root, "fake", ALL)?.calls.any({ c => c.expression == "require" && c.status == "unresolved" })
+    }
+}
+
+test "later writes invalidate object methods" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", r#"function swap() {}
+const a = { start() {} }; a['start'] = swap
+const b = { start() {}, keep() {} }; Object.assign(b, { start: swap })
+const c = { start() {}, ...overrides }
+const d = { start() {}, start: swap }
+const e = { ...overrides, start() {} }
+function use() { a.start(); b.start(); c.start(); d.start(); e.start(); b.keep() }
+"#)?
+        let _ = index_repository(root)?
+        for name in ["a", "b", "c", "d"] {
+            assert incoming(root, "a.js#$name.start")? == ["a.js#use:7 call ambiguous"]
+        }
+        assert incoming(root, "a.js#b.keep")? == ["a.js#use:7 call resolved"]
+        assert incoming(root, "a.js#e.start")? == ["a.js#use:7 call resolved"]
+    }
+}
+
+test "constructor edges follow implicit super across modules and stop at explicit constructors" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "export class Box { constructor() {} constructorFactory() {} }\nfunction BoxFactory() {}\nfunction build() { BoxFactory() }")?
+        put(root, "b.js", r#"import { Box } from './a'
+class Mid extends Box {}
+class Leaf extends Mid {}
+class Explicit extends Mid { constructor() { super() } }
+function make() { new Leaf() }
+function other() { new Explicit() }
+"#)?
+        let _ = index_repository(root)?
+        assert incoming(root, "Box.constructorFactory")?.is_empty()
+        assert find_impact(root, "Box.constructorFactory", 5, ALL)?.affected.is_empty()
+        assert incoming(root, "Box.constructor")? == ["b.js#Explicit.constructor:4 call resolved", "b.js#make:5 call resolved"]
+        assert incoming(root, "Explicit.constructor")? == ["b.js#other:6 call resolved"]
+        assert find_impact(root, "Box.constructor", 5, ALL)?.affected.any({ a => a.id == "b.js#make" })
+        assert calls_of(root, "make")? == ["Leaf resolved b.js#Leaf"]
+    }
+}
