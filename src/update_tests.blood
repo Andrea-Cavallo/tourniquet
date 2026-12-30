@@ -4,6 +4,10 @@ namespace tourniquet
 priv fn contents(root: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(index_path(root))?
     defer bsqlite.Database.close(move db)
+    contents_of(mut db)?
+}
+
+priv fn contents_of(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<str> = []
     for query in [
         "SELECT * FROM files ORDER BY path", "SELECT * FROM symbols ORDER BY path, start_byte, id",
@@ -30,7 +34,7 @@ priv fn contents(root: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Err
 priv fn who(page: CallPage) -> Vec<str> { [c.caller.clone() for c in page.calls] }
 
 /// Updates the index, and fails unless it then equals one built from nothing.
-priv fn update_like_new(root: str, mut indexer: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure, bsqlite.Error, std.sys.IoError } {
+priv fn update_like_new(root: str, mut indexer: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure, bsqlite.Error, std.sys.IoError } {
     let report = indexer.update()?
     let updated = contents(root)?
     std.sys.Fs.rename(index_path(root), "${index_path(root)}.updated")?
@@ -43,7 +47,7 @@ priv fn update_like_new(root: str, mut indexer: Indexer) -> IndexReport needs { 
 }
 
 test "an updated index equals a rebuilt one, whatever changed" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -110,7 +114,7 @@ test "an updated index equals a rebuilt one, whatever changed" {
 }
 
 test "a second process updates what the first one left" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -129,7 +133,7 @@ test "a second process updates what the first one left" {
 }
 
 test "callers and impact say when files changed, even if they found something" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -144,7 +148,7 @@ test "callers and impact say when files changed, even if they found something" {
 }
 
 test "only an index this process checked is opened without checking it again" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -156,5 +160,101 @@ test "only an index this process checked is opened without checking it again" {
         put(root, "a.js", "function other() {}\n")?
         let _ = index_repository(root)?
         assert indexer.access() == .Write
+    }
+}
+
+test "whoever is reading neither stops an update nor sees half of it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function before() {}\n")?
+        let indexer = Indexer.new(root)
+        let _ = indexer.update()?
+        let reader = bsqlite.Database.open(index_path(root))?
+        defer bsqlite.Database.close(move reader)
+        let _ = reader.exec("BEGIN")?
+        assert text_cell(reader.query("SELECT name FROM symbols")?, 0, 0)? == "before"
+
+        // Twice: the second update replaces an index that is itself a replacement.
+        for name in ["middle", "after"] {
+            put(root, "a.js", "function $name() {}\n")?
+            assert indexer.update()?.updated == 1
+            assert lookup_symbol(root, name, .None, ALL)?.total == 1
+        }
+        assert text_cell(reader.query("SELECT name FROM symbols")?, 0, 0)? == "before"
+    }
+}
+
+test "what an interrupted update left behind is ignored and replaced" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\n")?
+        let indexer = Indexer.new(root)
+        let _ = indexer.update()?
+        put(root, "$INDEX_DIR/index.db.new", "half written")?
+        put(root, "$INDEX_DIR/index.db.new-journal", "half written")?
+        assert lookup_symbol(root, "a", .None, ALL)?.total == 1
+        put(root, "a.js", "function b() {}\n")?
+        assert update_like_new(root, mut indexer)?.updated == 1
+        assert !std.sys.Fs.exists(std.path.join(root, "$INDEX_DIR/index.db.new"))?
+    }
+}
+
+test "a reader starts again when the index is replaced under it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\n")?
+        let _ = index_repository(root)?
+        let tries: u64 = 0
+        let revision = with_index<i64>(root) { mut _db, meta => try {
+            tries = tries + 1
+            if tries == 1 { fail bsqlite.Error.Busy }
+            meta.revision
+        } }?
+        assert (tries, revision) == (2, 1)
+    }
+}
+
+test "the index in memory equals a rebuilt one, whatever changed" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-memory")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "core.js", "export function area(w) { return w }\nexport class Shape { size() { return area(1) } }\n")?
+        put(root, "app.js", "import { area, Shape } from './core.js';\nimport { extra } from './extra.js';\nfunction run(x) { area(2); extra(); x.fresh(); return new Shape() }\n")?
+        put(root, "big.js", "//${"x".repeat(MAX_FILE_BYTES)}")?
+        // Enough files to be parsed on several threads.
+        for n in 0..20 { put(root, "many/f$n.js", "import { area } from '../core.js';\nexport function f$n() { area($n) }\n")? }
+        let indexer = Indexer.new(root)
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        indexer.refresh(mut db, .Some(7))?
+        assert read_open<i64>(mut db) { mut _db, meta => .Ok(meta.revision) }? == 7
+        // The file, its new text (none to remove it), and the revision then.
+        let steps: Vec<(str, str, i64)> = [
+            ("none", "", 7),
+            ("core.js", "// moved\nexport function area(w, h) { return w * h }\nexport class Shape { size() { return area(1) } }\n", 8),
+            ("extra.js", "export function extra() {}\n", 9),
+            ("core.js", "export function surface(w) { return w }\nexport class Shape { size() { return surface(1) } fresh() {} }\n", 10),
+            ("app.js", "import { surface } from './core.js';\nsurface(1;\n", 11),
+            ("extra.js", "", 12),
+            ("big.js", "export function small() {}\n", 13),
+            ("notes.md", "x", 14),
+            // Only what says where an import leads.
+            ("alias.js", "import { small } from '@/big.js';\nsmall();\n", 15),
+            ("jsconfig.json", r#"{"compilerOptions":{"paths":{"@/*":["./*"]}}}"#, 16),
+        ]
+        for (path, body, revision) in steps {
+            if path != "none" { if body.is_empty() { std.sys.Fs.remove(std.path.join(root, path))? } else { put(root, path, body)? } }
+            indexer.refresh(mut db, .None)?
+            let _ = index_repository(root)?
+            assert contents_of(mut db)? == contents(root)?
+            assert read_open<i64>(mut db) { mut _db, meta => .Ok(meta.revision) }? == revision
+        }
     }
 }

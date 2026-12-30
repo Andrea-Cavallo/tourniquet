@@ -1,7 +1,7 @@
 namespace tourniquet
 
 test "the CLI prints text or JSON and keeps its exit codes" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -23,7 +23,7 @@ test "the CLI prints text or JSON and keeps its exit codes" {
 }
 
 test "text answers warn about incomplete files even when something was found" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -44,7 +44,7 @@ test "text answers warn about incomplete files even when something was found" {
 }
 
 test "the CLI explains callers, callees and impact" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -64,7 +64,7 @@ test "the CLI explains callers, callees and impact" {
             assert callees.contains("  a.js:2  call x.area  [unresolved: unknown_receiver]\n")
             assert run(root, ["impact", "area", "--depth", "2"])? == 0
             let impact = std.sys.Stdio.Capture.stdout_text()?
-            assert impact.contains("depth 1  a.js#use:2 calls a.js#area\ntest a.test.js: named after a.js\n1 of 1")
+            assert impact.contains("depth 1  a.js#use:2 calls a.js#area\n1 of 1")
             assert run(root, ["impact", "area", "--json"])? == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains("\"certain\":true")
             assert run(root, ["callers", "nope"])? == 1
@@ -76,7 +76,7 @@ test "the CLI explains callers, callees and impact" {
 }
 
 test "globs narrow answers" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -109,7 +109,7 @@ test "globs narrow answers" {
 }
 
 test "long bodies are cut, and the cut is declared" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -128,7 +128,7 @@ test "long bodies are cut, and the cut is declared" {
 }
 
 test "map reports coverage warnings and symbol --body separates blocks" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-render")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -163,7 +163,7 @@ test "map reports coverage warnings and symbol --body separates blocks" {
 }
 
 test "map caps symbols per file by default and honors --max-symbols" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-map-cap")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()

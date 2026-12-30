@@ -9,9 +9,44 @@ priv const RECONCILE_MS: u64 = 60000
 /// After an update failed, for instance because the index was busy.
 priv const RETRY_MS: u64 = 2000
 
+/// Lets a file that is written in steps settle before it is read ahead.
+priv const SETTLE_MS: u64 = 10
+
+/// How long `read_ahead` can take to notice that it was cancelled.
+priv const CANCEL_MS: u64 = 100
+
+/// Reads each JavaScript file as soon as it changes, and drops what it read, until cancelled. The
+/// first read of a new file can wait 10-30 ms for the system's virus scanner: this way it is not a
+/// question that waits. No answer depends on it.
+pub fn read_ahead(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let config = watch.Config.new()
+    config.coalesce_ms = SETTLE_MS
+    config.ignore = [".git", INDEX_DIR.clone()]
+    config.gitignore = true
+    let watcher = watch.Watch.open(move config)?
+    defer watch.Watch.close(move watcher)
+    if watcher.attach(root) is .None { return }
+    while !std.tasks.scope_cancelled() {
+        let events: Vec<watch.Event> = []
+        let _ = watcher.next_batch(mut events, CANCEL_MS)?
+        // A file that is gone or locked by now is left to whoever needs it.
+        for e in events { if is_javascript(e.path) { let _ = read_small(e.path) } }
+    }
+}
+
+/// Whether the file was worth reading and could be read.
+priv fn read_small(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.len > MAX_FILE_BYTES { return false }
+        !std.sys.Fs.read(path)?.is_empty()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Keeps the index of `root` up to date until the process is stopped. That can happen at any point:
 /// every update is one transaction, and starting again begins with a full comparison.
-pub fn watch_repository(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+pub fn watch_repository(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
     // Watching starts first, so nothing that changes during the first update is missed.
     let watcher = open_watcher(root)?
     defer watch.Watch.close(move watcher)

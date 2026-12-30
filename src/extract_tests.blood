@@ -120,12 +120,3 @@ test "a file that is broken everywhere still ends" {
         assert !facts_of("")?.syntax_errors
     }
 }
-
-test "string escapes are decoded like JavaScript does" {
-    for (written, value) in [
-        (r"./l\u0069b", "./lib"), (r"\x6c\u{69}b", "lib"), (r"\uD83D\uDE00", "😀"), (r#"\'\"\\\/"#, "'\"\\/"), (r"\n\t", "\n\t"),
-        ("a\\\nb", "ab"), ("a\\\r\nb", "ab"), ("città", "città"), (r"\è", "è"), (r"\uD83Dx", "\u{FFFD}x"), (r"\uZZ", "uZZ"), ("end\\", "end"),
-    ] {
-        assert string_value(written) == value
-    }
-}

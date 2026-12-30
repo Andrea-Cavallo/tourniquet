@@ -95,7 +95,7 @@ priv fn map_text(page: MapPage) -> str {
         if f.more_symbols > 0 { out.push("  ... ${f.more_symbols} more\n") }
     }
     out.push(footer(page.next_offset, page.files.len(), page.total, page.revision))
-    out.push(coverage(page.incomplete_files, page.unsupported_files, .None))
+    out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
     out
 }
 

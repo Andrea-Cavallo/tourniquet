@@ -1,16 +1,16 @@
 namespace tourniquet
 
 /// `caller -> target (relation status method)` for every relation of `target`'s file or symbol.
-priv fn outgoing(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+priv fn outgoing(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     ["${c.expression}:${c.line} ${c.relation} ${c.status} ${c.method} ${std.text.join(c.targets, "+")}" for c in find_callees(root, from, ALL)?.calls]
 }
 
-priv fn incoming(root: str, to: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+priv fn incoming(root: str, to: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     ["${c.caller}:${c.line} ${c.relation} ${c.status}" for c in find_callers(root, to, false, ALL)?.calls]
 }
 
 test "calls in one file resolve by scope, not by name" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -44,7 +44,7 @@ const recursive = function again() { again(); };
 }
 
 test "calls follow ES module imports and re-exports" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -80,7 +80,7 @@ function h() { use(ns.one); return one; }
 }
 
 test "calls follow CommonJS modules" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -100,13 +100,13 @@ function f() { keys.a(); keys.c(); keys.d(); a(); buzz(); props.a(); props.b(); 
         let _ = index_repository(root)?
         assert [std.text.join(c.targets, "+") for c in find_callees(root, "use.js#f", ALL)?.calls] == [
             "keys.js#a", "keys.js#c", "keys.js#d", "keys.js#a", "keys.js#b", "props.js#a", "props.js#b", "props.js#b",
-            "whole.js#Tool", "whole.js#Tool", "whole.js#Tool.make", "anon.js#exports", "whole.js#Tool",
+            "use.js#make", "whole.js#Tool", "whole.js#Tool", "whole.js#Tool.make", "anon.js#exports", "whole.js#Tool",
         ]
     }
 }
 
 test "method calls resolve only when the receiver is known" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -122,12 +122,12 @@ function f(x) { x.go(); A.make(); tools.go(); tools.stop(); tools.hidden(); new 
 "#)?
         let _ = index_repository(root)?
         assert outgoing(root, "a.js#A.run")? == [
-            "this.go:2 call resolved this a.js#A.go", "[1].map:2 call unresolved unknown_receiver ", "this.go:2 call resolved this a.js#A.go",
+            "this.go:2 call ambiguous several_definitions a.js#A.go+a.js#B.go", "[1].map:2 call unresolved unknown_receiver ", "this.go:2 call ambiguous several_definitions a.js#A.go+a.js#B.go",
             "[1].map:2 call unresolved unknown_receiver ", "this.go:2 call unresolved unknown_receiver ",
             "this.make:2 call unresolved unknown_member ", "this.lost:2 call unresolved unknown_member ",
         ]
         assert outgoing(root, "a.js#A.make")? == ["this.make:4 call resolved this a.js#A.make"]
-        assert outgoing(root, "a.js#A.field")? == ["this.go:5 call resolved this a.js#A.go"]
+        assert outgoing(root, "a.js#A.field")? == ["this.go:5 call ambiguous several_definitions a.js#A.go+a.js#B.go"]
         assert outgoing(root, "a.js#f")? == [
             "x.go:9 call unresolved unknown_receiver ", "A:9 reference resolved scope a.js#A", "A.make:9 call resolved member a.js#A.make",
             "tools:9 reference resolved scope a.js#tools", "tools.go:9 call resolved member a.js#tools.go",
@@ -136,17 +136,17 @@ function f(x) { x.go(); A.make(); tools.go(); tools.stop(); tools.hidden(); new 
             "A:9 call resolved scope a.js#A", "new A().go:9 call unresolved unknown_receiver ", "console.log:9 call unresolved global ",
         ]
         // What could still reach a method is counted, and listed on request: `x.go()`, `new A().go()`,
-        // the callback's `this.go()`, and `this.go()` in A, which B overrides.
-        let certain = find_callers(root, "a.js#B.go", false, ALL)?
-        assert certain.total == 0
-        assert certain.possible == .Some(6)
+        // and the callback's `this.go()`. `this.go()` in A may run the override in B.
+        let known = find_callers(root, "a.js#B.go", false, ALL)?
+        assert known.total == 3
+        assert known.possible == .Some(3)
         assert find_callers(root, "a.js#B.go", true, ALL)?.calls.len() == 6
         assert find_callers(root, "a.js#A.go", false, ALL)?.possible == .Some(3)
     }
 }
 
 test "several definitions and reassigned names are ambiguous" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -168,7 +168,7 @@ function use() { f(); g(); }
 }
 
 test "impact follows callers and importers, with the path to each and an end to cycles" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -183,7 +183,7 @@ test "impact follows callers and importers, with the path to each and an end to 
         assert [r.depth for r in all.affected] == [1, 2, 3, 3]
         assert all.affected[2].path == "src/app.js:2 calls src/api.js#api:2 calls src/core.js#mid:2 calls src/core.js#core"
         assert ["${t.path}: ${t.reason}" for t in all.tests] == [
-            "src/core.test.js: named after src/core.js", "test/api.js: test/api.js:2 calls src/api.js#api",
+            "test/api.js: test/api.js:2 calls src/api.js#api",
         ]
         assert !all.deeper
         let near = find_impact(root, "src/core.js#core", 1, ALL)?
@@ -200,7 +200,7 @@ test "impact follows callers and importers, with the path to each and an end to 
 }
 
 test "relations say what they could not follow, and which symbol was meant" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -228,7 +228,7 @@ test "relations say what they could not follow, and which symbol was meant" {
 }
 
 test "names lost to syntax errors and nested scopes never resolve to the wrong place" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -241,7 +241,7 @@ test "names lost to syntax errors and nested scopes never resolve to the wrong p
 }
 
 test "minified code keeps its scopes apart" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -254,7 +254,7 @@ test "minified code keeps its scopes apart" {
 }
 
 test "functions assigned to a definition are its members" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -268,7 +268,7 @@ test "functions assigned to a definition are its members" {
 }
 
 test "package.json import aliases lead to files, and a package's own name is not external" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -292,7 +292,7 @@ test "package.json import aliases lead to files, and a package's own name is not
 }
 
 test "renamed imports and reassigned variables are not mistaken for something else" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -306,12 +306,12 @@ test "renamed imports and reassigned variables are not mistaken for something el
 }
 
 /// The outcome of every call in `from`, without references.
-priv fn calls_of(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+priv fn calls_of(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     ["${c.expression} ${c.status} ${std.text.join(c.targets, "+")}" for c in find_callees(root, from, ALL)?.calls if c.relation == "call"]
 }
 
 test "modules that re-export each other end quickly" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -329,7 +329,7 @@ test "modules that re-export each other end quickly" {
 }
 
 test "this means the right object in fields, static code and object literals" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -358,7 +358,7 @@ class B {
 }
 
 test "anything that may have been replaced is not certain" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -386,7 +386,7 @@ function loop(l) { for (var a of l) {} a(); }
 }
 
 test "replaced CommonJS exports are not certain" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -414,7 +414,7 @@ extended.more();
 }
 
 test "uses that can't be proven are counted, never dropped" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -427,10 +427,145 @@ test "uses that can't be proven are counted, never dropped" {
         let _ = index_repository(root)?
         assert calls_of(root, "lazy.js#f")? == ["foo resolved lib.js#foo", "m.foo resolved lib.js#foo"]
         let foo = find_callers(root, "lib.js#foo", true, ALL)?
-        assert foo.possible == .Some(3)
-        assert [c.path.clone() for c in foo.calls if c.status == "unresolved"] == ["alias.js", "taken.js", "value.js"]
+        assert foo.possible == .Some(2)
+        assert [c.path.clone() for c in foo.calls if c.status == "unresolved"] == ["alias.js", "value.js"]
+        assert incoming(root, "lib.js#foo")? == ["lazy.js#f:1 call resolved", "lazy.js#f:1 call resolved", "lib.js#A.constructor:2 call resolved", "taken.js:2 reference resolved", "taken.js:3 call resolved"]
         // `new A()` runs the constructor.
         assert incoming(root, "lib.js#A.constructor")? == ["make.js:2 call resolved"]
-        assert [a.id.clone() for a in find_impact(root, "lib.js#foo", 5, ALL)?.affected] == ["lazy.js#f", "lib.js#A.constructor", "make.js"]
+        assert [a.id.clone() for a in find_impact(root, "lib.js#foo", 5, ALL)?.affected] == ["lazy.js#f", "lib.js#A.constructor", "taken.js", "make.js"]
+    }
+}
+
+test "aliases and destructuring lead to what they hold" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "math.js", "export function calculate() {}\nexport function other() {}\nexport const quick = calculate;\nexport class Tool { static make() {} }\n")?
+        put(root, "index.js", "export * as math from './math.js';\n")?
+        put(root, "use.js", r#"import * as utils from './math.js';
+import * as lib from './index.js';
+const { calculate: compute } = utils;
+const { math: { calculate: deep, Tool: { make } } } = lib;
+const direct = utils.calculate, again = direct;
+const math = lib.math;
+const tools = { go() {} };
+const same = tools;
+const { go = other } = same;
+let late = utils.calculate;
+late = utils.other;
+const [first] = utils;
+const { ...rest } = utils;
+const { [first]: odd } = utils;
+const { calculate: { inner = () => { const { other: near } = utils; near(); } } } = utils;
+function a() { compute(); deep(); make(); }
+function b() { direct(); again(); math.calculate(); lib.math.other(); same.go(); utils.quick(); }
+function c() { go(); late(); first(); rest.calculate(); odd(); }
+function d(compute, { calculate: direct }) { compute(); direct(); { const again = utils.other; again(); } }
+function e() { const { calculate = other } = utils; const f = calculate; f(); on(direct); }
+function l() { var x = y; var y = x; x(); }
+"#)?
+        let _ = index_repository(root)?
+        assert calls_of(root, "use.js#a")? == ["compute resolved math.js#calculate", "deep resolved math.js#calculate", "make resolved math.js#Tool.make"]
+        assert calls_of(root, "use.js#b")? == [
+            "direct resolved math.js#calculate", "again resolved math.js#calculate", "math.calculate resolved math.js#calculate",
+            "lib.math.other resolved math.js#other", "same.go resolved use.js#tools.go", "utils.quick resolved math.js#calculate",
+        ]
+        assert calls_of(root, "use.js#c")? == [
+            "go ambiguous use.js#tools.go", "late ambiguous math.js#calculate", "first unresolved ", "rest.calculate unresolved ", "odd unresolved ",
+        ]
+        assert calls_of(root, "use.js#d")? == ["compute unresolved ", "direct unresolved ", "again resolved math.js#other"]
+        assert calls_of(root, "use.js#e")? == ["f ambiguous math.js#calculate", "on unresolved "]
+        assert calls_of(root, "use.js#l")? == ["x unresolved "]
+        // The call also uses the variable, whose own value is where the function is read.
+        assert outgoing(root, "use.js#b")?[0] == "direct:17 call resolved alias math.js#calculate"
+        assert outgoing(root, "use.js#b")?[1] == "direct:17 reference resolved scope use.js#direct"
+        assert incoming(root, "use.js#direct")? == ["use.js#again:5 reference resolved", "use.js#b:17 reference resolved", "use.js#e:20 reference resolved"]
+        assert incoming(root, "use.js#late")? == ["use.js:11 reference resolved", "use.js#c:18 reference resolved"]
+        assert incoming(root, "math.js#calculate")?.contains("use.js#direct:5 reference resolved")
+    }
+}
+
+test "CommonJS exports can come from elsewhere" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "lib.js", "function run() {}\nfunction stop() {}\nmodule.exports = { run, stop };\n")?
+        put(root, "same.js", "module.exports = require('./lib');\n")?
+        put(root, "fn.js", "module.exports = function () {};\n")?
+        put(root, "fn2.js", "module.exports = require('./fn');\n")?
+        put(root, "some.js", "const lib = require('./lib');\nexports.go = lib.run;\nexports.lib = lib;\nexports.maybe = lib.run;\nexports.maybe = pick();\nexports.first = require('./lib').stop;\n")?
+        put(root, "table.js", "const lib = require('./lib');\nmodule.exports = { go: lib.run, fn: require('./fn'), odd: pick(lib.run) };\n")?
+        put(root, "loop1.js", "exports.x = require('./loop2').x;\n")?
+        put(root, "loop2.js", "exports.x = require('./loop1').x;\n")?
+        put(root, "use.js", r#"const some = require('./some'), table = require('./table');
+const { go: run, lib: { stop } } = some;
+require('./same').run(); require('./fn2')(); some.go(); some.lib.stop(); some.maybe(); some.first();
+table.go(); table.fn(); table.odd(); run(); stop(); require('./loop1').x();
+"#)?
+        put(root, "stub.js", "require('./fn').extra = 1;\nconst fake = require('./fake');\nfake.made = other;\nfake.made(); fake.kept();\n")?
+        put(root, "fake.js", "exports.made = () => 1;\nexports.kept = () => 2;\n")?
+        let _ = index_repository(root)?
+        assert calls_of(root, "use.js")? == [
+            "require('./same').run resolved lib.js#run", "require('./fn2') unresolved ", "some.go resolved lib.js#run", "some.lib.stop resolved lib.js#stop",
+            "some.maybe ambiguous lib.js#run", "some.first resolved lib.js#stop",
+            "table.go resolved lib.js#run", "table.fn resolved fn.js#exports", "table.odd unresolved ", "run resolved lib.js#run",
+            "stop resolved lib.js#stop", "require('./loop1').x unresolved ",
+        ]
+        assert calls_of(root, "stub.js")? == ["fake.made ambiguous fake.js#made", "fake.kept resolved fake.js#kept"]
+    }
+}
+
+test "inherited methods and super lead to the class that defines them" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "base.js", r#"export class Base {
+  constructor() {}
+  run() {}
+  open() { this.run(); this.hook(); this.#own(); }
+  hidden() {}
+  taken() {}
+  #own() {}
+  static make() {}
+}
+"#)?
+        put(root, "mid.js", "import { Base } from './base.js';\nexport class Mid extends Base { hidden = pick(); #own() {} }\n")?
+        put(root, "leaf.js", r#"import * as all from './mid.js';
+class Leaf extends all.Mid {
+  constructor() { super(); this.taken = 1; }
+  a() { super.run(); this.open(); super.hidden(); this.hidden(); this.taken(); super.gone(); }
+  hook() { const { open } = this; open(); }
+  static b() { super.make(); this.make(); }
+}
+class Odd extends mixin(all.Mid) { a() { this.run(); super.run(); } }
+class Loop extends Loop2 { a() { this.b(); } }
+class Loop2 extends Loop { }
+let Base = class Mid extends all.Mid { c() { this.run(); new Mid(); } };
+const o = { run() { super.run(); } };
+function f() { Leaf.make(); }
+function Mid() {}
+const pick = z ? function one() {} : function pick() { pick(); };
+pick();
+"#)?
+        let _ = index_repository(root)?
+        assert calls_of(root, "base.js#Base.open")? == ["this.run resolved base.js#Base.run", "this.hook ambiguous leaf.js#Leaf.hook", "this.#own resolved base.js#Base.#own"]
+        assert outgoing(root, "leaf.js#Leaf.a")? == [
+            "super.run:4 call resolved inherited:super base.js#Base.run", "this.open:4 call resolved inherited:this base.js#Base.open",
+            "super.hidden:4 call unresolved unknown_member ", "this.hidden:4 call unresolved unknown_member ",
+            "this.taken:4 call unresolved unknown_member ", "super.gone:4 call unresolved unknown_member ",
+        ]
+        assert calls_of(root, "leaf.js#Leaf.constructor")? == ["super resolved mid.js#Mid"]
+        assert calls_of(root, "leaf.js#Leaf.hook")? == ["open resolved base.js#Base.open"]
+        assert calls_of(root, "leaf.js#Leaf.b")? == ["super.make resolved base.js#Base.make", "this.make resolved base.js#Base.make"]
+        assert calls_of(root, "leaf.js#Odd.a")? == ["this.run unresolved ", "super.run unresolved "]
+        assert calls_of(root, "leaf.js#Loop.a")? == ["this.b unresolved "]
+        assert calls_of(root, "leaf.js#Base.c")? == ["this.run resolved base.js#Base.run", "Mid resolved leaf.js#Base"]
+        assert calls_of(root, "leaf.js#o.run")? == ["super.run unresolved "]
+        assert outgoing(root, "leaf.js#f")?[1] == "Leaf.make:13 call resolved inherited:member base.js#Base.make"
+        assert calls_of(root, "leaf.js")? == ["pick resolved leaf.js#pick"]
+        assert calls_of(root, "leaf.js#pick.pick")? == ["pick resolved leaf.js#pick.pick"]
     }
 }

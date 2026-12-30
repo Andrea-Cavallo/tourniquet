@@ -361,7 +361,7 @@ priv fn Side.touched(s: Side, lines: [i64]) -> Touched {
     for at in 0..facts.names.bindings.len() {
         let b = facts.names.bindings[at]
         append<i64>(mut on_line, line_at(starts.view_of(), b.at), at)
-        if !b.source.is_empty() { append<str>(mut from_source, b.source, at) }
+        if b.origin is .Some(o) && !o.source.is_empty() { append<str>(mut from_source, o.source, at) }
     }
     let imports = Map.new<i64, Vec<u64>>()
     for at in 0..facts.imports.len() { if facts.imports[at].kind != "export" { append<i64>(mut imports, facts.imports[at].line, at) } }
@@ -389,7 +389,7 @@ priv fn touch_top_level(names: Names, changed: Vec<u64>, shown: str, mut out: To
     let imports_only = false
     for at in changed {
         let _ = out.names.insert(names.bindings[at].name.clone())
-        if !names.bindings[at].source.is_empty() { imports_only = true }
+        if names.bindings[at].origin is .Some(o) && !o.source.is_empty() { imports_only = true }
     }
     // The first line of an import that goes on below.
     if !imports_only && !(shown.starts_with("import") && shown.ends_with("{")) { out.top_level = true }
@@ -426,13 +426,14 @@ priv fn Side.users(s: Side, root: str, before: Set<str>, after: Set<str>) -> Set
     let out: Set<str> = Set.new<str>()
     if before.is_empty() && after.is_empty() { return out }
     let names = s.file.facts.names
-    let known = KnownFiles.new([s.file.clone()])
-    let module = Module.new(root, s.file, mut known)
+    let known = KnownFiles.new(root, [s.file.clone()], [])
+    let module = Module.new(s.file)
+    module.imports = import_targets(root, s.file, mut known)
     let uses: Vec<CallSite> = []
     let declared: Set<i64> = Set.new<i64>()
     for b in names.bindings { let _ = declared.insert(b.at) }
     for u in names.uses {
-        let name = if u.owner.is_empty() { u.name } else { u.owner }
+        let name = u.base()
         if !before.contains(name) && !after.contains(name) { continue }
         if u.owner.is_empty() && declared.contains(u.start) { continue }
         let scope: Option<u64> = match module.names.lookup(name) {
@@ -453,27 +454,27 @@ priv fn Side.users(s: Side, root: str, before: Set<str>, after: Set<str>) -> Set
 /// moved or no longer exported. Nothing in the index can tell, as those uses are lost there. Both
 /// versions of the repository are resolved in full, because exports pass through other files.
 /// ponytail: parses every file, about 0.5 s for 381 of them; hand over what the MCP server and
-/// `watch` have already parsed if that hurts. `package.json` is read as it is now.
+/// `watch` have already parsed if that hurts. `package.json` and the like are read as they are now.
 pub fn WorkingTree.previous_uses(w: WorkingTree, root: str) -> Map<str, Vec<Call>> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
     let out = Map.new<str, Vec<Call>>()
     if w.before.is_empty() { return out }
     let extractor = try { Extractor.new()? } catch { BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" } }
-    let reader = Indexer.new(root)
-    let same = [reader.read_file(path, .None, mut extractor) for path in discover(root).paths if !w.now.contains(path)]
-    let now = whole_graph(root, same.clone(), w.after)
-    let then = whole_graph(root, move same, w.before)
+    let found = discover(root)
+    let same = [read_file(root, path, mut extractor) for path in found.paths if !w.now.contains(path)]
+    let now = whole_graph(root, same.clone(), w.after, found.configs)
+    let then = whole_graph(root, move same, w.before, found.configs)
     let uses: Set<str> = Set.new<str>()
     let imports = Map.new<str, str>()
     for at in 0..now.files.len() {
-        for i in now.files[at].facts.imports { imports.insert("${now.files[at].path}\n${i.source}", now.import_target(at, i.source).target.clone()) }
+        for i in now.files[at].facts.imports { imports.insert("${now.files[at].path}\n${i.kind}\n${i.source}", now.import_target(at, i.source, i.kind == "require").target.clone()) }
         for u in now.relations(at) { let _ = uses.insert(use_key(u, u.site.caller, u.target)) }
     }
     for at in 0..then.files.len() {
         let path = then.files[at].path.clone()
         for i in then.files[at].facts.imports {
-            let to = then.import_target(at, i.source)
+            let to = then.import_target(at, i.source, i.kind == "require")
             // An import that is gone altogether is a change of the file itself.
-            let .Some(leads) = imports.lookup("${w.path_now(path)}\n${i.source}") else { continue }
+            let .Some(leads) = imports.lookup("${w.path_now(path)}\n${i.kind}\n${i.source}") else { continue }
             if !to.target.is_empty() && leads != w.path_now(to.target) { w.keep_use(mut out, to.target, past_use(path, path, i.line, "imported", to.status)) }
         }
         for u in then.relations(at) {
@@ -484,10 +485,10 @@ pub fn WorkingTree.previous_uses(w: WorkingTree, root: str) -> Map<str, Vec<Call
     out
 }
 
-priv fn whole_graph(root: str, move same: Vec<IndexedFile>, changed: Vec<IndexedFile>) -> Linker needs { std.sys.Fs } {
+priv fn whole_graph(root: str, move same: Vec<IndexedFile>, changed: Vec<IndexedFile>, configs: Vec<str>) -> Linker needs { std.sys.Fs } {
     for f in changed { same.push(f.clone()) }
     same.sort_by() { (a: IndexedFile, b: IndexedFile) -> std.Ordering => a.path.cmp(b.path) }
-    Linker.new(root, move same)
+    Linker.new(root, move same, configs)
 }
 
 /// The same for one use in both versions, wherever its line moved.

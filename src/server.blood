@@ -28,20 +28,61 @@ priv struct CalleesArgs { target: str, limit: u64 = DEFAULT_LIMIT, offset: u64 =
 @std.Json(deny_unknown_fields)
 priv struct ImpactArgs { target: Option<str> = .None, diff: bool = false, depth: u64 = DEFAULT_DEPTH, glob: Vec<str> = [], limit: u64 = DEFAULT_LIMIT, offset: u64 = 0 }
 
+/// The index that answers come from. It stays in memory, where following an edit takes a fraction of
+/// what it does on disk; the disk gets it from the `index` tool and at the end.
+priv struct Live {
+    root: str
+    indexer: Indexer
+    loaded: bool
+}
+
 /// Serves MCP on stdio until the client closes stdin. Only protocol messages go to stdout.
-pub fn serve(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+pub fn serve(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, mcp.Error, mcp.stdio.Error } {
+    scope {
+        // Without it, only the first answer after an edit is slower.
+        let reader = fork { (try read_ahead(root)).is_ok() }
+        defer std.tasks.Task.cancel(move reader)
+        answer_calls(root)?
+    }
+}
+
+priv fn answer_calls(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, mcp.Error, mcp.stdio.Error } {
     let session = mcp.Session.new(mcp.Session.Config.new("tourniquet", VERSION.clone()), tool_catalog()?)?
     let runner = mcp.stdio.Runner.new()
-    let indexer = Indexer.new(root)
+    let live = Live { root: root.clone(), indexer: Indexer.new(root), loaded: false }
+    let db = open_in_memory()?
+    defer bsqlite.Database.close(move db)
     while runner.next(mut session)? is .Some(event) {
         match move event {
+            // Parsing everything now spares the first question.
+            .Initialized { .. } => if std.sys.Fs.exists(index_path(root)) ?? false {
+                if (try live.catch_up(mut db)) is .Err(Failure { message }) { std.sys.Stdio.eprintln("tourniquet: $message") }
+            }
             .CallTool(call) => {
-                let result = call_tool(root, mut indexer, call)?
+                let result = call_tool(mut live, mut db, call)?
                 let _ = session.reply_tool(call.id, move result)
             }
             _ => ()
         }
     }
+    if live.indexer.is_unsaved() {
+        if (try live.indexer.update()) is .Err(Failure { message }) { std.sys.Stdio.eprintln("tourniquet: $message") }
+    }
+}
+
+/// Makes the index in memory follow the files, taking it from nothing the first time.
+priv fn Live.catch_up(mut l: Live, mut db: bsqlite.Database) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    if l.loaded { return l.indexer.refresh(mut db, .None)? }
+    let (saved, outdated) = with_outdated<i64>(l.root) { mut _db, meta => .Ok(meta.revision) }?
+    l.indexer.refresh(mut db, .Some(if outdated > 0 { saved + 1 } else { saved }))?
+    l.loaded = true
+}
+
+/// Answers from the index in memory, once it follows the files.
+priv fn Live.ask<T>(mut l: Live, mut db: bsqlite.Database, body: |mut bsqlite.Database, Metadata| -> Result<Result<T, Failure>, bsqlite.Error> from {}) -> T needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    l.catch_up(mut db)?
+    let answer = read_open<Result<T, Failure>>(mut db, body)?
+    (move answer)?
 }
 
 priv fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
@@ -65,7 +106,7 @@ priv fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","properties":{"target":{"type":"string","description":"Symbol identifier (path#name), file path, or a name only one symbol has. Not with diff"},"diff":{"type":"boolean","description":"Instead of a target, start from everything changed since the last commit (HEAD): staged, unstaged and untracked, as the files are on disk"},"depth":{"type":"integer","minimum":1,"maximum":20,"description":"Steps to follow, 3 by default"},"glob":{"type":"array","items":{"type":"string"},"description":"Only files matching these globs, or not matching them after !"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Results per page, 20 by default"},"offset":{"type":"integer","minimum":0,"description":"Results to skip: pass the last answer's next_offset"}},"additionalProperties":false}"#,
     )?
     mcp.Catalog.new(tools: [
-        mcp.Tool.new("index", "Create or update the index of this repository. Run it first, and again when answers say their source changed.", move index_schema),
+        mcp.Tool.new("index", "Create or update the index of this repository. Run it first, later answers follow the changes on their own.", move index_schema),
         mcp.Tool.new("map", "List the repository's files with their imports and definitions.", move map_schema),
         mcp.Tool.new("symbol", "Find where a symbol is defined, optionally with its source.", move symbol_schema),
         mcp.Tool.new("search", "Find symbols by approximate name.", move search_schema),
@@ -75,36 +116,55 @@ priv fn tool_catalog() -> mcp.Catalog fails { mcp.Error } {
     ])?
 }
 
-priv fn call_tool(root: str, mut indexer: Indexer, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { mcp.Error } {
+priv fn call_tool(mut live: Live, mut db: bsqlite.Database, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { mcp.Error } {
+    let root = live.root.clone()
     try {
         match call.name {
             "index" => {
                 let _ = decode_args<IndexArgs>(call)?
-                mcp.Tool.Result.structured(indexer.update()?)?
+                let report = live.indexer.update()?
+                live.indexer.refresh(mut db, .Some(report.revision))?
+                live.loaded = true
+                mcp.Tool.Result.structured(report)?
             }
             "map" => {
                 let args = decode_args<MapArgs>(call)?
-                mcp.Tool.Result.structured(map_repository(root, Page { limit: args.limit, offset: args.offset, glob: args.glob }, args.max_symbols)?)?
+                let page = Page { limit: args.limit, offset: args.offset, glob: args.glob.clone() }
+                mcp.Tool.Result.structured(live.ask<MapPage>(mut db) { mut db, meta => try answer_map(mut db, meta, root, args.max_symbols, page) }?)?
             }
             "symbol" => {
                 let args = decode_args<SymbolArgs>(call)?
-                mcp.Tool.Result.structured(lookup_symbol(root, args.name, if args.body { .Some(args.max_lines) } else { .None }, Page { limit: args.limit, offset: args.offset, glob: args.glob })?)?
+                let lines: Option<u64> = if args.body { .Some(args.max_lines) } else { .None }
+                let page = Page { limit: args.limit, offset: args.offset, glob: args.glob.clone() }
+                mcp.Tool.Result.structured(live.ask<SymbolPage>(mut db) { mut db, meta => try answer_symbol(mut db, meta, root, args.name, lines, page) }?)?
             }
             "search" => {
                 let args = decode_args<SearchArgs>(call)?
-                mcp.Tool.Result.structured(search_symbols(root, args.query, Page { limit: args.limit, offset: args.offset, glob: args.glob })?)?
+                let page = Page { limit: args.limit, offset: args.offset, glob: args.glob.clone() }
+                mcp.Tool.Result.structured(live.ask<SymbolPage>(mut db) { mut db, meta => try answer_search(mut db, meta, root, args.query, page) }?)?
             }
             "callers" => {
                 let args = decode_args<CallersArgs>(call)?
-                mcp.Tool.Result.structured(find_callers(root, args.target, args.possible, Page { limit: args.limit, offset: args.offset, glob: args.glob })?)?
+                let page = Page { limit: args.limit, offset: args.offset, glob: args.glob.clone() }
+                mcp.Tool.Result.structured(live.ask<CallPage>(mut db) { mut db, meta => try answer_callers(mut db, meta, root, args.target, args.possible, page) }?)?
             }
             "callees" => {
                 let args = decode_args<CalleesArgs>(call)?
-                mcp.Tool.Result.structured(find_callees(root, args.target, Page { limit: args.limit, offset: args.offset })?)?
+                let page = Page { limit: args.limit, offset: args.offset }
+                mcp.Tool.Result.structured(live.ask<CallPage>(mut db) { mut db, meta => try answer_callees(mut db, meta, root, args.target, page) }?)?
             }
             "impact" => {
                 let args = decode_args<ImpactArgs>(call)?
-                mcp.Tool.Result.structured(answer_impact(root, args.target, args.diff, args.depth, Page { limit: args.limit, offset: args.offset, glob: args.glob })?)?
+                let page = Page { limit: args.limit, offset: args.offset, glob: args.glob.clone() }
+                let answer = match (args.target, args.diff) {
+                    (.Some(target), false) => live.ask<ImpactPage>(mut db) { mut db, meta => try answer_reach(mut db, meta, root, target, args.depth, page) }?
+                    (.None, true) => {
+                        let diff = read_diff(root, args.depth, page)?
+                        live.ask<ImpactPage>(mut db) { mut db, meta => try { .Ok(answer_diff(mut db, meta, root, diff, args.depth, page)?) } }?
+                    }
+                    _ => fail Failure { message: IMPACT_ARGS.clone() }
+                }
+                mcp.Tool.Result.structured(answer)?
             }
             _ => mcp.Tool.Result.error("unknown tool: ${call.name}")
         }

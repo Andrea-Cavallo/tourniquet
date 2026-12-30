@@ -6,6 +6,8 @@ pub struct Discovery {
     /// Relative to the root, with `/` separators, sorted.
     pub paths: Vec<str>
     pub unsupported: u64
+    /// Files that say where imports lead, among them `PROJECT_FILE` at the root.
+    pub configs: Vec<str>
     /// Folders and ignore files that couldn't be read.
     pub errors: Vec<str>
 }
@@ -18,14 +20,21 @@ pub fn discover(root: str) -> Discovery needs { std.sys.Env, std.sys.Fs } {
     // Hidden already, but an ignore file could re-include them.
     for name in [".git", INDEX_DIR] { options.excludes.push(walk.Glob.parse(name)) }
     let walker = walk.Walk.new(options)
-    let found = Discovery { paths: [], unsupported: 0, errors: [] }
+    let found = Discovery { paths: [], unsupported: 0, configs: [], errors: [] }
     while walk.Walk.next(mut walker) is .Some(entry) {
         if entry.kind != .File { continue }
         let path = entry.rel.replace("\\", "/")
+        if is_config(path) { found.configs.push(path.clone()) }
         if is_javascript(path) { found.paths.push(path) } else { found.unsupported = found.unsupported + 1 }
     }
     for e in walker.all_errors() { found.errors.push(e.clone()) }
     found.paths.sort()
+    found.configs.sort()
+    // Hidden, so never met on the way.
+    if std.sys.Fs.exists(std.path.join(root, PROJECT_FILE)) ?? false {
+        found.configs.push(PROJECT_FILE.clone())
+        if has_bad_project_file(root) { found.errors.push("$PROJECT_FILE: not valid JSON, so its aliases are ignored") }
+    }
     found
 }
 

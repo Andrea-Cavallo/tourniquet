@@ -4,7 +4,7 @@ pub const INDEX_DIR: str = ".tourniquet"
 
 /// Bump it whenever the tables or what goes in them change. Queries refuse other versions, and
 /// `index` starts again from nothing.
-pub const SCHEMA_VERSION: str = "6"
+pub const SCHEMA_VERSION: str = "9"
 
 /// How long to wait for another process that is using the index.
 priv const LOCK_TIMEOUT: std.time.Duration = std.time.seconds(10)
@@ -78,8 +78,7 @@ CREATE INDEX relations_target ON relations (target);
 
 pub fn index_path(root: str) -> str { std.path.join(std.path.join(root, INDEX_DIR), "index.db") }
 
-/// Opening to write checks the whole database first, which takes longer than most updates and keeps
-/// readers out meanwhile. `WriteAgain` skips that: only for a process that already did it, because an
+/// Opening to write checks the whole database first, which takes longer than most updates. `WriteAgain` skips that: only for a process that already did it, because an
 /// index can come with a repository someone else made.
 @derive(Copy, Eq)
 pub enum Access { Read, Write, WriteAgain }
@@ -113,7 +112,7 @@ pub struct Saved {
 }
 
 /// The rows of one file, in every table but `files`.
-priv struct Rows { symbols: Vec<bsqlite.OwnedVal>, imports: Vec<bsqlite.OwnedVal>, relations: Vec<bsqlite.OwnedVal>, digest: str }
+priv struct Rows { symbols: Vec<bsqlite.OwnedVal>, imports: Vec<bsqlite.OwnedVal>, relations: Vec<bsqlite.OwnedVal>, digest: str, calls: CallCount }
 
 /// Past this many files, writing everything again beats replacing rows, if they are most of them.
 priv const MANY_FILES: u64 = 100
@@ -127,36 +126,115 @@ priv struct Changes {
     gone: Vec<str>
 }
 
-/// Makes the index say what `linker` found, in one transaction, writing only the files whose rows
-/// differ. The connection closes on return: on Windows a writer locks out every reader until then.
+/// Makes the index say what `linker` found, writing only the files whose rows differ. On Windows a
+/// writer locks out every reader until it closes, so it works on a copy that then takes the place of
+/// the index: whoever is reading keeps the old one, and an update cut short leaves it as it was.
 /// `access` is `.WriteAgain` if this process wrote the index last.
-pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -> Saved needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -> Saved needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
     std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
     // Everything slow comes before the database is open, and with it locked.
-    let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
-    let rows = [file_rows(linker, at, mut count) for at in 0..linker.files.len()]
+    let (rows, count) = all_rows(linker)
     let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
     let revision = unchanged_revision(root, linker, rows.view_of(), now)?
     let updated: u64 = 0
     if revision is .None {
-        let db = open_index(index_path(root), access, LOCK_TIMEOUT)?
-        defer bsqlite.Database.close(move db)
-        let (written, files) = db.transaction_immediate() { mut tx => write_changes(mut tx, linker, rows.view_of(), now)? }?
+        let lock = try { std.sys.Fs.lock_path_within(index_path(root), LOCK_TIMEOUT)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail bsqlite.Error.Busy
+            _ => ?
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        let (written, files) = write_copy(root, linker, rows.view_of(), now, access)?
+        replace_index(root)?
         revision = .Some(written)
         updated = files
     }
     Saved { revision: revision ?? 0, updated, resolved_calls: count.resolved, ambiguous_calls: count.ambiguous }
 }
 
+priv fn all_rows(linker: Linker) -> (Vec<Rows>, CallCount) needs { std.tasks.Tasks } {
+    let rows = std.tasks.for_n_bounded<Rows>(linker.files.len(), WORKERS) { at => file_rows(linker, at) }
+    let count = CallCount { resolved: 0, ambiguous: 0, computed: 0 }
+    for r in rows {
+        count.resolved = count.resolved + r.calls.resolved
+        count.ambiguous = count.ambiguous + r.calls.ambiguous
+        count.computed = count.computed + r.calls.computed
+    }
+    (rows, count)
+}
+
+/// The same for an index that only this process uses. `revision` is the one to give it, instead of
+/// the next.
+pub fn put_index(mut db: bsqlite.Database, linker: Linker, found: Discovery, revision: Option<i64>) needs { std.sys.Fs, std.tasks.Tasks } fails { bsqlite.Error } {
+    let (rows, count) = all_rows(linker)
+    let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
+    db.transaction_immediate() { mut tx =>
+        let _ = write_changes(mut tx, linker, rows.view_of(), now)?
+        if revision is .Some(n) { let _ = tx.exec_params("UPDATE metadata SET value = ? WHERE key = 'revision'", [text("$n")])? }
+    }?
+}
+
+priv fn copy_path(root: str) -> str { "${index_path(root)}.new" }
+
+/// What SQLite keeps next to a database until its last transaction is complete.
+priv const SIDECARS: [str; 3] = ["-journal", "-wal", "-shm"]
+
+priv fn write_copy(root: str, linker: Linker, rows: [Rows], now: Metadata, access: Access) -> (i64, u64) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let copy = copy_path(root)
+    // Left by an update that was cut short.
+    for suffix in SIDECARS { remove_if_there("$copy$suffix")? }
+    remove_if_there(copy)?
+    if std.sys.Fs.exists(index_path(root))? && !interrupted(root)? { let _ = std.sys.Fs.copy_file(index_path(root), copy)? }
+    let db = open_index(copy, access, LOCK_TIMEOUT)?
+    defer bsqlite.Database.close(move db)
+    db.transaction_immediate() { mut tx => write_changes(mut tx, linker, rows, now)? }?
+}
+
+/// Whether a version that wrote in place was stopped halfway: then the file alone means nothing.
+priv fn interrupted(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for suffix in SIDECARS { if std.sys.Fs.exists("${index_path(root)}$suffix")? { return true } }
+    false
+}
+
+priv fn replace_index(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if interrupted(root)? {
+        // A journal applied to the new index would ruin it, so it goes first, after what it is about.
+        std.sys.Fs.remove(index_path(root))?
+        for suffix in SIDECARS { remove_if_there("${index_path(root)}$suffix")? }
+    }
+    std.sys.Fs.rename(copy_path(root), index_path(root))?
+}
+
+priv fn remove_if_there(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
 /// The revision of an index that already says all this.
 priv fn unchanged_revision(root: str, linker: Linker, rows: [Rows], now: Metadata) -> Option<i64> needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     if !std.sys.Fs.exists(index_path(root))? { return .None }
-    let db = open_index(index_path(root), .Read, LOCK_TIMEOUT)?
-    defer bsqlite.Database.close(move db)
-    let _ = db.exec("BEGIN")?
-    let c = compare(mut db, linker, rows, now)?
-    let .Some(old) = c.old else { return .None }
-    if c.changed.is_empty() && c.gone.is_empty() && c.now == old { .Some(old.revision) } else { .None }
+    on_snapshot<Option<i64>>(root) { mut db => try {
+        let c = compare(mut db, linker, rows, now)?
+        match c.old {
+            .Some(old) => if c.changed.is_empty() && c.gone.is_empty() && c.now == old { .Some(old.revision) } else { .None }
+            .None => .None
+        }
+    } }?
+}
+
+/// Runs `body` on one snapshot of the index. An index replaced between opening it and reading it
+/// answers `Busy`: the new one is there to be opened instead.
+priv fn on_snapshot<T>(root: str, body: |mut bsqlite.Database| -> Result<T, bsqlite.Error> from {}) -> T needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let limit = std.sys.Clock.now() + LOCK_TIMEOUT.ns.to_u64()
+    while true {
+        let db = open_index(index_path(root), .Read, LOCK_TIMEOUT)?
+        defer bsqlite.Database.close(move db)
+        let answer: Result<T, bsqlite.Error> = try { let _ = db.exec("BEGIN")?; body(mut db)? }
+        match move answer {
+            .Ok(answer) => return answer
+            .Err(e) => if e != bsqlite.Error.Busy || std.sys.Clock.now() >= limit { fail e }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail bsqlite.Error.Busy
 }
 
 priv fn compare(mut db: bsqlite.Database, linker: Linker, rows: [Rows], now: Metadata) -> Changes needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -247,9 +325,9 @@ priv fn Batch.flush(mut b: Batch, mut tx: bsqlite.Database) needs { std.sys.Fs }
     b.values = []
 }
 
-priv fn file_rows(linker: Linker, at: u64, mut count: CallCount) -> Rows {
+priv fn file_rows(linker: Linker, at: u64) -> Rows {
     let f = linker.files[at]
-    let rows = Rows { symbols: [], imports: [], relations: [], digest: "" }
+    let rows = Rows { symbols: [], imports: [], relations: [], digest: "", calls: CallCount { resolved: 0, ambiguous: 0, computed: 0 } }
     for s in f.facts.symbols {
         rows.symbols.append_move([
             text(s.id), text(s.name), text(s.qualified), text(s.kind), text(s.signature), text(s.path),
@@ -257,7 +335,7 @@ priv fn file_rows(linker: Linker, at: u64, mut count: CallCount) -> Rows {
         ])
     }
     for i in f.facts.imports {
-        let to = linker.import_target(at, i.source)
+        let to = linker.import_target(at, i.source, i.kind == "require")
         rows.imports.append_move([text(f.path), text(i.kind), text(i.source), int(i.line), text(to.status), text(to.target)])
     }
     let last: i64 = -1
@@ -267,10 +345,10 @@ priv fn file_rows(linker: Linker, at: u64, mut count: CallCount) -> Rows {
             int(r.site.end_byte), text(r.kind), text(r.status), text(r.method), if r.target.is_empty() { .Null } else { text(r.target) },
         ])
         if r.kind != "call" { continue }
-        if r.status == "resolved" { count.resolved = count.resolved + 1 }
-        if r.method == "computed" { count.computed = count.computed + 1 }
+        if r.status == "resolved" { rows.calls.resolved = rows.calls.resolved + 1 }
+        if r.method == "computed" { rows.calls.computed = rows.calls.computed + 1 }
         // One row per candidate, but one call.
-        if r.status == "ambiguous" && r.site.callee_end != last { count.ambiguous = count.ambiguous + 1 }
+        if r.status == "ambiguous" && r.site.callee_end != last { rows.calls.ambiguous = rows.calls.ambiguous + 1 }
         last = r.site.callee_end
     }
     rows.digest = digest(f, rows)
@@ -333,18 +411,31 @@ pub fn with_index<T>(
         if !std.sys.Fs.exists(index_path(root))? {
             fail Failure { message: "no index here: run `tourniquet index` first" }
         }
-        let db = open_index(index_path(root), .Read, LOCK_TIMEOUT)?
-        defer bsqlite.Database.close(move db)
-        let _ = db.exec("BEGIN")?
-        let .Some(metadata) = stored_metadata(mut db)? else {
+        let answer = on_snapshot<Option<T>>(root) { mut db => try {
+            match stored_metadata(mut db)? { .Some(metadata) => .Some(body(mut db, metadata)?), .None => .None }
+        } }?
+        let .Some(found) = answer else {
             fail Failure { message: "this index comes from another version: run `tourniquet index` to rebuild it" }
         }
-        body(mut db, metadata)?
+        found
     } catch {
         Failure { message } => fail Failure { message }
         std.sys.IoError { path, .. } => fail Failure { message: "can't access $path" }
         e => fail index_failure(e)
     }
+}
+
+/// An index still empty, for `put_index`.
+pub fn open_in_memory() -> bsqlite.Database needs { std.sys.Fs } fails { Failure } {
+    try { bsqlite.Database.open_memory_rw()? } catch { e => fail index_failure(e) }
+}
+
+/// Runs `body` on an index already open, which only this process uses.
+pub fn read_open<T>(mut db: bsqlite.Database, body: |mut bsqlite.Database, Metadata| -> Result<T, bsqlite.Error> from {}) -> T needs { std.sys.Fs } fails { Failure } {
+    try {
+        let .Some(meta) = stored_metadata(mut db)? else { fail bsqlite.Error.Corrupt }
+        body(mut db, meta)?
+    } catch { e => fail index_failure(e) }
 }
 
 pub fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }

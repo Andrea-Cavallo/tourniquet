@@ -1,7 +1,7 @@
 namespace tourniquet
 
 test "the watcher notices changes to sources, and not its own writes" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-watch")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()

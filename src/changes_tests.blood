@@ -40,7 +40,7 @@ priv fn changed(page: ImpactPage) -> Vec<str> {
 priv fn paths(page: ImpactPage) -> Vec<str> { [a.path.clone() for a in page.affected] }
 
 test "a diff maps changed lines to the innermost symbols and what reaches them" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -74,7 +74,7 @@ test "a diff maps changed lines to the innermost symbols and what reaches them" 
 }
 
 test "removed definitions affect who used them at the last commit" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -97,7 +97,7 @@ test "removed definitions affect who used them at the last commit" {
 }
 
 test "a renamed file keeps its symbols, and importers of the old name are affected" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -118,7 +118,7 @@ test "a renamed file keeps its symbols, and importers of the old name are affect
 }
 
 test "top-level changes reach what depends on them" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -144,7 +144,7 @@ test "top-level changes reach what depends on them" {
 }
 
 test "a diff says what it could not compare" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -169,7 +169,7 @@ test "a diff says what it could not compare" {
 }
 
 test "the CLI and MCP give the same diff impact" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -198,7 +198,7 @@ test "the CLI and MCP give the same diff impact" {
 }
 
 test "exports removed or pointed elsewhere affect who used them" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -226,7 +226,7 @@ test "exports removed or pointed elsewhere affect who used them" {
 }
 
 test "what lost its users can still be affected" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -245,7 +245,7 @@ test "what lost its users can still be affected" {
 }
 
 test "thousands of changed top-level lines are compared quickly" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -266,7 +266,7 @@ test "thousands of changed top-level lines are compared quickly" {
 }
 
 test "submodules are declared, not skipped in silence" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -278,7 +278,7 @@ test "submodules are declared, not skipped in silence" {
 }
 
 test "a subfolder declares the changes outside it" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -295,7 +295,7 @@ test "a subfolder declares the changes outside it" {
 }
 
 test "a repository without commits has only additions" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
