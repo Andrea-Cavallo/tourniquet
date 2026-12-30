@@ -458,8 +458,7 @@ pub fn WorkingTree.previous_uses(w: WorkingTree, root: str) -> Map<str, Vec<Call
     let out = Map.new<str, Vec<Call>>()
     if w.before.is_empty() { return out }
     let extractor = try { Extractor.new()? } catch { BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" } }
-    let reader = Indexer.new(root)
-    let same = [reader.read_file(path, .None, mut extractor) for path in discover(root).paths if !w.now.contains(path)]
+    let same = [read_file(root, path, mut extractor) for path in discover(root).paths if !w.now.contains(path)]
     let now = whole_graph(root, same.clone(), w.after)
     let then = whole_graph(root, move same, w.before)
     let uses: Set<str> = Set.new<str>()

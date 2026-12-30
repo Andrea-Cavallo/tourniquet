@@ -100,7 +100,7 @@ priv struct Target { ids: Vec<str>, name: str, file: str, is_file: bool }
 priv fn Target.id(t: Target) -> Option<str> { if t.ids.is_empty() { .None } else { .Some(t.ids[0].clone()) } }
 
 /// Who uses a symbol, or who imports a file. `possible` adds the calls that only may.
-pub fn find_callers(root: str, target: str, possible: bool, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+pub fn find_callers(root: str, target: str, possible: bool, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     check_page(page)?
     let (answer, outdated) = about<CallPage>(root, target) { mut db, meta, asked => try callers_in(mut db, meta, root, asked, possible, page) }?
     answer.outdated_files = .Some(outdated)
@@ -108,7 +108,7 @@ pub fn find_callers(root: str, target: str, possible: bool, page: Page) -> CallP
 }
 
 /// What a symbol, or a file's top-level code, calls and uses.
-pub fn find_callees(root: str, target: str, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+pub fn find_callees(root: str, target: str, page: Page) -> CallPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     check_page(page)?
     let (answer, outdated) = about<CallPage>(root, target) { mut db, meta, asked => try callees_in(mut db, meta, root, asked, page) }?
     answer.outdated_files = .Some(outdated)
@@ -116,7 +116,7 @@ pub fn find_callees(root: str, target: str, page: Page) -> CallPage needs { std.
 }
 
 /// Everything that reaches a symbol or a file through calls, references and imports, nearest first.
-pub fn find_impact(root: str, target: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+pub fn find_impact(root: str, target: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     check_page(page)?
     check_depth(depth)?
     let (answer, outdated) = about<ImpactPage>(root, target) { mut db, meta, asked => try {
@@ -130,7 +130,7 @@ pub fn find_impact(root: str, target: str, depth: u64, page: Page) -> ImpactPage
 }
 
 /// The same for everything that differs between the last commit and the files on disk.
-pub fn find_diff_impact(root: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+pub fn find_diff_impact(root: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     check_page(page)?
     check_depth(depth)?
     let work = read_working_tree(root)?
@@ -160,7 +160,7 @@ pub fn find_diff_impact(root: str, depth: u64, page: Page) -> ImpactPage needs {
 }
 
 /// Either a target or the diff, as the CLI and MCP take them.
-pub fn answer_impact(root: str, target: Option<str>, diff: bool, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+pub fn answer_impact(root: str, target: Option<str>, diff: bool, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     match (target, diff) {
         (.Some(name), false) => find_impact(root, name, depth, page)?
         (.None, true) => find_diff_impact(root, depth, page)?
@@ -174,17 +174,17 @@ priv fn check_depth(depth: u64) fails { Failure } {
 
 /// Answers a question about the one thing called `name`, on one snapshot of the index, and counts the
 /// files that changed since: any of them could hold a use that the answer misses.
-priv fn about<T>(root: str, name: str, body: |mut bsqlite.Database, Metadata, Target| -> Result<T, bsqlite.Error> from {}) -> (T, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
-    let (found, answer, indexed) = with_index<(Target, Option<T>, Map<str, str>)>(root) { mut db, meta => try {
+priv fn about<T>(root: str, name: str, body: |mut bsqlite.Database, Metadata, Target| -> Result<T, bsqlite.Error> from {}) -> (T, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let ((found, answer), outdated) = with_outdated<(Target, Option<T>)>(root) { mut db, meta => try {
         let target = target_in(mut db, name)?
         let answer: Option<T> = if target.ids.len() > 1 { .None } else { .Some(body(mut db, meta, target)?) }
-        (target, answer, fingerprints(mut db)?)
+        (target, answer)
     } }?
     let .Some(answer) = answer else {
         let shown = std.text.join(found.ids.slice(0, std.num.min(found.ids.len(), DEFAULT_LIMIT)), ", ")
         fail Failure { message: "${found.ids.len()} symbols are called $name: use an identifier: $shown" }
     }
-    (answer, outdated_files(root, indexed))
+    (answer, outdated)
 }
 
 priv fn target_in(mut db: bsqlite.Database, name: str) -> Target needs { std.sys.Fs } fails { bsqlite.Error } {

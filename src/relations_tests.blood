@@ -1,16 +1,16 @@
 namespace tourniquet
 
 /// `caller -> target (relation status method)` for every relation of `target`'s file or symbol.
-priv fn outgoing(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+priv fn outgoing(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     ["${c.expression}:${c.line} ${c.relation} ${c.status} ${c.method} ${std.text.join(c.targets, "+")}" for c in find_callees(root, from, ALL)?.calls]
 }
 
-priv fn incoming(root: str, to: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+priv fn incoming(root: str, to: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     ["${c.caller}:${c.line} ${c.relation} ${c.status}" for c in find_callers(root, to, false, ALL)?.calls]
 }
 
 test "calls in one file resolve by scope, not by name" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -44,7 +44,7 @@ const recursive = function again() { again(); };
 }
 
 test "calls follow ES module imports and re-exports" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -80,7 +80,7 @@ function h() { use(ns.one); return one; }
 }
 
 test "calls follow CommonJS modules" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -106,7 +106,7 @@ function f() { keys.a(); keys.c(); keys.d(); a(); buzz(); props.a(); props.b(); 
 }
 
 test "method calls resolve only when the receiver is known" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -146,7 +146,7 @@ function f(x) { x.go(); A.make(); tools.go(); tools.stop(); tools.hidden(); new 
 }
 
 test "several definitions and reassigned names are ambiguous" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -168,7 +168,7 @@ function use() { f(); g(); }
 }
 
 test "impact follows callers and importers, with the path to each and an end to cycles" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -200,7 +200,7 @@ test "impact follows callers and importers, with the path to each and an end to 
 }
 
 test "relations say what they could not follow, and which symbol was meant" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -228,7 +228,7 @@ test "relations say what they could not follow, and which symbol was meant" {
 }
 
 test "names lost to syntax errors and nested scopes never resolve to the wrong place" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -241,7 +241,7 @@ test "names lost to syntax errors and nested scopes never resolve to the wrong p
 }
 
 test "minified code keeps its scopes apart" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -254,7 +254,7 @@ test "minified code keeps its scopes apart" {
 }
 
 test "functions assigned to a definition are its members" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -268,7 +268,7 @@ test "functions assigned to a definition are its members" {
 }
 
 test "package.json import aliases lead to files, and a package's own name is not external" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -292,7 +292,7 @@ test "package.json import aliases lead to files, and a package's own name is not
 }
 
 test "renamed imports and reassigned variables are not mistaken for something else" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -306,12 +306,12 @@ test "renamed imports and reassigned variables are not mistaken for something el
 }
 
 /// The outcome of every call in `from`, without references.
-priv fn calls_of(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+priv fn calls_of(root: str, from: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     ["${c.expression} ${c.status} ${std.text.join(c.targets, "+")}" for c in find_callees(root, from, ALL)?.calls if c.relation == "call"]
 }
 
 test "modules that re-export each other end quickly" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -329,7 +329,7 @@ test "modules that re-export each other end quickly" {
 }
 
 test "this means the right object in fields, static code and object literals" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -358,7 +358,7 @@ class B {
 }
 
 test "anything that may have been replaced is not certain" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -386,7 +386,7 @@ function loop(l) { for (var a of l) {} a(); }
 }
 
 test "replaced CommonJS exports are not certain" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -414,7 +414,7 @@ extended.more();
 }
 
 test "uses that can't be proven are counted, never dropped" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()

@@ -105,14 +105,14 @@ pub enum Cli {
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try {
-        provide { std.os.Libc } { run(".", std.os.args())? }
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(".", std.os.args())? }
     } catch {
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tourniquet: can't write to $path"); 2 }
     }
 }
 
 /// Runs one command line on the repository at `root` and returns the exit status.
-pub fn run(root: str, args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run(root: str, args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     try {
         match cli.parse_versioned<Cli>("tourniquet", VERSION, args)? {
             .Index { json } => {

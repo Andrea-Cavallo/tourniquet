@@ -74,7 +74,7 @@ pub struct SymbolPage {
     pub incomplete_files: u64
     /// Files in languages that aren't indexed.
     pub unsupported_files: u64
-    /// Checked only when nothing was found: files added, changed or removed since indexing.
+    /// Files added, changed or removed since indexing.
     @std.Json(omit_empty)
     pub outdated_files: Option<u64>
     pub symbols: Vec<Hit>
@@ -101,15 +101,20 @@ pub struct MapPage {
     pub next_offset: Option<u64>
     pub incomplete_files: u64
     pub unsupported_files: u64
+    /// Files added, changed or removed since indexing.
+    @std.Json(omit_empty)
+    pub outdated_files: Option<u64>
     pub files: Vec<FileMap>
 }
 
 /// The definitions whose name, qualified name or identifier is exactly `name`, with at most
 /// `body_lines` lines of source each when given.
-pub fn lookup_symbol(root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+pub fn lookup_symbol(root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     check_page(page)?
     if body_lines == .Some(0) { fail Failure { message: "max lines must be at least 1" } }
-    with_misses(root) { mut db, meta => try lookup_in(mut db, meta, root, name, body_lines, page) }?
+    let (answer, outdated) = with_outdated<SymbolPage>(root) { mut db, meta => try lookup_in(mut db, meta, root, name, body_lines, page) }?
+    answer.outdated_files = .Some(outdated)
+    answer
 }
 
 priv fn lookup_in(mut db: bsqlite.Database, meta: Metadata, root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -150,30 +155,27 @@ priv fn symbol_page(mut db: bsqlite.Database, meta: Metadata, root: str, ids: Ve
     }
 }
 
-/// An empty answer from an old index looks just like a missing symbol, so a miss is worth reading
-/// the repository once to tell them apart.
-priv fn with_misses(root: str, body: |mut bsqlite.Database, Metadata| -> Result<SymbolPage, bsqlite.Error> from { body }) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
-    let (page, indexed) = with_index<(SymbolPage, Map<str, str>)>(root) { mut db, meta => try {
-        let page = body(mut db, meta)?
-        let indexed = if page.total == 0 { fingerprints(mut db)? } else { Map.new<str, str>() }
-        (page, indexed)
-    } }?
-    if page.total == 0 { page.outdated_files = .Some(outdated_files(root, indexed)) }
-    page
+/// The answer of `body` on one snapshot of the index, and how many files changed since. That counts
+/// even when something was found: any of those files could hold another match.
+pub fn with_outdated<T>(root: str, body: |mut bsqlite.Database, Metadata| -> Result<T, bsqlite.Error> from {}) -> (T, u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let (answer, indexed) = with_index<(T, Map<str, str>)>(root) { mut db, meta => try { (body(mut db, meta)?, fingerprints(mut db)?) } }?
+    (answer, outdated_files(root, indexed))
 }
 
 /// How many files were added, changed or removed since `indexed` was read from the index.
-/// ponytail: reads every file, 40 ms for 400 of them; compare sizes and times first if that hurts.
-pub fn outdated_files(root: str, indexed: Map<str, str>) -> u64 needs { std.sys.Env, std.sys.Fs } {
-    let sources = Sources.new(root)
+/// ponytail: reads every file, 3 ms for 400 of them; let the server follow file events if big
+/// repositories make that slow.
+pub fn outdated_files(root: str, indexed: Map<str, str>) -> u64 needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let paths = discover(root).paths
+    let same = unchanged_files(root, paths, indexed)
     let outdated: u64 = 0
     let present: u64 = 0
-    for path in discover(root).paths {
-        match indexed.lookup(path) {
+    for at in 0..paths.len() {
+        match indexed.lookup(paths[at]) {
             .Some(known) => {
                 present = present + 1
                 // An empty fingerprint is a file that couldn't be indexed: `incomplete_files` has it.
-                if !known.is_empty() && sources.state(path, known) != "current" { outdated = outdated + 1 }
+                if !known.is_empty() && !same[at] { outdated = outdated + 1 }
             }
             .None => outdated = outdated + 1
         }
@@ -197,11 +199,13 @@ pub fn fingerprints(mut db: bsqlite.Database) -> Map<str, str> needs { std.sys.F
 /// Definitions whose qualified name contains the letters of `query` in order. Whole names come
 /// first, then the best fuzzy scores.
 /// ponytail: scores every symbol; add a trigram table if big repositories make this slow.
-pub fn search_symbols(root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
+pub fn search_symbols(root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     check_page(page)?
     let needle = query.trim()
     if needle.is_empty() { fail Failure { message: "search needs at least one letter" } }
-    with_misses(root) { mut db, meta => try search_in(mut db, meta, root, needle, page) }?
+    let (answer, outdated) = with_outdated<SymbolPage>(root) { mut db, meta => try search_in(mut db, meta, root, needle, page) }?
+    answer.outdated_files = .Some(outdated)
+    answer
 }
 
 priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: str, page: Page) -> SymbolPage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -235,10 +239,12 @@ priv fn search_in(mut db: bsqlite.Database, meta: Metadata, root: str, query: st
 priv struct Ranked { row: u64, score: i64, len: u64 }
 
 /// The files of the repository with what each imports and defines.
-pub fn map_repository(root: str, page: Page, max_symbols: u64 = DEFAULT_MAP_SYMBOLS) -> MapPage needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+pub fn map_repository(root: str, page: Page, max_symbols: u64 = DEFAULT_MAP_SYMBOLS) -> MapPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     check_page(page)?
     if max_symbols > MAX_MAP_SYMBOLS { fail Failure { message: "max symbols must be at most $MAX_MAP_SYMBOLS" } }
-    with_index<MapPage>(root) { mut db, meta => try map_in(mut db, meta, root, max_symbols, page) }?
+    let (answer, outdated) = with_outdated<MapPage>(root) { mut db, meta => try map_in(mut db, meta, root, max_symbols, page) }?
+    answer.outdated_files = .Some(outdated)
+    answer
 }
 
 priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, max_symbols: u64, page: Page) -> MapPage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -262,7 +268,7 @@ priv fn map_in(mut db: bsqlite.Database, meta: Metadata, root: str, max_symbols:
     }
     MapPage {
         revision: meta.revision, total, next_offset: next_offset(page, total),
-        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, files,
+        incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported, outdated_files: .None, files,
     }
 }
 

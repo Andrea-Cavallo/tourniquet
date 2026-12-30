@@ -6,7 +6,7 @@ priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
 }
 
 test "MCP answers match the engine, with only protocol on stdout" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -36,5 +36,32 @@ test "MCP answers match the engine, with only protocol on stdout" {
             assert lines[8].contains(std.json.encode(find_impact(root, "area", 2, page)?))
             assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
         }
+    }
+}
+
+test "MCP answers follow the files without another call to index" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function twice() {}\n")?
+        put(root, "b.js", "function twice() {}\n")?
+        let _ = index_repository(root)?
+        // Two symbols of this name in the index, one on disk.
+        put(root, "b.js", "function fresh() { return 1 }\n")?
+        provide { std.sys.Stdio.Capture } {
+            feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"callers","arguments":{"target":"twice"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"fresh"}}}"#)
+            serve(root)?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines[1].contains("\"target\":\"a.js#twice\"")
+            assert lines[2].contains("\"total\":1")
+            assert lines[2].contains("\"outdated_files\":0")
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+        // One update served both questions.
+        assert lookup_symbol(root, "fresh", .None, ALL)?.revision == 2
     }
 }

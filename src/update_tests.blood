@@ -30,7 +30,7 @@ priv fn contents(root: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Err
 priv fn who(page: CallPage) -> Vec<str> { [c.caller.clone() for c in page.calls] }
 
 /// Updates the index, and fails unless it then equals one built from nothing.
-priv fn update_like_new(root: str, mut indexer: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure, bsqlite.Error, std.sys.IoError } {
+priv fn update_like_new(root: str, mut indexer: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure, bsqlite.Error, std.sys.IoError } {
     let report = indexer.update()?
     let updated = contents(root)?
     std.sys.Fs.rename(index_path(root), "${index_path(root)}.updated")?
@@ -43,7 +43,7 @@ priv fn update_like_new(root: str, mut indexer: Indexer) -> IndexReport needs { 
 }
 
 test "an updated index equals a rebuilt one, whatever changed" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -110,7 +110,7 @@ test "an updated index equals a rebuilt one, whatever changed" {
 }
 
 test "a second process updates what the first one left" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -129,7 +129,7 @@ test "a second process updates what the first one left" {
 }
 
 test "callers and impact say when files changed, even if they found something" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -144,7 +144,7 @@ test "callers and impact say when files changed, even if they found something" {
 }
 
 test "only an index this process checked is opened without checking it again" {
-    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -156,5 +156,62 @@ test "only an index this process checked is opened without checking it again" {
         put(root, "a.js", "function other() {}\n")?
         let _ = index_repository(root)?
         assert indexer.access() == .Write
+    }
+}
+
+test "whoever is reading neither stops an update nor sees half of it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function before() {}\n")?
+        let indexer = Indexer.new(root)
+        let _ = indexer.update()?
+        let reader = bsqlite.Database.open(index_path(root))?
+        defer bsqlite.Database.close(move reader)
+        let _ = reader.exec("BEGIN")?
+        assert text_cell(reader.query("SELECT name FROM symbols")?, 0, 0)? == "before"
+
+        // Twice: the second update replaces an index that is itself a replacement.
+        for name in ["middle", "after"] {
+            put(root, "a.js", "function $name() {}\n")?
+            assert indexer.update()?.updated == 1
+            assert lookup_symbol(root, name, .None, ALL)?.total == 1
+        }
+        assert text_cell(reader.query("SELECT name FROM symbols")?, 0, 0)? == "before"
+    }
+}
+
+test "what an interrupted update left behind is ignored and replaced" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\n")?
+        let indexer = Indexer.new(root)
+        let _ = indexer.update()?
+        put(root, "$INDEX_DIR/index.db.new", "half written")?
+        put(root, "$INDEX_DIR/index.db.new-journal", "half written")?
+        assert lookup_symbol(root, "a", .None, ALL)?.total == 1
+        put(root, "a.js", "function b() {}\n")?
+        assert update_like_new(root, mut indexer)?.updated == 1
+        assert !std.sys.Fs.exists(std.path.join(root, "$INDEX_DIR/index.db.new"))?
+    }
+}
+
+test "a reader starts again when the index is replaced under it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-update")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\n")?
+        let _ = index_repository(root)?
+        let tries: u64 = 0
+        let revision = with_index<i64>(root) { mut _db, meta => try {
+            tries = tries + 1
+            if tries == 1 { fail bsqlite.Error.Busy }
+            meta.revision
+        } }?
+        assert (tries, revision) == (2, 1)
     }
 }

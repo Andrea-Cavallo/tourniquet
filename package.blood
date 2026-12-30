@@ -6,7 +6,7 @@ Package {
     src: "src"
     toolchain: "0.0.25"
     entry: "tourniquet.main"
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     // `watch` waits for the system through `std.os.Libc`.
     ffi: Ffi {}
     deps: [

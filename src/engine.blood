@@ -38,7 +38,7 @@ pub struct IndexedFile {
 }
 
 /// Brings the index of the repository at `root` up to date.
-pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+pub fn index_repository(root: str) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     let indexer = Indexer.new(root)
     indexer.update()?
 }
@@ -73,19 +73,25 @@ priv fn index_stamp(root: str) -> Option<str> needs { std.sys.Fs } {
 /// that take time.
 /// ponytail: a new process parses everything; share the work among threads if big repositories make
 /// that slow.
-pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     try {
         let found = discover(x.root)
         let extractor = Extractor.new()?
         let known = Map.new<str, u64>()
-        for at in 0..x.files.len() { known.insert(x.files[at].path.clone(), at) }
+        let prints = Map.new<str, str>()
+        for at in 0..x.files.len() {
+            known.insert(x.files[at].path.clone(), at)
+            prints.insert(x.files[at].path.clone(), x.files[at].fingerprint.clone())
+        }
+        let same = unchanged_files(x.root, found.paths, prints)
         let report = IndexReport {
             revision: 0, files: 0, updated: 0, symbols: 0, imports: 0, calls: 0, resolved_calls: 0, ambiguous_calls: 0,
             unsupported: found.unsupported, syntax_errors: [], failed: found.errors.clone(),
         }
         let files: Vec<IndexedFile> = []
-        for path in found.paths {
-            let file = x.read_file(path, known.lookup(path), mut extractor)
+        for at in 0..found.paths.len() {
+            let path = found.paths[at]
+            let file = if same[at] && known.lookup(path) is .Some(was) { x.files[was].clone() } else { read_file(x.root, path, mut extractor) }
             match file.status {
                 "too_large" => report.failed.push("$path: larger than $MAX_FILE_BYTES bytes")
                 "unreadable" => report.failed.push("$path: can't be read")
@@ -115,9 +121,22 @@ pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.
     }
 }
 
-/// `known` is where the last update left this file.
-pub fn Indexer.read_file(x: Indexer, path: str, known: Option<u64>, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
-    let full = std.path.join(x.root, path)
+/// How many files are worked on at once. More than this gains nothing.
+pub const WORKERS: u64 = 8
+
+/// Tells which files still have the content that `prints` has for them. Opening a file takes longer
+/// than reading it, so several are open at a time.
+pub fn unchanged_files(root: str, paths: Vec<str>, prints: Map<str, str>) -> Vec<bool> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.for_n_bounded<bool>(paths.len(), WORKERS) { at =>
+        let print = prints.lookup(paths[at]) ?? ""
+        if print.is_empty() { false } else {
+            try { fingerprint(std.sys.Fs.read(std.path.join(root, paths[at]))?.view_of()) == print } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+pub fn read_file(root: str, path: str, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
+    let full = std.path.join(root, path)
     let source = try {
         if std.sys.Fs.stat(full)?.len > MAX_FILE_BYTES {
             return IndexedFile { path: path.clone(), status: "too_large", fingerprint: "", facts: FileFacts.none() }
@@ -127,7 +146,6 @@ pub fn Indexer.read_file(x: Indexer, path: str, known: Option<u64>, mut extracto
         std.sys.IoError { .. } => return IndexedFile { path: path.clone(), status: "unreadable", fingerprint: "", facts: FileFacts.none() }
     }
     let print = fingerprint(source.view_of())
-    if known is .Some(at) && x.files[at].fingerprint == print { return x.files[at].clone() }
     let facts = extractor.extract(path, source.view_of())
     let status = if facts.syntax_errors { "syntax_errors" } else { "ok" }
     IndexedFile { path: path.clone(), status, fingerprint: print, facts }

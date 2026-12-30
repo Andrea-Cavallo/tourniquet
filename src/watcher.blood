@@ -11,7 +11,7 @@ priv const RETRY_MS: u64 = 2000
 
 /// Keeps the index of `root` up to date until the process is stopped. That can happen at any point:
 /// every update is one transaction, and starting again begins with a full comparison.
-pub fn watch_repository(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+pub fn watch_repository(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
     // Watching starts first, so nothing that changes during the first update is missed.
     let watcher = open_watcher(root)?
     defer watch.Watch.close(move watcher)
