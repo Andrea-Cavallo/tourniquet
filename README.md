@@ -15,8 +15,8 @@ Download the archive for your system from [Releases](https://github.com/Andrea-C
 | System | Archive |
 | --- | --- |
 | Windows, x86-64 | `tourniquet-<version>-windows-x86_64.zip` |
-| Linux, x86-64 | `tourniquet-<version>-linux-x86_64.tar.gz` |
-| macOS, Apple silicon | `tourniquet-<version>-macos-arm64.tar.gz` |
+| Linux, x86-64, any distribution | `tourniquet-<version>-linux-x86_64.tar.gz` |
+| macOS 15 or newer, Apple silicon | `tourniquet-<version>-macos-arm64.tar.gz` |
 
 `SHA256SUMS.txt` lists the checksums. The executables aren't signed: on macOS run `xattr -d com.apple.quarantine tourniquet` if it won't open; on Windows SmartScreen may ask you to confirm.
 
