@@ -592,3 +592,49 @@ test "uses that aren't proven come with the code around them" {
         assert find_callers(root, "a.js#A.go", true, ALL)?.calls[1].context == ""
     }
 }
+
+test "a class written in an export is found by its name and by who imports it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "tree.js", "module.exports = class Tree { #add() {} build() { this.#add(); } static of() {} };\n")?
+        put(root, "leaf.js", "exports.Y = class Leaf { go() {} };\n")?
+        put(root, "either.js", "const x = 1;\nmodule.exports = x || class Odd { m() {} };\n")?
+        put(root, "mixin.js", "module.exports = base => class Mix extends base { #a() {} run() { this.#a(); } };\n")?
+        put(root, "maker.js", "exports.make = base => { return class Made extends base { b() {} }; };\n")?
+        put(root, "anon.js", "module.exports = class { a() {} };\nexports.a = function () {};\n")?
+        put(root, "use.js", r#"const T = require('./tree'), { Y } = require('./leaf'), O = require('./either'), M = require('./mixin'), N = require('./anon');
+import D from './anon';
+function f() { new T(); T.of(); new Y(); new O(); M(Object); new N(); D.a(); }
+class S extends T { z() { this.build(); } }
+"#)?
+        let _ = index_repository(root)?
+        assert outgoing(root, "use.js#f")? == [
+            "T:3 call resolved import tree.js#Tree", "T:3 reference resolved import tree.js#Tree", "T.of:3 call resolved import tree.js#Tree.of", "Y:3 call resolved import leaf.js#Leaf",
+            "O:3 call unresolved unknown_export ", "M:3 call resolved import mixin.js#exports", "N:3 call unresolved unknown_export ", "D.a:3 call ambiguous reassigned anon.js#a~2",
+        ]
+        assert outgoing(root, "use.js#S.z")? == ["this.build:4 call resolved inherited:this tree.js#Tree.build"]
+        assert outgoing(root, "tree.js#Tree.build")? == ["this.#add:1 call resolved this tree.js#Tree.#add"]
+        assert outgoing(root, "mixin.js#Mix.run")? == ["this.#a:1 call resolved this mixin.js#Mix.#a"]
+        assert find_callers(root, "maker.js#make.Made.b", false, ALL)?.target == .Some("maker.js#make.Made.b")
+    }
+}
+
+test "unproven uses come a few at a time, after every proven one" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "export function find() {}\n${"function f() { find(); }\n".repeat(30)}")?
+        put(root, "b.js", "function g(x) {\n${"x.find();\n".repeat(50)}}\n")?
+        let _ = index_repository(root)?
+        let page = Page { limit: 200, offset: 0 }
+        let first = find_callers(root, "a.js#find", true, page)?
+        assert (first.total, first.possible, first.calls.len(), first.next_offset) == (80, .Some(50), 50, .Some(50))
+        let second = find_callers(root, "a.js#find", true, Page { limit: 200, offset: 50 })?
+        assert (second.calls.len(), second.next_offset) == (20, .Some(70))
+        assert find_callers(root, "a.js#find", true, Page { limit: 200, offset: 70 })?.next_offset == .None
+        assert find_callers(root, "a.js#find", false, page)?.calls.len() == 30
+    }
+}

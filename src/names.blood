@@ -109,6 +109,8 @@ pub struct Export {
     pub statement_end: i64
     pub end: i64
     pub source: str
+    /// The definition ending at `end` is a class, whatever its own name.
+    pub of_class: bool = false
 }
 
 /// A function written directly in the object literal of `owner`, or assigned to `owner.name`. `at` is
@@ -212,6 +214,14 @@ priv const NAMES_QUERY: str = r#"
     object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
     property: (property_identifier) @wanted)
   right: [(function_expression) (arrow_function)]) @assign_function
+(assignment_expression
+  left: (member_expression object: (identifier) @owner property: (property_identifier) @wanted)
+  right: (class)) @assign_class
+(assignment_expression
+  left: (member_expression
+    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
+    property: (property_identifier) @wanted)
+  right: (class)) @assign_class
 (assignment_expression
   left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
   right: (object (shorthand_property_identifier) @name)) @export_key
@@ -419,10 +429,10 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
         "export_default" => Export { name: "default", local: m.name.clone(), at: m.name_start, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: "" }
         "export_space" => Export { name: wanted.clone(), local: "*", at: 0, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
         "export_star" => Export { name: "*", local: "", at: 0, commonjs: false, detachable: false, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: -1, source: m.from.clone() }
-        "assign_function" => {
+        "assign_function" | "assign_class" => {
             let whole = m.module.is_empty() && m.owner == "module" && m.wanted == "exports"
             if !whole && !from_module && !(m.module.is_empty() && m.owner == "exports") { return }
-            Export { name: if whole { "=" } else { wanted.clone() }, local: "", at: -1, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: m.end, source: "" }
+            Export { name: if whole { "=" } else { wanted.clone() }, local: "", at: -1, commonjs: true, detachable: m.module.is_empty() && !whole, in_object: false, origin: .None, unknown: false, statement_end: m.end, end: m.end, source: "", of_class: m.kind == "assign_class" }
         }
         "export_key" | "export_function" => {
             // A call that isn't `require` says nothing about the value.

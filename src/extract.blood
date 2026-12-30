@@ -76,6 +76,11 @@ priv const JAVASCRIPT_QUERY: str = r#"
 (variable_declarator name: (identifier) @name
   value: [(arrow_function body: (_) @body) (function_expression body: (_) @body) (generator_function body: (_) @body)]) @function
 (variable_declarator name: (identifier) @name value: (class body: (_) @body)) @class
+(assignment_expression left: (member_expression) right: (class name: (identifier) @name body: (_) @body)) @class
+(arrow_function body: (class name: (identifier) @name body: (_) @body)) @class
+(arrow_function body: (parenthesized_expression (class name: (identifier) @name body: (_) @body))) @class
+(return_statement (class name: (identifier) @name body: (_) @body)) @class
+(return_statement (parenthesized_expression (class name: (identifier) @name body: (_) @body))) @class
 (pair key: (property_identifier) @name
   value: [(arrow_function body: (_) @body) (function_expression body: (_) @body)]) @function
 (assignment_expression
@@ -287,8 +292,14 @@ priv fn name_symbols(mut symbols: Vec<Symbol>) {
         close_ended(mut open, symbols.view_of(), symbols[at].start_byte)
         let qualified = symbols[at].name.clone()
         let nested = false
-        if open.len() > 0 {
-            let outer = symbols[open[open.len() - 1]]
+        let around = open.len()
+        // In `module.exports = base => class X extends base {}`, X is what one would look for.
+        if around > 0 && symbols[at].kind == "class" {
+            let outer = symbols[open[around - 1]]
+            if outer.kind == "function" && outer.name == "exports" { around = around - 1 }
+        }
+        if around > 0 {
+            let outer = symbols[open[around - 1]]
             qualified = "${outer.qualified}.$qualified"
             nested = outer.nested || outer.kind is "function" | "method"
         }

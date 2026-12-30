@@ -120,3 +120,22 @@ test "a file that is broken everywhere still ends" {
         assert !facts_of("")?.syntax_errors
     }
 }
+
+test "named class expressions exported from CommonJS keep the class name" {
+    provide { std.sys.Random.Fixed } {
+        let direct = facts_of("module.exports = class IdealTreeBuilder {\n  #add() {}\n  baz() { this.#add() }\n}\n")?
+        assert [s.id.clone() for s in direct.symbols] == ["a.js#IdealTreeBuilder", "a.js#IdealTreeBuilder.#add", "a.js#IdealTreeBuilder.baz"]
+
+        let prop = facts_of("exports.Y = class IdealTreeBuilder {\n  #add() {}\n}\n")?
+        assert [s.id.clone() for s in prop.symbols] == ["a.js#IdealTreeBuilder", "a.js#IdealTreeBuilder.#add"]
+
+        let arrow = facts_of("module.exports = cls => class IdealTreeBuilder extends cls {\n  #add() {}\n  baz() { this.#add() }\n}\n")?
+        assert [s.id.clone() for s in arrow.symbols] == ["a.js#exports", "a.js#IdealTreeBuilder", "a.js#IdealTreeBuilder.#add", "a.js#IdealTreeBuilder.baz"]
+
+        let returned = facts_of("module.exports = function (cls) {\n  return class IdealTreeBuilder extends cls {\n    #add() {}\n  }\n}\n")?
+        assert [s.id.clone() for s in returned.symbols] == ["a.js#exports", "a.js#IdealTreeBuilder", "a.js#IdealTreeBuilder.#add"]
+
+        let local = facts_of("const A = class B {\n  m() {}\n}\n")?
+        assert [s.id.clone() for s in local.symbols] == ["a.js#A", "a.js#A.m"]
+    }
+}

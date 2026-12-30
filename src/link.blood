@@ -594,6 +594,10 @@ priv fn Linker.exported(l: Linker, file: u64, name: str, mut trail: Trail) -> Me
             out.add(move one)
         } else if e.local == "*" || !e.source.is_empty() { out.add(l.imported(file, e.source, false, e.local, mut trail)) }
         else if e.end < 0 { out.add(l.lookup(file, e.local, e.at, mut trail)) }
+        else if e.of_class {
+            // A class without a name isn't a definition.
+            match m.classes.lookup(e.end) { .Some(id) => out.add(Meanings.of([id], "import")), .None => out.unsure = true }
+        }
         else if m.definitions.lookup("${e.end} ${if name == "=" { "exports" } else { name }}") is .Some(id) {
             out.add(Meanings.of([id], "import"))
         }

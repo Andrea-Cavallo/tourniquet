@@ -6,6 +6,8 @@ pub const MAX_DEPTH: u64 = 20
 /// How many definitions and files `impact` follows before it stops.
 priv const MAX_REACHED: u64 = 10000
 priv const MAX_TESTS: u64 = 50
+/// Unproven uses in one page: a common name has hundreds, and they are rarely what was asked for.
+priv const MAX_UNPROVEN: u64 = 20
 
 /// One place that uses a definition. `relation` is `call`, `reference` (used without calling it) or
 /// `import`; `status` and `method` are those of `Relation`.
@@ -302,8 +304,13 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
     sites.retain() { s => globs.allow(s.call.path) }
     maybe.retain() { s => globs.allow(s.call.path) }
     let count = maybe.len()
-    if possible { for s in maybe { sites.push(s.clone()) } }
-    let answer = call_page(mut db, meta, root, target, move sites, page)?
+    let shown = page.clone()
+    if possible {
+        let proven = sites.len()
+        shown.limit = std.num.min(page.limit, if page.offset < proven { proven - page.offset } else { 0 } + MAX_UNPROVEN)
+        for s in maybe { sites.push(s.clone()) }
+    }
+    let answer = call_page(mut db, meta, root, target, move sites, shown)?
     answer.possible = .Some(count)
     answer
 }

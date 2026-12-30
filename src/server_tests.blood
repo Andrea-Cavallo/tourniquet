@@ -18,7 +18,7 @@ test "MCP answers match the engine, with only protocol on stdout" {
             feed(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area","body":true}}}"#)
             feed(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"ara","limit":3}}}"#)
             feed(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"map","arguments":{}}}"#)
-            feed(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area","limit":0}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area","body":true,"max_lines":0}}}"#)
             feed(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"callers","arguments":{"target":"area","possible":true}}}"#)
             feed(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"callees","arguments":{"target":"a.js#use"}}}"#)
             feed(r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"impact","arguments":{"target":"area","depth":2}}}"#)
@@ -63,5 +63,36 @@ test "MCP answers follow the files without another call to index" {
         }
         // One update served both questions.
         assert lookup_symbol(root, "fresh", .None, ALL)?.revision == 2
+    }
+}
+
+test "MCP tools have plain schemas, and a page size out of range is brought back in" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let source = "function area() {}\n"
+        for i in 0..201 { source.push("function user$i() { area() }\n") }
+        put(root, "a.js", source)?
+        let _ = index_repository(root)?
+        provide { std.sys.Stdio.Capture } {
+            feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            feed(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99,"reason":"test"}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+            feed(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"callers","arguments":{"target":"area","limit":500}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"map","arguments":{"limit":0}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"map","arguments":{"limmit":1}}}"#)
+            serve(root)?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 5
+            assert lines[0].contains("\"protocolVersion\":\"2025-06-18\"")
+            // Some clients refuse this keyword; unknown arguments are still an error.
+            assert !lines[1].contains("additionalProperties")
+            assert lines[1].split("\"readOnlyHint\":true").len() == 7
+            assert lines[2].contains("\"total\":201,\"next_offset\":200")
+            assert !lines[3].contains("\"isError\":true")
+            assert lines[4].contains("\"isError\":true")
+        }
     }
 }
