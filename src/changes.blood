@@ -1,0 +1,513 @@
+namespace tourniquet
+
+/// What `impact --diff` compares the files on disk with.
+pub const DIFF_BASE: str = "HEAD"
+
+priv const MAX_CHANGES: u64 = 50
+/// Beyond this many pairs of removed and added files, renames aren't looked for.
+priv const MAX_RENAME_PAIRS: u64 = 1000
+
+/// One definition, or a file, that differs from the last commit.
+@derive(Eq, Show, std.Json)
+pub struct Change {
+    /// A symbol's identifier, or a path for a whole file or its top-level code.
+    pub id: str
+    /// `added`, `modified`, `removed`, `renamed`, or `depends`: unchanged, but it uses a name whose
+    /// import or top-level declaration changed.
+    pub change: str
+    /// The old path of a renamed file.
+    @std.Json(omit_empty)
+    pub from: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiffReport {
+    pub base: str
+    /// Empty when there are no commits yet: then every file is new.
+    @std.Json(omit_empty)
+    pub commit: str
+    /// Files with changes of each kind. All are compared together, as the files are on disk.
+    pub staged: u64
+    pub unstaged: u64
+    pub untracked: u64
+    pub changes: Vec<Change>
+    pub more_changes: u64
+    /// Files whose comparison may miss something, and why.
+    @std.Json(omit_empty)
+    pub partial: Vec<str>
+    /// Changed files in languages that aren't analyzed.
+    pub unsupported_changes: u64
+    /// Changed files of the Git repository outside the indexed folder.
+    pub outside_changes: u64
+}
+
+/// A changed definition to follow. Removed ones exist only in the last commit.
+pub struct Start { id: str, name: str, path: str }
+
+/// The working tree compared with the last commit.
+pub struct WorkingTree {
+    report: DiffReport
+    starts: Vec<Start>
+    /// Changed files as they were, under their old paths.
+    before: Vec<IndexedFile>
+    /// The same files as they are on disk, and their paths.
+    after: Vec<IndexedFile>
+    now: Vec<str>
+    /// New paths of renamed files, by the old ones.
+    renamed: Map<str, str>
+}
+
+/// The two sides of one changed file. A missing side has no source.
+priv struct Pair { old_path: str, path: str, old: Option<Vec<u8>>, new: Option<Vec<u8>>, unreadable: bool }
+
+/// Compares every file Git reports as changed below `root`. Whether a change is staged makes no
+/// difference: what counts is the file on disk, which is also what gets indexed.
+priv fn read_working_tree(root: str) -> WorkingTree needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+    try {
+        let repo = git.discover(root)?
+        let store = git.object.Store.open(repo)?
+        let head = git.refs.resolve_head_fmt(repo, store.format)?
+        let tree: Option<git.Oid> = match head { .Some(id) => .Some(store.peel_to_tree(id)?), .None => .None }
+        let work = WorkingTree {
+            report: DiffReport {
+                base: DIFF_BASE.clone(), commit: match head { .Some(id) => id.to_hex(), .None => "" }, staged: 0, unstaged: 0, untracked: 0,
+                changes: [], more_changes: 0, partial: [], unsupported_changes: 0, outside_changes: 0,
+            },
+            starts: [], before: [], after: [], now: [], renamed: Map.new<str, str>(),
+        }
+        work.declare_submodules(repo)
+        let pairs: Vec<Pair> = []
+        let seen: Set<str> = Set.new<str>()
+        let entries = git.status.status(repo, git.status.Options.default())?
+        let present = Map.new<str, str>()
+        for e in entries { if e.index != .Deleted { present.insert(std.text.lower(e.path), e.path.clone()) } }
+        for entry in entries {
+            if !entry.path.starts_with(repo.prefix) {
+                if seen.insert(entry.path.clone()) { work.report.outside_changes = work.report.outside_changes + 1 }
+                continue
+            }
+            let path = entry.path[repo.prefix.len()..entry.path.len()].clone()
+            if path == INDEX_DIR || path.starts_with("$INDEX_DIR/") { continue }
+            work.count(entry)
+            if entry.conflict != .None { work.report.partial.push("$path: has merge conflicts") }
+            // A file removed from Git's index but still there is listed twice.
+            if !seen.insert(path.clone()) { continue }
+            // On Windows `a.js`, renamed to `A.js`, still seems to be there.
+            let recased = entry.index == .Deleted && (present.lookup(std.text.lower(entry.path)) ?? entry.path.clone()) != entry.path
+            if work.read_pair(root, mut store, tree, entry.path, path, !recased) is .Some(pair) { pairs.push(move pair) }
+        }
+        work.match_renames(mut pairs)
+        let extractor = Extractor.new()?
+        for pair in pairs { work.compare(root, pair, mut extractor) }
+        work.finish()
+        work
+    } catch {
+        git.Error.NotARepo => fail Failure { message: "not a Git repository: `--diff` needs one" }
+        BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" }
+        std.sys.IoError { path, .. } => fail Failure { message: "can't read $path" }
+        e => fail Failure { message: "can't read the Git repository: $e" }
+    }
+}
+
+/// `git.status` doesn't look at submodules, though their files are indexed like any other.
+priv fn WorkingTree.declare_submodules(mut w: WorkingTree, repo: git.Repo) needs { std.sys.Fs } {
+    let config: Option<str> = try std.sys.Fs.read_text(std.path.join(repo.root, ".gitmodules"))
+    for line in (config ?? "").lines() {
+        let parts = line.split("=")
+        if parts.len() != 2 { continue }
+        let full = parts[1].trim()
+        if parts[0].trim() == "path" && full.starts_with(repo.prefix) { w.report.partial.push("${full[repo.prefix.len()..full.len()]}: submodules are not compared") }
+    }
+}
+
+priv fn WorkingTree.count(mut w: WorkingTree, entry: git.status.Entry) {
+    if entry.index != .Unchanged { w.report.staged = w.report.staged + 1 }
+    if entry.worktree == .Untracked { w.report.untracked = w.report.untracked + 1 }
+    else if entry.worktree != .Unchanged { w.report.unstaged = w.report.unstaged + 1 }
+}
+
+/// Both versions of a file, or `None` when there is nothing to compare.
+priv fn WorkingTree.read_pair(mut w: WorkingTree, root: str, mut store: git.object.Store, tree: Option<git.Oid>, full_path: str, path: str, on_disk: bool) -> Option<Pair> needs { std.sys.Fs } {
+    let pair = Pair { old_path: path.clone(), path: path.clone(), old: .None, new: .None, unreadable: false }
+    if tree is .Some(id) {
+        let found: Option<Committed> = try committed(mut store, id, full_path)
+        match found {
+            .Some(.File(source)) => pair.old = .Some(source.clone())
+            .Some(.Other) => { w.report.partial.push("$path: a link, not compared"); return .None }
+            .Some(.Missing) => pair.old = .None
+            .None => pair.unreadable = true
+        }
+    }
+    let file = std.path.join(root, path)
+    try {
+        if on_disk && std.sys.Fs.exists(file)? {
+            if std.sys.Fs.stat(file)?.len > MAX_FILE_BYTES {
+                if is_javascript(path) { w.report.partial.push("$path: larger than $MAX_FILE_BYTES bytes") } else { w.report.unsupported_changes = w.report.unsupported_changes + 1 }
+                return .None
+            }
+            pair.new = .Some(std.sys.Fs.read(file)?)
+        }
+    } catch {
+        std.sys.IoError { .. } => { w.report.partial.push("$path: can't be read"); return .None }
+    }
+    if !pair.unreadable && same_text(pair) { return .None }
+    if !is_javascript(path) { w.report.unsupported_changes = w.report.unsupported_changes + 1; return .None }
+    .Some(pair)
+}
+
+/// What the last commit has at a path. `Other` is a symbolic link or a submodule.
+priv enum Committed { File(Vec<u8>), Other, Missing }
+
+priv fn committed(mut store: git.object.Store, tree: git.Oid, path: str) -> Committed needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try {
+        let entry = store.read_tree_path(tree, path)?
+        if entry.is_file() { .File(store.read_blob(entry.oid)?) } else { .Other }
+    } catch {
+        git.Error.PathNotFound => .Missing
+        e => fail e
+    }
+}
+
+/// Whether only the line endings differ: with `core.autocrlf` they do on every checked out file.
+priv fn same_text(pair: Pair) -> bool {
+    match (pair.old, pair.new) {
+        (.Some(old), .Some(new)) => unix_lines(old.view_of()) == unix_lines(new.view_of())
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn unix_lines(source: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(source.len)
+    for i in 0..source.len { if !(source[i] == 13 && i + 1 < source.len && source[i + 1] == 10) { out.push(source[i]) } }
+    out
+}
+
+/// Joins a removed and an added file when at least half of their lines are the same, as Git does.
+/// ponytail: the first removed file takes its best match; pair by best score overall if that ever
+/// picks wrong.
+priv fn WorkingTree.match_renames(mut w: WorkingTree, mut pairs: Vec<Pair>) {
+    let removed = [at for at in 0..pairs.len() if pairs[at].new is .None]
+    let added = [at for at in 0..pairs.len() if pairs[at].old is .None && !pairs[at].unreadable]
+    if removed.is_empty() || added.is_empty() { return }
+    if removed.len() * added.len() > MAX_RENAME_PAIRS {
+        w.report.partial.push("too many files removed and added to look for renames")
+        return
+    }
+    let used: Set<u64> = Set.new<u64>()
+    for from in removed {
+        let .Some(old) = pairs[from].old else { continue }
+        let best: Option<u64> = .None
+        let best_score: u64 = 49
+        for to in added {
+            if used.contains(to) { continue }
+            let .Some(new) = pairs[to].new else { continue }
+            let score = similarity(unix_lines(old.view_of()).view_of(), unix_lines(new.view_of()).view_of())
+            if score > best_score { best = .Some(to); best_score = score }
+        }
+        let .Some(to) = best else { continue }
+        let _ = used.insert(to)
+        w.renamed.insert(pairs[from].path.clone(), pairs[to].path.clone())
+        pairs[to].old = .Some(old.clone())
+        pairs[to].old_path = pairs[from].path.clone()
+    }
+    pairs.retain() { p => p.new is .Some(_) || !w.renamed.contains(p.path) }
+}
+
+/// The share of equal lines, 0 to 100.
+priv fn similarity(a: [u8], b: [u8]) -> u64 {
+    let found = git.diff.diff_blobs(a, b, 0).stats
+    let all = found.equal * 2 + found.added + found.deleted
+    if all == 0 { 0 } else { found.equal * 200 / all }
+}
+
+priv fn WorkingTree.compare(mut w: WorkingTree, root: str, pair: Pair, mut extractor: Extractor) needs { std.sys.Fs } {
+    let old = side(pair.old_path, pair.old, mut extractor)
+    let new = side(pair.path, pair.new, mut extractor)
+    if pair.new is .Some(_) { w.now.push(pair.path.clone()); w.after.push(new.file.clone()) }
+    if old.file.facts.syntax_errors || new.file.facts.syntax_errors { w.report.partial.push("${pair.path}: has syntax errors, so some definitions may be missing") }
+    if pair.unreadable {
+        w.report.partial.push("${pair.path}: its committed version can't be read, so removed symbols are unknown")
+        w.record(pair.path, if pair.new is .Some(_) { "modified" } else { "removed" }, "")
+        w.start_file(new.file)
+        return
+    }
+    if pair.old is .Some(_) { w.before.push(old.file.clone()) }
+    if pair.new is .None { w.record(pair.path, "removed", ""); w.start_file(old.file); return }
+    if pair.old is .None { w.record(pair.path, "added", ""); w.start_file(new.file); return }
+    if pair.path != pair.old_path {
+        w.record(pair.path, "renamed", pair.old_path)
+        w.start(pair.path, "", pair.path)
+    }
+    let (removed_lines, added_lines) = changed_lines(old, new)
+    let before = old.touched(removed_lines.view_of())
+    let after = new.touched(added_lines.view_of())
+    let old_names: Set<str> = Set.new<str>()
+    for s in old.file.facts.symbols { let _ = old_names.insert(local_id(s.id, pair.old_path)) }
+    let new_names: Set<str> = Set.new<str>()
+    for s in new.file.facts.symbols { let _ = new_names.insert(local_id(s.id, pair.path)) }
+    let depends = new.users(root, before.names, after.names)
+    for s in new.file.facts.symbols {
+        let name = local_id(s.id, pair.path)
+        let change = if !old_names.contains(name) { "added" }
+            else if before.symbols.contains(name) || after.symbols.contains(name) { "modified" }
+            else if depends.contains(s.id) { "depends" }
+            else { continue }
+        w.record(s.id, change, "")
+        w.start_symbol(new.file, s)
+    }
+    for s in old.file.facts.symbols {
+        if new_names.contains(local_id(s.id, pair.old_path)) { continue }
+        w.record(s.id, "removed", "")
+        w.start_symbol(old.file, s)
+    }
+    if before.top_level || after.top_level || depends.contains(pair.path) {
+        w.record(pair.path, "modified", "")
+        w.start(pair.path, "", pair.path)
+    }
+}
+
+/// `#Outer.name`, the same in every version and place of a file.
+priv fn local_id(id: str, path: str) -> str { id[path.len()..id.len()].clone() }
+
+priv fn WorkingTree.record(mut w: WorkingTree, id: str, change: str, from: str) {
+    w.report.changes.push(Change { id: id.clone(), change: change.clone(), from: from.clone() })
+}
+
+priv fn WorkingTree.start(mut w: WorkingTree, id: str, name: str, path: str) {
+    w.starts.push(Start { id: id.clone(), name: name.clone(), path: path.clone() })
+}
+
+/// The symbol with all it contains, as `impact` does for one symbol.
+priv fn WorkingTree.start_symbol(mut w: WorkingTree, file: IndexedFile, symbol: Symbol) {
+    for s in file.facts.symbols {
+        if s.start_byte >= symbol.start_byte && s.end_byte <= symbol.end_byte { w.start(s.id, s.name, file.path) }
+    }
+}
+
+priv fn WorkingTree.start_file(mut w: WorkingTree, file: IndexedFile) {
+    w.start(file.path, "", file.path)
+    for s in file.facts.symbols { w.start(s.id, s.name, file.path) }
+}
+
+/// Sorts the changes, and leaves out what an added or removed definition contains.
+priv fn WorkingTree.finish(mut w: WorkingTree) {
+    let whole: Set<str> = Set.new<str>()
+    for c in w.report.changes { if c.change is "added" | "removed" { let _ = whole.insert("${c.change} ${c.id}") } }
+    let kept = [c.clone() for c in w.report.changes if !inside(whole, c)]
+    kept.sort_by() { (a: Change, b: Change) -> std.Ordering => if a.id != b.id { a.id.cmp(b.id) } else { a.change.cmp(b.change) } }
+    kept.dedup()
+    let shown = std.num.min(kept.len(), MAX_CHANGES)
+    w.report.more_changes = kept.len() - shown
+    w.report.changes = kept.slice(0, shown)
+}
+
+priv fn inside(whole: Set<str>, c: Change) -> bool {
+    let bytes = std.bytes.of_str(c.id)
+    let in_symbol = false
+    for at in 0..bytes.len() {
+        if bytes[at] == '#' { in_symbol = true }
+        if (bytes[at] == '#' || (in_symbol && bytes[at] == '.')) && whole.contains("${c.change} ${c.id[0..at]}") { return true }
+    }
+    false
+}
+
+/// One version of a file, ready to be asked what its changed lines belong to.
+priv struct Side { file: IndexedFile, source: Vec<u8> }
+
+priv fn side(path: str, source: Option<Vec<u8>>, mut extractor: Extractor) -> Side {
+    let bytes: Vec<u8> = match source { .Some(b) => unix_lines(b.view_of()), .None => [] }
+    let facts = extractor.extract(path, bytes.view_of())
+    Side { file: IndexedFile { path: path.clone(), status: "ok", fingerprint: "", facts }, source: bytes }
+}
+
+/// Lines only in the old version, and lines only in the new one, counted from 1.
+priv fn changed_lines(old: Side, new: Side) -> (Vec<i64>, Vec<i64>) {
+    let removed: Vec<i64> = []
+    let added: Vec<i64> = []
+    let found = git.diff.diff_blobs(old.source.view_of(), new.source.view_of(), 0)
+    if found.is_binary {
+        // A NUL byte somewhere: Git compares such files as a whole.
+        for line in 1..line_starts(old.source.view_of()).len().to_i64() + 1 { removed.push(line) }
+        for line in 1..line_starts(new.source.view_of()).len().to_i64() + 1 { added.push(line) }
+        return (removed, added)
+    }
+    for e in found.edits {
+        if e.b_len == 0 { for i in 0..e.a_len { removed.push((e.a_start + i).to_i64() + 1) } }
+        if e.a_len == 0 { for i in 0..e.b_len { added.push((e.b_start + i).to_i64() + 1) } }
+    }
+    (removed, added)
+}
+
+/// What some lines of a file belong to.
+priv struct Touched {
+    /// Local ids of the innermost definitions.
+    symbols: Set<str>
+    /// Names imported or declared on lines outside every definition.
+    names: Set<str>
+    /// Code that runs when the file is loaded.
+    top_level: bool
+}
+
+/// ponytail: works by line, so when several statements share one, as in minified code, code next to
+/// a definition counts as part of it.
+priv fn Side.touched(s: Side, lines: [i64]) -> Touched {
+    let out = Touched { symbols: Set.new<str>(), names: Set.new<str>(), top_level: false }
+    let facts = s.file.facts
+    let text = text_of(s.source.view_of()).split("\n")
+    let on_line = Map.new<i64, Vec<u64>>()
+    let from_source = Map.new<str, Vec<u64>>()
+    let starts = line_starts(s.source.view_of())
+    for at in 0..facts.names.bindings.len() {
+        let b = facts.names.bindings[at]
+        append<i64>(mut on_line, line_at(starts.view_of(), b.at), at)
+        if !b.source.is_empty() { append<str>(mut from_source, b.source, at) }
+    }
+    let imports = Map.new<i64, Vec<u64>>()
+    for at in 0..facts.imports.len() { if facts.imports[at].kind != "export" { append<i64>(mut imports, facts.imports[at].line, at) } }
+    for line in lines {
+        let around = [at for at in 0..facts.symbols.len() if facts.symbols[at].start_line <= line && line <= facts.symbols[at].end_line]
+        for at in around {
+            let one = facts.symbols[at]
+            let edge = one.start_line == line || one.end_line == line
+            let innermost = !around.any({ i => i != at && facts.symbols[i].start_byte >= one.start_byte && facts.symbols[i].end_byte <= one.end_byte })
+            // A definition that starts on this line may have changed next to the one inside it.
+            if edge || innermost { let _ = out.symbols.insert(local_id(one.id, s.file.path)) }
+        }
+        let shown = if line.to_u64() <= text.len() { text[line.to_u64() - 1].trim() } else { "" }
+        if around.is_empty() && is_code(shown) {
+            let changed = on_line.lookup(line) ?? []
+            for i in imports.lookup(line) ?? [] { for at in from_source.lookup(facts.imports[i].source) ?? [] { changed.push(at) } }
+            touch_top_level(facts.names, changed, shown, mut out)
+        }
+    }
+    out
+}
+
+/// `changed` are the bindings declared on the line, or imported by it.
+priv fn touch_top_level(names: Names, changed: Vec<u64>, shown: str, mut out: Touched) {
+    let imports_only = false
+    for at in changed {
+        let _ = out.names.insert(names.bindings[at].name.clone())
+        if !names.bindings[at].source.is_empty() { imports_only = true }
+    }
+    // The first line of an import that goes on below.
+    if !imports_only && !(shown.starts_with("import") && shown.ends_with("{")) { out.top_level = true }
+}
+
+/// The byte each line starts at.
+priv fn line_starts(source: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = [0]
+    for i in 0..source.len { if source[i] == 10 { out.push(i.to_i64() + 1) } }
+    out
+}
+
+/// The line, counted from 1, that byte `at` is on.
+priv fn line_at(starts: [i64], at: i64) -> i64 {
+    let low: u64 = 0
+    let high = starts.len
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if starts[middle] <= at { low = middle } else { high = middle }
+    }
+    low.to_i64() + 1
+}
+
+/// False for blank lines and for lines that look like nothing but a comment.
+priv fn is_code(line: str) -> bool {
+    if line.is_empty() || line.starts_with("//") || line == "*" || line == "*/" || line.starts_with("* ") { return false }
+    if line.starts_with("/*") { return line.contains("*/") && !line.ends_with("*/") }
+    true
+}
+
+/// Definitions of this version, or its path for top-level code, that use one of the names changed at
+/// the top level: `after` are declared there now, `before` were.
+priv fn Side.users(s: Side, root: str, before: Set<str>, after: Set<str>) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new<str>()
+    if before.is_empty() && after.is_empty() { return out }
+    let names = s.file.facts.names
+    let known = KnownFiles.new([s.file.clone()])
+    let module = Module.new(root, s.file, mut known)
+    let uses: Vec<CallSite> = []
+    let declared: Set<i64> = Set.new<i64>()
+    for b in names.bindings { let _ = declared.insert(b.at) }
+    for u in names.uses {
+        let name = if u.owner.is_empty() { u.name } else { u.owner }
+        if !before.contains(name) && !after.contains(name) { continue }
+        if u.owner.is_empty() && declared.contains(u.start) { continue }
+        let scope: Option<u64> = match module.names.lookup(name) {
+            .Some(number) => declaring_scope(names, module, names.scope_at(u.start), number)
+            .None => .None
+        }
+        // A closer declaration hides the one that changed; with none left, the name lost its own.
+        if (scope ?? 0) != 0 { continue }
+        uses.push(CallSite { caller: "", callee: name.clone(), receiver: "", line: u.line, start_byte: u.start, end_byte: u.end, callee_end: u.end })
+    }
+    uses.sort_by() { (a: CallSite, b: CallSite) -> std.Ordering => a.start_byte.cmp(b.start_byte) }
+    assign_callers(s.file.path, s.file.facts.symbols.view_of(), mut uses)
+    for u in uses { let _ = out.insert(u.caller.clone()) }
+    out
+}
+
+/// The uses that led somewhere else in the last commit, by where they led: to something removed,
+/// moved or no longer exported. Nothing in the index can tell, as those uses are lost there. Both
+/// versions of the repository are resolved in full, because exports pass through other files.
+/// ponytail: parses every file, about 0.5 s for 381 of them; hand over what the MCP server and
+/// `watch` have already parsed if that hurts. `package.json` is read as it is now.
+pub fn WorkingTree.previous_uses(w: WorkingTree, root: str) -> Map<str, Vec<Call>> needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+    let out = Map.new<str, Vec<Call>>()
+    if w.before.is_empty() { return out }
+    let extractor = try { Extractor.new()? } catch { BadGrammar { reason } => fail Failure { message: "JavaScript grammar: $reason" } }
+    let reader = Indexer.new(root)
+    let same = [reader.read_file(path, .None, mut extractor) for path in discover(root).paths if !w.now.contains(path)]
+    let now = whole_graph(root, same.clone(), w.after)
+    let then = whole_graph(root, move same, w.before)
+    let uses: Set<str> = Set.new<str>()
+    let imports = Map.new<str, str>()
+    for at in 0..now.files.len() {
+        for i in now.files[at].facts.imports { imports.insert("${now.files[at].path}\n${i.source}", now.import_target(at, i.source).target.clone()) }
+        for u in now.relations(at) { let _ = uses.insert(use_key(u, u.site.caller, u.target)) }
+    }
+    for at in 0..then.files.len() {
+        let path = then.files[at].path.clone()
+        for i in then.files[at].facts.imports {
+            let to = then.import_target(at, i.source)
+            // An import that is gone altogether is a change of the file itself.
+            let .Some(leads) = imports.lookup("${w.path_now(path)}\n${i.source}") else { continue }
+            if !to.target.is_empty() && leads != w.path_now(to.target) { w.keep_use(mut out, to.target, past_use(path, path, i.line, "imported", to.status)) }
+        }
+        for u in then.relations(at) {
+            if u.target.is_empty() || uses.contains(use_key(u, w.id_now(u.site.caller), w.id_now(u.target))) { continue }
+            w.keep_use(mut out, u.target, past_use(path, u.site.caller, u.site.line, if u.kind == "call" { "called" } else { "used" }, u.status))
+        }
+    }
+    out
+}
+
+priv fn whole_graph(root: str, move same: Vec<IndexedFile>, changed: Vec<IndexedFile>) -> Linker needs { std.sys.Fs } {
+    for f in changed { same.push(f.clone()) }
+    same.sort_by() { (a: IndexedFile, b: IndexedFile) -> std.Ordering => a.path.cmp(b.path) }
+    Linker.new(root, move same)
+}
+
+/// The same for one use in both versions, wherever its line moved.
+priv fn use_key(u: Relation, caller: str, target: str) -> str { "$caller\n${u.site.receiver}\n${u.site.callee}\n$target" }
+
+priv fn WorkingTree.path_now(w: WorkingTree, path: str) -> str { w.renamed.lookup(path) ?? path.clone() }
+
+priv fn WorkingTree.id_now(w: WorkingTree, id: str) -> str {
+    let end = id.find("#") ?? id.len()
+    "${w.path_now(id[0..end].clone())}${id[end..id.len()]}"
+}
+
+/// Files renamed since are given their new name, to be found in the index.
+priv fn WorkingTree.keep_use(w: WorkingTree, mut out: Map<str, Vec<Call>>, target: str, use: Call) {
+    let now = w.path_now(use.path)
+    let uses = out.lookup(target) ?? []
+    uses.push(Call { caller: "$now${local_id(use.caller, use.path)}", path: now, ..use.clone() })
+    out.insert(target.clone(), move uses)
+}
+
+priv fn past_use(path: str, caller: str, line: i64, relation: str, status: str) -> Call {
+    Call { caller: caller.clone(), expression: "", path: path.clone(), line, relation: relation.clone(), status: status.clone(), method: "", targets: [], source: "" }
+}

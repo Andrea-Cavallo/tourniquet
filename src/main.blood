@@ -80,10 +80,12 @@ pub enum Cli {
         @cli.Command(help: "Print JSON")
         json: bool,
     },
-    /// Show what a change to a symbol or file could affect, with tests to run.
+    /// Show what a change to a symbol or file, or the changes since the last commit, could affect.
     Impact {
-        @cli.Command(positional, help: "Identifier, path or unambiguous name")
-        target: str,
+        @cli.Command(positional, help: "Identifier, path or unambiguous name; not with --diff")
+        target: Option<str>,
+        @cli.Command(help: "Start from what changed since the last commit: staged, unstaged and untracked")
+        diff: bool,
         @cli.Command(help: "Steps to follow, 1 to 20", default: "3", value_name: "N")
         depth: u64,
         @cli.Command(help: "Only files matching this glob, or not matching it after `!`; repeatable", value_name: "GLOB")
@@ -127,10 +129,11 @@ pub fn run(root: str, args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Clock, 
             .Search { query, glob, limit, offset, json } => print_symbols(search_symbols(root, query, Page { limit, offset, glob })?, json)?
             .Callers { target, possible, glob, limit, offset, json } => print_calls(find_callers(root, target, possible, Page { limit, offset, glob })?, target, json)?
             .Callees { target, limit, offset, json } => print_calls(find_callees(root, target, Page { limit, offset })?, target, json)?
-            .Impact { target, depth, glob, limit, offset, json } => {
-                let impact = find_impact(root, target, depth, Page { limit, offset, glob })?
-                print(if json { std.json.encode(impact) } else { impact_text(impact, target) })?
-                if impact.affected.is_empty() { 1 } else { 0 }
+            .Impact { target, diff, depth, glob, limit, offset, json } => {
+                let impact = answer_impact(root, target, diff, depth, Page { limit, offset, glob })?
+                print(if json { std.json.encode(impact) } else { impact_text(impact, target ?? "") })?
+                let changed = match impact.diff { .Some(d) => !d.changes.is_empty(), .None => false }
+                if impact.affected.is_empty() && !changed { 1 } else { 0 }
             }
             .Watch => { watch_repository(root)?; 0 }
             .Mcp => { serve(root)?; 0 }

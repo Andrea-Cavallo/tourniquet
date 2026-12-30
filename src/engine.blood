@@ -116,7 +116,7 @@ pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.
 }
 
 /// `known` is where the last update left this file.
-priv fn Indexer.read_file(x: Indexer, path: str, known: Option<u64>, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
+pub fn Indexer.read_file(x: Indexer, path: str, known: Option<u64>, mut extractor: Extractor) -> IndexedFile needs { std.sys.Fs } {
     let full = std.path.join(x.root, path)
     let source = try {
         if std.sys.Fs.stat(full)?.len > MAX_FILE_BYTES {

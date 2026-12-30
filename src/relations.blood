@@ -56,7 +56,8 @@ pub struct Affected {
     /// False when a step of `path` is ambiguous.
     pub certain: bool
     /// How it reaches the target: `c.js#c:9 calls b.js#b:4 uses a.js#a`. Each line number is where,
-    /// in that symbol's file, the next step is taken.
+    /// in that symbol's file, the next step is taken. `called`, `used` and `imported` are steps of
+    /// the last commit, to something that was removed or moved since.
     pub path: str
     pub source: str
 }
@@ -72,6 +73,9 @@ pub struct ImpactPage {
     pub revision: i64
     @std.Json(omit_empty)
     pub target: Option<str>
+    /// With `diff`, instead of a target: what changed since the last commit.
+    @std.Json(omit_empty)
+    pub diff: Option<DiffReport>
     pub total: u64
     @std.Json(omit_empty)
     pub next_offset: Option<u64>
@@ -114,10 +118,58 @@ pub fn find_callees(root: str, target: str, page: Page) -> CallPage needs { std.
 /// Everything that reaches a symbol or a file through calls, references and imports, nearest first.
 pub fn find_impact(root: str, target: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     check_page(page)?
-    if depth == 0 || depth > MAX_DEPTH { fail Failure { message: "depth must be between 1 and $MAX_DEPTH" } }
-    let (answer, outdated) = about<ImpactPage>(root, target) { mut db, meta, asked => try impact_in(mut db, meta, root, asked, depth, page) }?
+    check_depth(depth)?
+    let (answer, outdated) = about<ImpactPage>(root, target) { mut db, meta, asked => try {
+        let starts = if asked.ids.is_empty() { [] } else { starting_points(mut db, asked)? }
+        let answer = impact_in(mut db, meta, root, starts, Map.new<str, Vec<Call>>(), [asked.file.clone()], depth, page)?
+        answer.target = asked.id()
+        answer
+    } }?
     answer.outdated_files = .Some(outdated)
     answer
+}
+
+/// The same for everything that differs between the last commit and the files on disk.
+pub fn find_diff_impact(root: str, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+    check_page(page)?
+    check_depth(depth)?
+    let work = read_working_tree(root)?
+    let previous = work.previous_uses(root)?
+    let (answer, indexed) = with_index<(ImpactPage, Map<str, str>)>(root) { mut db, meta => try {
+        let starts = [Reached { id: s.id.clone(), name: s.name.clone(), file: s.path.clone(), fingerprint: "", depth: 0, certain: true, from: 0, step: "" } for s in work.starts]
+        // What only uses of the last commit led to: who uses it now is not affected.
+        for id in previous.keys() {
+            starts.push(Reached { past: true, id: id.clone(), name: "", file: id.clone(), fingerprint: "", depth: 0, certain: true, from: 0, step: "" })
+        }
+        let files: Vec<str> = []
+        for s in work.starts { if !files.contains(s.path) { files.push(s.path.clone()) } }
+        (impact_in(mut db, meta, root, starts, previous, files, depth, page)?, fingerprints(mut db)?)
+    } }?
+    let report = work.report.clone()
+    let now = work.now
+    for path in now { if indexed.lookup(path) is .None { report.partial.push("$path: not in the index") } }
+    report.partial.sort()
+    // A changed test is worth running too.
+    for path in now {
+        if is_test(path) && !answer.tests.any({ t => t.path == path }) { answer.tests.push(TestCandidate { path: path.clone(), reason: "changed" }) }
+    }
+    answer.tests.sort_by() { (a: TestCandidate, b: TestCandidate) -> std.Ordering => a.path.cmp(b.path) }
+    answer.diff = .Some(report)
+    answer.outdated_files = .Some(outdated_files(root, indexed))
+    answer
+}
+
+/// Either a target or the diff, as the CLI and MCP take them.
+pub fn answer_impact(root: str, target: Option<str>, diff: bool, depth: u64, page: Page) -> ImpactPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+    match (target, diff) {
+        (.Some(name), false) => find_impact(root, name, depth, page)?
+        (.None, true) => find_diff_impact(root, depth, page)?
+        _ => fail Failure { message: "impact needs either a target or `diff`" }
+    }
+}
+
+priv fn check_depth(depth: u64) fails { Failure } {
+    if depth == 0 || depth > MAX_DEPTH { fail Failure { message: "depth must be between 1 and $MAX_DEPTH" } }
 }
 
 /// Answers a question about the one thing called `name`, on one snapshot of the index, and counts the
@@ -264,25 +316,33 @@ priv fn call_page(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
 }
 
 /// A place `impact` has reached, and the step that led there from `from`.
-priv struct Reached { id: str, name: str, file: str, fingerprint: str, depth: u64, certain: bool, from: u64, step: str }
+priv struct Reached { past: bool = false, id: str, name: str, file: str, fingerprint: str, depth: u64, certain: bool, from: u64, step: str }
 
-priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, depth: u64, page: Page) -> ImpactPage needs { std.sys.Fs } fails { bsqlite.Error } {
+/// `starts` are what changes, with all it contains. `previous` has uses that the index can't know.
+priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, starts: Vec<Reached>, previous: Map<str, Vec<Call>>, files: Vec<str>, depth: u64, page: Page) -> ImpactPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let answer = ImpactPage {
-        revision: meta.revision, target: target.id(), total: 0, next_offset: .None, deeper: false, possible: 0,
+        revision: meta.revision, target: .None, diff: .None, total: 0, next_offset: .None, deeper: false, possible: 0,
         computed_calls: meta.computed_calls, incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported,
         outdated_files: .None, affected: [], tests: [], more_tests: 0,
     }
-    if target.ids.is_empty() { return answer }
-    let reached = starting_points(mut db, target)?
-    let starts = reached.len()
+    if starts.is_empty() { return answer }
+    let reached: Vec<Reached> = []
     let seen: Set<str> = Set.new<str>()
-    for r in reached { let _ = seen.insert(r.id.clone()) }
+    for s in starts {
+        // What `past` stands for may be affected itself.
+        if if s.past { !seen.contains(s.id) } else { seen.insert(s.id.clone()) } { reached.push(s.clone()) }
+    }
+    let first = reached.len()
     let next: u64 = 0
     while next < reached.len() {
         let here = reached[next].clone()
         // ponytail: keeps the first shortest path; one of the same length without ambiguous steps
         // may exist.
-        for site in uses_of(mut db, here.id, here.id == here.file)? {
+        let sites = if here.past { [] } else { uses_of(mut db, here.id, here.id == here.file)? }
+        for call in previous.lookup(here.id) ?? [] {
+            if indexed_fingerprint(mut db, call)? is .Some(fingerprint) { sites.push(Site { call: call.clone(), target: here.id.clone(), fingerprint }) }
+        }
+        for site in sites {
             if seen.contains(site.call.caller) { continue }
             if here.depth == depth || reached.len() >= MAX_REACHED { answer.deeper = true; break }
             let _ = seen.insert(site.call.caller.clone())
@@ -297,7 +357,7 @@ priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
     // Applied last: a path to a wanted file can go through others.
     let globs = page.globs()
     answer.possible = count_possible(mut db, reached.view_of(), seen, globs)?
-    let order: Vec<u64> = [at for at in starts..reached.len() if globs.allow(reached[at].file)]
+    let order: Vec<u64> = [at for at in first..reached.len() if globs.allow(reached[at].file)]
     order.sort_by() { (a: u64, b: u64) -> std.Ordering =>
         if reached[a].depth != reached[b].depth { reached[a].depth.cmp(reached[b].depth) } else { reached[a].id.cmp(reached[b].id) }
     }
@@ -310,7 +370,7 @@ priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
             id: r.id.clone(), depth: r.depth, certain: r.certain, path: path_to(reached.view_of(), order[at]), source: sources.state(r.file, r.fingerprint),
         })
     }
-    let tests = candidate_tests(mut db, target.file, reached.view_of(), order.view_of())?
+    let tests = candidate_tests(mut db, files, reached.view_of(), order.view_of())?
     let shown = std.num.min(tests.len(), MAX_TESTS)
     answer.more_tests = tests.len() - shown
     answer.tests = tests.slice(0, shown)
@@ -336,6 +396,13 @@ priv fn starting_points(mut db: bsqlite.Database, target: Target) -> Vec<Reached
     out
 }
 
+/// The fingerprint of the file a caller is in, or `None` when that caller is no longer there.
+priv fn indexed_fingerprint(mut db: bsqlite.Database, call: Call) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = if call.caller == call.path { db.query_params("SELECT fingerprint FROM files WHERE path = ?", [text(call.path)])? }
+        else { db.query_params("SELECT f.fingerprint FROM symbols s JOIN files f ON f.path = s.path WHERE s.id = ?", [text(call.caller)])? }
+    if rows.len() == 0 { .None } else { .Some(text_cell(rows, 0, 0)?) }
+}
+
 /// Empty for a file.
 priv fn symbol_name(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT name FROM symbols WHERE id = ?", [text(id)])?
@@ -343,7 +410,7 @@ priv fn symbol_name(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs
 }
 
 priv fn step_text(call: Call) -> str {
-    let verb = match call.relation { "call" => "calls", "import" => "imports", _ => "uses" }
+    let verb = match call.relation { "call" => "calls", "import" => "imports", "reference" => "uses", past => past }
     "${call.caller}:${call.line} ${if call.status == "resolved" { "" } else { "perhaps " }}$verb"
 }
 
@@ -368,8 +435,8 @@ priv fn count_possible(mut db: bsqlite.Database, reached: [Reached], ids: Set<st
     total
 }
 
-/// Test files that reach the target, and those named after its file.
-priv fn candidate_tests(mut db: bsqlite.Database, file: str, reached: [Reached], order: [u64]) -> Vec<TestCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Test files that reach what changes, and those named after its files.
+priv fn candidate_tests(mut db: bsqlite.Database, files: Vec<str>, reached: [Reached], order: [u64]) -> Vec<TestCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: Vec<TestCandidate> = []
     let seen: Set<str> = Set.new<str>()
     for at in order {
@@ -379,8 +446,9 @@ priv fn candidate_tests(mut db: bsqlite.Database, file: str, reached: [Reached],
     let rows = db.query("SELECT path FROM files")?
     for row in 0..rows.len() {
         let path = text_cell(rows, row, 0)?
-        if path != file && is_test(path) && subject(path) == subject(file) && seen.insert(path.clone()) {
-            out.push(TestCandidate { path, reason: "named after $file" })
+        if !is_test(path) { continue }
+        for file in files {
+            if path != file && subject(path) == subject(file) && seen.insert(path.clone()) { out.push(TestCandidate { path: path.clone(), reason: "named after $file" }) }
         }
     }
     out.sort_by() { (a: TestCandidate, b: TestCandidate) -> std.Ordering => a.path.cmp(b.path) }

@@ -40,7 +40,7 @@ priv fn Meanings.add(mut m: Meanings, move other: Meanings) {
 }
 
 /// One file's facts, arranged for lookup.
-priv struct Module {
+pub struct Module {
     /// Definitions by where they end and their name: a declaration and its symbol end together.
     definitions: Map<str, str>
     /// Classes by where they end, as their bodies do.
@@ -83,7 +83,7 @@ pub fn Linker.new(root: str, move files: Vec<IndexedFile>) -> Linker needs { std
     linker
 }
 
-priv fn Module.new(root: str, file: IndexedFile, mut known: KnownFiles) -> Module needs { std.sys.Fs } {
+pub fn Module.new(root: str, file: IndexedFile, mut known: KnownFiles) -> Module needs { std.sys.Fs } {
     let names = file.facts.names
     let m = Module {
         definitions: Map.new<str, str>(), classes: Map.new<i64, str>(), variables: Set.new<str>(), names: Map.new<str, u64>(),

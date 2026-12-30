@@ -1,6 +1,6 @@
 namespace tourniquet
 
-/// The files worth indexing, chosen like `rg` does: ignore files apply and hidden entries are
+/// The files worth indexing, chosen like a search tool does: ignore files apply and hidden entries are
 /// skipped. To exclude more, list it in `.ignore`.
 pub struct Discovery {
     /// Relative to the root, with `/` separators, sorted.

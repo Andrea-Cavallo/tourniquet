@@ -45,8 +45,11 @@ priv fn calls_text(page: CallPage, asked: str) -> str {
 }
 
 priv fn impact_text(page: ImpactPage, asked: str) -> str {
-    let .Some(target) = page.target else { return "no symbol or file called $asked\n${coverage(page.incomplete_files, page.unsupported_files, page.outdated_files)}" }
-    let out = "$target\n"
+    let out = match (page.diff, page.target) {
+        (.Some(diff), _) => diff_text(diff)
+        (.None, .Some(target)) => "$target\n"
+        _ => return "no symbol or file called $asked\n${coverage(page.incomplete_files, page.unsupported_files, page.outdated_files)}"
+    }
     for a in page.affected {
         out.push("depth ${a.depth}  ${a.path}${source_note(a.source)}\n")
     }
@@ -57,6 +60,17 @@ priv fn impact_text(page: ImpactPage, asked: str) -> str {
     if page.possible > 0 { out.push("not proven: ${page.possible} other uses of these names may be affected (`callers --possible` lists them)\n") }
     out.push(computed(page.computed_calls))
     out.push(coverage(page.incomplete_files, page.unsupported_files, page.outdated_files))
+    out
+}
+
+priv fn diff_text(d: DiffReport) -> str {
+    let commit = if d.commit.is_empty() { "no commits yet" } else { d.commit[0..12].clone() }
+    let out = "files on disk against ${d.base} ($commit): ${d.staged} staged, ${d.unstaged} unstaged, ${d.untracked} untracked\n"
+    for c in d.changes { out.push("${c.change} ${c.id}${if c.from.is_empty() { "" } else { " (was ${c.from})" }}\n") }
+    if d.more_changes > 0 { out.push("... ${d.more_changes} more changes\n") }
+    for p in d.partial { out.push("partly compared: $p\n") }
+    if d.unsupported_changes > 0 { out.push("not compared: ${d.unsupported_changes} changed files that aren't JavaScript\n") }
+    if d.outside_changes > 0 { out.push("not compared: ${d.outside_changes} changed files outside this folder\n") }
     out
 }
 

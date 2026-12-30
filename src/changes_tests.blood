@@ -1,0 +1,309 @@
+namespace tourniquet
+
+priv fn put_object(root: str, kind: git.ObjectKind, payload: [u8]) -> git.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = git.Oid.hash_object(.Sha1, kind, payload)
+    let hex = id.to_hex()
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("${kind.name()} ${payload.len}")
+    raw.push_byte(0)
+    raw.push_bytes(payload)
+    let folder = std.path.join(root, ".git/objects/${hex[0..2]}")
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write_atomic(std.path.join(folder, hex[2..hex.len()].clone()), std.compress.deflate.deflate_zlib(raw.view_of()).view_of())?
+    id
+}
+
+/// Commits `files`, all in the top folder, as Git would, but leaves no Git index behind.
+priv fn commit(root: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sorted = files.to_vec()
+    sorted.sort_by() { (a: (str, str), b: (str, str)) -> std.Ordering => a.0.cmp(b.0) }
+    let tree = std.bytes.Bytes.new()
+    for (path, source) in sorted {
+        put(root, path, source)?
+        let blob = put_object(root, .Blob, std.bytes.of_str(source))?
+        tree.push_str("100644 $path")
+        tree.push_byte(0)
+        for i in 0..blob.raw_len() { tree.push_byte(blob.byte(i)) }
+    }
+    let tree_id = put_object(root, .Tree, tree.view_of())?
+    let text = "tree ${tree_id.to_hex()}\nauthor T <t@t> 1700000000 +0000\ncommitter T <t@t> 1700000000 +0000\n\nfirst\n"
+    let commit_id = put_object(root, .Commit, std.bytes.of_str(text))?
+    put(root, ".git/HEAD", "ref: refs/heads/main\n")?
+    put(root, ".git/refs/heads/main", "${commit_id.to_hex()}\n")?
+}
+
+priv fn changed(page: ImpactPage) -> Vec<str> {
+    let .Some(d) = page.diff else { return ["no diff"] }
+    ["${c.change} ${c.id}${if c.from.is_empty() { "" } else { " from ${c.from}" }}" for c in d.changes]
+}
+
+priv fn paths(page: ImpactPage) -> Vec<str> { [a.path.clone() for a in page.affected] }
+
+test "a diff maps changed lines to the innermost symbols and what reaches them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [
+            ("a.js", "// one\nexport function kept() {\n  return 1;\n}\nexport function edited() {\n  return 1;\n}\nexport const LIMIT = 1;\n"),
+            ("b.js", "import { kept, edited, LIMIT } from './a.js';\nexport function b() { edited(); }\nexport function c() { kept(); }\nexport function d() { return LIMIT; }\n"),
+            ("b.test.js", "import { b } from './b.js';\nb();\n"),
+        ])?
+        let _ = index_repository(root)?
+        let clean = find_diff_impact(root, 3, ALL)?
+        assert changed(clean).is_empty()
+        assert clean.total == 0
+
+        // Line endings, comments and blank lines between definitions change nothing.
+        put(root, "a.js", "// two\r\n\r\nexport function kept() {\r\n  return 1;\r\n}\r\nexport function edited() {\r\n  return 1;\r\n}\r\nexport const LIMIT = 1;\r\n")?
+        let _ = index_repository(root)?
+        assert changed(find_diff_impact(root, 3, ALL)?).is_empty()
+
+        put(root, "a.js", "// one\nexport function kept() {\n  return 1;\n}\nexport function edited() {\n  return 2;\n}\nexport const LIMIT = 2;\nexport function fresh() {}\n")?
+        let _ = index_repository(root)?
+        let page = find_diff_impact(root, 3, ALL)?
+        assert changed(page) == ["modified a.js#LIMIT", "modified a.js#edited", "added a.js#fresh"]
+        assert paths(page) == ["b.js#b:2 calls a.js#edited", "b.js#d:4 uses a.js#LIMIT", "b.test.js:2 calls b.js#b:2 calls a.js#edited"]
+        assert [t.path.clone() for t in page.tests] == ["b.test.js"]
+        let .Some(d) = page.diff else { assert false; return }
+        assert d.base == "HEAD"
+        assert d.commit.len() == 40
+        assert page.outdated_files == .Some(0)
+        assert (try find_diff_impact(root, 0, ALL)).is_err()
+    }
+}
+
+test "removed definitions affect who used them at the last commit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [
+            ("a.js", "export function gone() {}\nexport function stays() {}\n"),
+            ("b.js", "import { gone } from './a.js';\nexport function b() { gone(); }\nexport function other(x) { x.gone(); }\n"),
+            ("c.js", "import { b } from './b.js';\nexport function c() { b(); }\n"),
+            ("old.js", "export function lost() {}\n"),
+            ("user.js", "import { lost } from './old.js';\nexport function user() { lost(); }\n"),
+        ])?
+        put(root, "a.js", "export function stays() {}\n")?
+        std.sys.Fs.remove(std.path.join(root, "old.js"))?
+        let _ = index_repository(root)?
+        let page = find_diff_impact(root, 3, ALL)?
+        assert changed(page) == ["removed a.js#gone", "removed old.js"]
+        assert paths(page) == ["b.js#b:2 called a.js#gone", "user.js:1 imported old.js", "user.js#user:2 called old.js#lost", "c.js#c:2 calls b.js#b:2 called a.js#gone"]
+        // `x.gone()` can't be tied to anything, and is counted instead.
+        assert page.possible > 0
+    }
+}
+
+test "a renamed file keeps its symbols, and importers of the old name are affected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [
+            ("old.js", "export function f() {\n  return 1;\n}\nexport function g() {\n  return 1;\n}\nfunction h() { f(); }\n"),
+            ("late.js", "import { f } from './old.js';\nexport function late() { f(); }\n"),
+            ("done.js", "import { g } from './old.js';\nexport function done() { g(); }\n"),
+        ])?
+        std.sys.Fs.remove(std.path.join(root, "old.js"))?
+        put(root, "new.js", "export function f() {\n  return 1;\n}\nexport function g() {\n  return 2;\n}\nfunction h() { f(); }\n")?
+        put(root, "done.js", "import { g } from './new.js';\nexport function done() { g(); }\n")?
+        let _ = index_repository(root)?
+        let page = find_diff_impact(root, 3, ALL)?
+        // `done` was not edited itself, but what it calls comes from another file now.
+        assert changed(page) == ["depends done.js#done", "renamed new.js from old.js", "modified new.js#g"]
+        assert paths(page) == ["done.js:1 imports new.js", "late.js:1 imported old.js", "late.js#late:2 called old.js#f"]
+    }
+}
+
+test "top-level changes reach what depends on them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [
+            ("a.js", "import {\n  x,\n} from './x.js';\nimport { y } from './y.js';\nconst { size } = y;\nexport function usesX() { x(); }\nexport function usesSize() { return size; }\nexport function shadows(x) { x(); }\n"),
+            ("m.js", "import './a.js';\n"),
+            ("x.js", "export function x() {}\n"),
+            ("y.js", "export const y = {};\n"),
+            ("z.js", "export function x() {}\n"),
+        ])?
+        put(root, "a.js", "import {\n  x,\n} from './z.js';\nimport { y } from './y.js';\nconst { size } = y;\nexport function usesX() { x(); }\nexport function usesSize() { return size; }\nexport function shadows(x) { x(); }\n")?
+        let _ = index_repository(root)?
+        let swapped = find_diff_impact(root, 3, ALL)?
+        assert changed(swapped) == ["depends a.js#usesX"]
+        assert swapped.total == 0
+
+        put(root, "a.js", "import {\n  x,\n} from './x.js';\nimport { y } from './y.js';\nconst { size } = y || {};\nexport function usesX() { x(); }\nexport function usesSize() { return size; }\nexport function shadows(x) { x(); }\n")?
+        let _ = index_repository(root)?
+        let page = find_diff_impact(root, 3, ALL)?
+        assert changed(page) == ["modified a.js", "depends a.js#usesSize"]
+        assert paths(page) == ["m.js:1 imports a.js"]
+    }
+}
+
+test "a diff says what it could not compare" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "function a() {}\n")?
+        let _ = index_repository(root)?
+        assert (try find_diff_impact(root, 3, ALL)).is_err()
+
+        commit(root, [("a.js", "function a() {}\n"), ("b.js", "function b() {}\n"), ("notes.md", "one\n")])?
+        put(root, "a.js", "function a() { return 1; }\n")?
+        put(root, "b.js", "function b() { return 1; }\n")?
+        put(root, "notes.md", "two\n")?
+        let hex = git.Oid.hash_object(.Sha1, .Blob, std.bytes.of_str("function b() {}\n")).to_hex()
+        std.sys.Fs.remove(std.path.join(root, ".git/objects/${hex[0..2]}/${hex[2..hex.len()]}"))?
+        let _ = index_repository(root)?
+        let page = find_diff_impact(root, 3, ALL)?
+        let .Some(d) = page.diff else { assert false; return }
+        assert d.unsupported_changes == 1
+        assert d.partial == ["b.js: its committed version can't be read, so removed symbols are unknown"]
+        // Without the old version every definition may have changed.
+        assert changed(page) == ["modified a.js#a", "modified b.js"]
+    }
+}
+
+test "the CLI and MCP give the same diff impact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [("a.js", "function a() {}\nfunction b() { a(); }\n")])?
+        provide { std.sys.Stdio.Capture } {
+            assert run(root, ["index"])? == 0
+            assert run(root, ["impact", "--diff"])? == 1
+            put(root, "a.js", "function a() { return 1; }\nfunction b() { a(); }\n")?
+            assert run(root, ["impact", "--diff"])? == 0
+            let shown = std.sys.Stdio.Capture.stdout_text()?
+            assert shown.contains("modified a.js#a\ndepth 1  a.js#b:2 calls a.js#a  [changed since indexing]\n")
+            assert shown.contains("stale index: 1 files changed")
+            assert run(root, ["impact", "a", "--diff"])? == 2
+            assert run(root, ["impact"])? == 2
+            assert run(root, ["impact", "a"])? == 0
+            feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+            feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"impact","arguments":{"diff":true}}}"#)
+            feed(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"impact","arguments":{}}}"#)
+            serve(root)?
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines[lines.len() - 2].contains(std.json.encode(find_diff_impact(root, DEFAULT_DEPTH, Page { limit: DEFAULT_LIMIT, offset: 0 })?))
+            assert lines[lines.len() - 1].contains("\"isError\":true")
+        }
+    }
+}
+
+test "exports removed or pointed elsewhere affect who used them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [
+            ("list.js", "function f() {}\nfunction h() { f(); }\nexport { f, h };\n"),
+            ("word.js", "export function w() {}\nfunction inner() { w(); }\n"),
+            ("common.js", "function f() {}\nfunction h() {}\nmodule.exports = { run: f };\n"),
+            ("use.js", "import { f } from './list.js';\nimport { w } from './word.js';\nconst c = require('./common.js');\nfunction a() { f(); }\nfunction b() { w(); }\nfunction d() { c.run(); }\nfunction e() { a(); }\n"),
+        ])?
+        put(root, "list.js", "function f() {}\nfunction h() { f(); }\nexport { h };\n")?
+        put(root, "word.js", "function w() {}\nfunction inner() { w(); }\n")?
+        put(root, "common.js", "function f() {}\nfunction h() {}\nmodule.exports = { run: h };\n")?
+        let _ = index_repository(root)?
+        let page = find_diff_impact(root, 2, Page { limit: 100, offset: 0, glob: ["!use.js"] })?
+        assert paths(page) == ["word.js#inner:2 calls word.js#w"]
+        let page = find_diff_impact(root, 2, ALL)?
+        let found = paths(page)
+        assert found.contains("use.js#a:4 called list.js#f")
+        assert found.contains("use.js#b:5 called word.js#w")
+        assert found.contains("use.js#d:6 called common.js#f")
+        assert found.contains("use.js#e:7 calls use.js#a:4 called list.js#f")
+        // `h` calls `f` as before.
+        assert !page.affected.any({ a => a.id == "list.js#h" })
+    }
+}
+
+test "what lost its users can still be affected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [
+            ("low.js", "export function low() {}\n"),
+            ("mid.js", "import { low } from './low.js';\nfunction mid() { low(); }\nexport { mid };\n"),
+            ("top.js", "import { mid } from './mid.js';\nfunction top() { mid(); }\n"),
+        ])?
+        put(root, "low.js", "export function low() { return 1; }\n")?
+        put(root, "mid.js", "import { low } from './low.js';\nfunction mid() { low(); }\nexport {};\n")?
+        let _ = index_repository(root)?
+        let found = paths(find_diff_impact(root, 1, ALL)?)
+        assert found.contains("mid.js#mid:2 calls low.js#low")
+        assert found.contains("top.js#top:2 called mid.js#mid")
+    }
+}
+
+test "thousands of changed top-level lines are compared quickly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let before = ""
+        let after = ""
+        for i in 0..2000 {
+            before.push("it('case $i', (done) => { const v$i = $i; done(v$i) })\n")
+            after.push("it.skip('case $i', (done) => { const v$i = $i; done(v$i) })\n")
+        }
+        commit(root, [("a.test.js", before)])?
+        put(root, "a.test.js", after)?
+        let _ = index_repository(root)?
+        let start = std.sys.Clock.wall().ns
+        let page = find_diff_impact(root, 3, ALL)?
+        assert changed(page) == ["modified a.test.js"]
+        assert std.sys.Clock.wall().ns - start < 5000000000
+    }
+}
+
+test "submodules are declared, not skipped in silence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [("a.js", "function a() {}\n"), (".gitmodules", "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = https://example.com/lib\n")])?
+        let _ = index_repository(root)?
+        let .Some(d) = find_diff_impact(root, 3, ALL)?.diff else { assert false; return }
+        assert d.partial == ["vendor/lib: submodules are not compared"]
+    }
+}
+
+test "a subfolder declares the changes outside it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        commit(root, [("a.js", "function a() {}\n")])?
+        put(root, "a.js", "function a() { return 1; }\n")?
+        put(root, "lib/b.js", "function b() {}\n")?
+        let inner = std.path.join(root, "lib")
+        let _ = index_repository(inner)?
+        let page = find_diff_impact(inner, 3, ALL)?
+        assert changed(page) == ["added b.js"]
+        let .Some(d) = page.diff else { assert false; return }
+        assert d.outside_changes == 1
+    }
+}
+
+test "a repository without commits has only additions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git/objects"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".git/refs/heads"))?
+        put(root, ".git/HEAD", "ref: refs/heads/main\n")?
+        put(root, "a.js", "function a() {}\n")?
+        let _ = index_repository(root)?
+        assert changed(find_diff_impact(root, 3, ALL)?) == ["added a.js"]
+    }
+}

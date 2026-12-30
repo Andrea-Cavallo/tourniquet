@@ -12,7 +12,7 @@ Local AST and call-graph indexing written in [**Blood**](https://github.com/anom
 
 ## Why tourniquet?
 
-Text search (`rg`, `grep`) finds matching lines. To change a function safely, an AI coding agent needs its **definition**, its **callers**, its **callees**, and the **downstream impact** (including which tests to run).
+Text search finds matching lines. To change a function safely, an AI coding agent needs its **definition**, its **callers**, its **callees**, and the **downstream impact** (including which tests to run).
 
 Getting there with text search takes a chain of tool calls and floods the context window with unrelated code. **tourniquet** indexes your repository locally into `.tourniquet/index.db` (SQLite) using Tree-sitter and answers structural questions directly — with file paths, line ranges, and only the relevant source.
 
@@ -20,14 +20,14 @@ Getting there with text search takes a chain of tool calls and floods the contex
 
 | Approach | Task (definition + callers + impacted tests) | Calls | Payload | Token delta |
 | --- | --- | --- | --- | --- |
-| `rg` + reading matched files | Multi-step text search + full file reads | Several turns | ~57 KB (~14,248 tok) | baseline |
+| Text search + reading matched files | Multi-step text search + full file reads | Several turns | ~57 KB (~14,248 tok) | baseline |
 | **`tourniquet` (MCP)** | `symbol --body` + `impact` | **2 calls** | **~17.6 KB (~4,392 tok)** | **−69.2%** |
 
 ### Design principles
 
 - **One engine, two interfaces:** CLI and MCP expose the exact same 7 query operations and return equivalent results.
 - **Honest over optimistic:** A name match is not a proven call. Every reference distinguishes `resolved`, `possible`/ambiguous, and `unresolved` (plus why), and every response reports stale, incomplete, or unsupported files instead of returning a silent empty result.
-- **Zero-config file discovery:** Respects `.gitignore` and skips `.git` out of the box, following `ripgrep`'s conventions (exit codes: `0` found/done, `1` nothing found, `2` error).
+- **Zero-config file discovery:** Respects `.gitignore` and skips `.git` out of the box. Exit codes: `0` found/done, `1` nothing found, `2` error.
 - **100% local:** No remote service, no cloud index, no telemetry.
 
 ---
@@ -91,9 +91,14 @@ tourniquet callees src/auth.js#verifyToken
 
 # Check blast radius before editing, with call paths and tests to run
 tourniquet impact src/auth.js#verifyToken --depth 3
+
+# The same for everything you changed since the last commit
+tourniquet impact --diff
 ```
 
-Every query supports `--json` for structured output, `--limit <1..200>` / `--offset <N>` for pagination, and, except for `callees`, `--glob <GLOB>` to filter files as in `rg -g` (`!` excludes, repeatable). `map` caps symbols per file at 10 by default (`--max-symbols 0..200`) and reports how many remain; `symbol --body` stops at 200 lines unless `--max-lines` says otherwise, and reports how many lines were left out.
+`impact --diff` compares `HEAD` with the files on disk: staged, unstaged and untracked changes together. Steps in the past tense (`called`, `used`, `imported`) are uses that worked in `HEAD` and no longer lead to the same place, because their target was removed, moved or is no longer exported. Submodules and files that aren't JavaScript are not compared, and the answer says so.
+
+Every query supports `--json` for structured output, `--limit <1..200>` / `--offset <N>` for pagination, and, except for `callees`, `--glob <GLOB>` to filter files (`!` excludes, repeatable). `map` caps symbols per file at 10 by default (`--max-symbols 0..200`) and reports how many remain; `symbol --body` stops at 200 lines unless `--max-lines` says otherwise, and reports how many lines were left out.
 
 ---
 
@@ -126,11 +131,11 @@ claude mcp add tourniquet -- tourniquet mcp
 
 ### Recommended `CLAUDE.md` / `.cursor/rules` snippet
 
-Agents default to `rg` + reading whole files out of habit unless told otherwise. Drop this into your project instructions:
+Agents default to text search + reading whole files out of habit unless told otherwise. Drop this into your project instructions:
 
 ```markdown
 ## Code navigation
-Prefer `tourniquet` MCP tools over `rg`/full-file reads when exploring JS code:
+Prefer `tourniquet` MCP tools over text search and full-file reads when exploring JS code:
 1. Start with `map` (`max_symbols: 0` or default `10`) to orient yourself.
 2. Use `symbol` with `body: true` and `max_lines` to read only the definition you need.
 3. Before refactoring, run `callers` and `impact` to check blast radius and affected tests.
@@ -146,7 +151,7 @@ Prefer `tourniquet` MCP tools over `rg`/full-file reads when exploring JS code:
 | `search` | Fuzzy-search symbols by approximate name. |
 | `callers` | List what calls/uses a symbol or imports a file, with evidence (optional `possible: true`). |
 | `callees` | List what a symbol calls and uses, including unresolved calls and why. |
-| `impact` | Compute transitive downstream impact (default `depth: 3`, up to `20`), call paths, and tests to run. |
+| `impact` | Compute transitive downstream impact (default `depth: 3`, up to `20`), call paths, and tests to run. With `diff: true` instead of a target, start from the uncommitted changes. |
 
 ---
 
@@ -168,10 +173,10 @@ Validated on a 381-file JavaScript corpus (Svelte 5 + jQuery) against TypeScript
   - JavaScript (embedded Tree-sitter `.bstb` grammar table and external scanner)
   - Full repository indexing into SQLite (`.tourniquet/index.db`)
   - `index`, `map`, `symbol`, `search`, `callers`, `callees`, `impact` via CLI and MCP `stdio`
+  - `impact --diff`: what the uncommitted Git changes could affect
   - Incremental re-indexing and `tourniquet watch` filesystem monitoring
 - **Next up:**
-  - **Pre-Phase 4 hardening:** destructuring/local alias resolution, class inheritance & `super`, local static type inference, and lock-free concurrent reads on Windows
-  - **`impact --diff`:** map current Git changes directly to affected symbols and tests
+  - **Hardening:** destructuring and local alias resolution, automatic index refresh on MCP queries, and faster concurrent reads on Windows
   - **Additional languages:** TypeScript, Go, Python, Rust, and Blood
   - **Prebuilt binaries & public benchmark harness** for Windows, macOS, and Linux
 
@@ -180,7 +185,7 @@ Validated on a 381-file JavaScript corpus (Svelte 5 + jQuery) against TypeScript
 ## Architecture
 
 - **Indexing pipeline:** `discover` (`walk` + `.gitignore`) → `extract` (Tree-sitter symbols, imports, calls, scopes) → `link` & `resolve` (cross-file reference resolution) → `store` (`bsqlite`)
-- **Query engine:** `query` (`map`, `symbol`, `search`) and `relations` (`callers`, `callees`, `impact`), shared by `main` (CLI + `render`) and `server` (MCP `stdio`)
+- **Query engine:** `query` (`map`, `symbol`, `search`), `relations` (`callers`, `callees`, `impact`) and `changes` (what differs from `HEAD`), shared by `main` (CLI + `render`) and `server` (MCP `stdio`)
 
 ---
 

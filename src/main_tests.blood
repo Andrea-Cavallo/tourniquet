@@ -75,7 +75,7 @@ test "the CLI explains callers, callees and impact" {
     }
 }
 
-test "globs narrow answers like `rg -g` does" {
+test "globs narrow answers" {
     provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
         defer std.r#test.TempDir.close(move dir)?

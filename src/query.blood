@@ -15,7 +15,7 @@ priv const MAX_MAP_SYMBOLS: u64 = 200
 pub struct Page {
     pub limit: u64
     pub offset: u64
-    /// Which files to answer about, as `rg -g` takes them. The totals count only those.
+    /// Which files to answer about, as globs; `!` excludes. The totals count only those.
     pub glob: Vec<str> = []
 }
 
@@ -24,7 +24,7 @@ pub struct Globs { priv globs: Vec<walk.Glob> }
 
 pub fn Page.globs(p: Page) -> Globs { Globs { globs: [walk.Glob.parse(g) for g in p.glob] } }
 
-/// Excluding a folder excludes all it holds, as in `rg`.
+/// Excluding a folder excludes all it holds.
 pub fn Globs.allow(g: Globs, path: str) -> bool {
     if g.globs.is_empty() { return true }
     let bytes = std.bytes.of_str(path)
