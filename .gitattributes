@@ -10,3 +10,7 @@
 *.dll binary
 
 src/grammars/*.blood linguist-generated
+
+# GitHub doesn't know Blood yet, and would call this a Python project because of its scripts.
+bench/** linguist-documentation
+tools/** linguist-documentation

@@ -86,7 +86,8 @@ test "thousands of writes, evals and calls take no more than their share" {
         put(root, "given.js", "${HELD}function g() { ${std.text.join(["if (a) return o" for _n in 0..count], "\n")} }\nlet p\n${std.text.join(["p = o; p.x$n = 1; g().y$n = 1" for n in 0..count], "\n")}\n")?
         let started = std.sys.Clock.now()
         let _ = index_repository(root)?
-        assert std.sys.Clock.now() - started < std.time.seconds(10).ns.to_u64()
+        // About 3 s on a desktop, 14 on a busy CI machine.
+        assert std.sys.Clock.now() - started < std.time.seconds(40).ns.to_u64()
         assert used(root, "chain.js")? == ["o.go ambiguous", "o.keep resolved"]
         assert used(root, "given.js")? == ["o.go resolved", "o.keep resolved"]
     }

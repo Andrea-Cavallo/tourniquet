@@ -29,6 +29,8 @@ jobs:
           - { os: windows-latest, target: windows-x86_64 }
     env:
       BLOOD_CPU: generic
+      # The Windows machines take up to 6 times as long as a desktop.
+      BLOOD_TEST_TIMEOUT_MS: 120000
     steps:
       - uses: actions/checkout@v4
       - name: Install Blood
