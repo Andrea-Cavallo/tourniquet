@@ -28,6 +28,25 @@ priv fn is_other_format(source: [u8]) -> bool {
     source.any({ b => b == 0 })
 }
 
+/// The grammar doesn't know `export type * from "x"`, and gives up there. The same text without `type`, or
+/// nothing when it has no such line.
+priv fn without_type_stars(source: [u8]) -> Option<Vec<u8>> {
+    let word = std.bytes.of_str("export")
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 13 <= source.len {
+        if source[at] != 101 || source[at..at + 6] != word.view_of() { at = at + 1; continue }
+        let start = skip_space(source, at + 6)
+        at = at + 6
+        if start == at || text_of(source[start..word_end(source, start)]) != "type" { continue }
+        let star = skip_space(source, start + 4)
+        if star == source.len || source[star] != 42 { continue }
+        if out.is_empty() { out = source.to_vec() }
+        for i in start..start + 4 { out[i] = 32 }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
 /// What changes in `JAVASCRIPT_QUERY` for the TypeScript grammars.
 priv const TYPED_NODES: [(str, str); 5] = [
     ("(class_declaration name: (identifier) @name body: (_) @body) @class", "(class_declaration name: (type_identifier) @name body: (_) @body) @class\n(abstract_class_declaration name: (type_identifier) @name body: (_) @body) @class"),
@@ -72,7 +91,11 @@ priv const TYPED_NAMES: [(str, str); 10] = [
 (optional_parameter pattern: (identifier) @local)
 [(type_parameter name: (type_identifier) @name) (infer_type (type_identifier) @name) (mapped_type_clause name: (type_identifier) @name) (import_alias . (identifier) @name)] @type_local
 (import_statement (import_require_clause (identifier) @name source: (string) @from)) @import_all
-[(required_parameter (accessibility_modifier) pattern: (identifier) @name) (required_parameter "readonly" pattern: (identifier) @name)] @own"#),
+[(required_parameter (accessibility_modifier) pattern: (identifier) @name) (required_parameter "readonly" pattern: (identifier) @name)] @own_param
+[(required_parameter pattern: (identifier) @name type: (type_annotation [(type_identifier) @wanted (generic_type name: (type_identifier) @wanted)]))
+ (optional_parameter pattern: (identifier) @name type: (type_annotation [(type_identifier) @wanted (generic_type name: (type_identifier) @wanted)]))
+ (variable_declarator name: (identifier) @name type: (type_annotation [(type_identifier) @wanted (generic_type name: (type_identifier) @wanted)]))
+ (public_field_definition name: (_) @name type: (type_annotation [(type_identifier) @wanted (generic_type name: (type_identifier) @wanted)]))] @typed"#),
     ("(export_statement \"default\" value: (identifier) @name) @export_default", r#"(export_statement "default" value: [(identifier) @name (as_expression . (identifier) @name) (satisfies_expression . (identifier) @name)]) @export_default
 (export_statement "default" declaration: (_ name: (type_identifier) @name)) @export_default
 (export_statement declaration: (_ name: (type_identifier) @name)) @export

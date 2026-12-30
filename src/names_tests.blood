@@ -297,7 +297,7 @@ test "a variable given two values is uncertain, however often it is declared" {
         assert used(root, "module.js")? == ["api.go ambiguous"]
         assert used(root, "object.js")? == ["api.go ambiguous"]
         assert used(root, "same.js")? == ["api.go resolved"]
-        assert said("block", calls_with_status(root, "block.js#A.use")?) == "block: s.go unresolved"
+        assert said("block", calls_with_status(root, "block.js#A.use")?) == "block: s.go resolved"
     }
 }
 

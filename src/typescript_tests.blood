@@ -113,3 +113,17 @@ test "types, type parameters and namespaces never stand for a function" {
         assert calls_from(root, "merged.ts#use")? == "A resolved"
     }
 }
+
+test "type-only star exports don't hide the exports after them" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "types.ts", "export type T = 1\n")?
+        put(root, "lib.ts", "export function go() {}\n")?
+        put(root, "index.ts", "export type * from './types'\nexport type * as Types from './types'\nexport * from './lib'\n")?
+        put(root, "use.ts", "import { go } from './index'\nexport function use() { go() }\n")?
+        assert index_repository(root)?.syntax_errors.is_empty()
+        assert used(root, "use.ts")? == ["go resolved"]
+    }
+}

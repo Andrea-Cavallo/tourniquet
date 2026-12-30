@@ -21,6 +21,8 @@ pub struct Module {
     /// Bindings by scope and name.
     bindings: Map<u64, Vec<u64>>
     reassigned: Set<u64>
+    /// Where each of them is assigned, or -1 where that says nothing.
+    assigned: Map<u64, Vec<i64>>
     exports: Map<str, Vec<u64>>
     /// `module.exports = ...` leaves behind what was added to `exports`.
     replaces_exports: bool
@@ -33,7 +35,7 @@ pub fn Module.new(file: IndexedFile) -> Module {
     let names = file.facts.names
     let m = Module {
         definitions: Map.new<str, str>(), exact: Map.new<str, str>(), starts: Map.new<str, i64>(), classes: Map.new<i64, str>(), functions: Map.new<i64, str>(), given: Map.new<u64, Vec<u64>>(), variables: Set.new<str>(), names: Map.new<str, u64>(),
-        bindings: Map.new<u64, Vec<u64>>(), reassigned: Set.new<u64>(), exports: Map.new<str, Vec<u64>>(), replaces_exports: false,
+        bindings: Map.new<u64, Vec<u64>>(), reassigned: Set.new<u64>(), assigned: Map.new<u64, Vec<i64>>(), exports: Map.new<str, Vec<u64>>(), replaces_exports: false,
         imports: Map.new<str, Resolution>(),
     }
     for s in file.facts.symbols {
@@ -61,6 +63,7 @@ pub fn Module.new(file: IndexedFile) -> Module {
         if scope == inner || names.in_class(scope) { continue }
         append<u64>(mut m.bindings, name_key(scope, number), at)
         let _ = m.reassigned.insert(name_key(scope, number))
+        m.assigned.insert(name_key(scope, number), [-1])
     }
     let repeated: Set<str> = Set.new<str>()
     for at in 0..names.flows.given.len() {
@@ -69,8 +72,8 @@ pub fn Module.new(file: IndexedFile) -> Module {
         if repeated.insert("$key ${m.spelled(names, g.origin)}") { append<u64>(mut m.given, key, at) }
     }
     m.join_repeats(names)
-    for a in names.assigned { m.reassign(names, a.name, a.start) }
-    for b in names.bindings { if names.scopes[names.scope_at(b.at)].kind == .Assigned { m.reassign(names, b.name, b.at) } }
+    for a in names.assigned { m.reassign(names, a.name, a.start, a.start) }
+    for b in names.bindings { if names.scopes[names.scope_at(b.at)].kind == .Assigned { m.reassign(names, b.name, b.at, -1) } }
     for at in 0..names.exports.len() { append<str>(mut m.exports, names.exports[at].name, at) }
     // `exports = module.exports = ...` keeps the two together.
     m.replaces_exports = m.exports.contains("=") && !names.assigned.any({ a => a.name == "exports" })
@@ -118,7 +121,7 @@ priv fn Module.join_repeats(mut m: Module, names: Names) {
             }
             kept.push(index)
         }
-        if values.len() > 1 { let _ = m.reassigned.insert(key) }
+        if values.len() > 1 { let _ = m.reassigned.insert(key); m.assigned.insert(key, [-1]) }
         m.bindings.insert(key, move kept)
     }
 }
@@ -135,9 +138,16 @@ pub fn Module.source_scope(m: Module, names: Names, o: Origin) -> u64 {
     declaring_scope(names, m, scope, number) ?? 0
 }
 
-priv fn Module.reassign(mut m: Module, names: Names, name: str, at: i64) {
+/// `value` is where to look up what is assigned.
+priv fn Module.reassign(mut m: Module, names: Names, name: str, at: i64, value: i64) {
     let .Some(number) = m.names.lookup(name) else { return }
-    if declaring_scope(names, m, names.scope_at(at), number) is .Some(scope) { let _ = m.reassigned.insert(name_key(scope, number)) }
+    if declaring_scope(names, m, names.scope_at(at), number) is .Some(scope) {
+        let key = name_key(scope, number)
+        let _ = m.reassigned.insert(key)
+        let list = m.assigned.lookup(key) ?? []
+        list.push(value)
+        m.assigned.insert(key, move list)
+    }
 }
 
 priv fn append<K: std.Hash + std.Eq + std.Clone>(mut lists: Map<K, Vec<u64>>, key: K, value: u64) {

@@ -2,7 +2,13 @@ namespace tourniquet
 
 /// How a value comes from what an `Origin` names.
 @derive(Copy, Eq, std.Show)
-pub enum Made { Read, Instance, Result }
+pub enum Made {
+    Read, Instance, Result,
+    /// What the promise in `of` gives.
+    Awaited,
+    /// `null` or `undefined`.
+    Nothing,
+}
 
 /// Where objects go under another name. Missing one can only hide a write, and one too many only adds doubt.
 pub struct Flows {
@@ -108,7 +114,10 @@ pub fn Flows.pass(mut f: Flows, m: NameMatch, text: [u8]) {
 pub fn Flows.pass_values(mut f: Flows, function: Origin, text: [u8], values: [(u64, u64)], at: i64) {
     for place in 0..values.len {
         let (from, to) = values[place]
-        if read_origin(text[from..to], at + from.to_i64()) is .Some(value) { f.passed.push(Passed { function: function.clone(), place, value }) }
+        let given = at + from.to_i64()
+        // A function can also keep and change what is made for it: `patch(new A())`.
+        let value: Option<Origin> = if read_origin(text[from..to], given) is .Some(o) { .Some(o) } else { read_value(text[from..to], given) }
+        if value is .Some(v) && v.of.is_empty() && v.how is .Read | .Instance | .Result { f.passed.push(Passed { function: function.clone(), place, value: v }) }
     }
 }
 
@@ -182,7 +191,7 @@ pub struct Effects {
     /// What each function returns, and in which file.
     returned: Map<str, Vec<(u64, Origin)>> = Map.new<str, Vec<(u64, Origin)>>()
     /// By `param_key`, the files and the entries of their `Flows.passed` that go there.
-    passed: Map<str, Vec<(u64, u64)>> = Map.new<str, Vec<(u64, u64)>>()
+    pub passed: Map<str, Vec<(u64, u64)>> = Map.new<str, Vec<(u64, u64)>>()
     /// Writes on parameters that weren't carried to what is passed yet.
     waiting: Vec<(str, str, bool)> = []
     /// Methods that run with a `this` from elsewhere.
@@ -210,8 +219,15 @@ pub fn Linker.add_flows(mut l: Linker, file: u64) {
 }
 
 /// Records that `name` is written on `owner`, and says whether that was news.
-pub fn Linker.write(mut l: Linker, owner: str, name: str, instance: bool) -> bool {
-    if !l.replaced.insert(member_key(owner, name, instance)) { return false }
+/// `value` is the file and the place, in its `field_values`, of what is written, when that is known.
+pub fn Linker.write(mut l: Linker, owner: str, name: str, instance: bool, value: Option<(u64, i64)> = .None) -> bool {
+    let key = member_key(owner, name, instance)
+    let news = false
+    if value is .Some(v) {
+        let list = l.fields.lookup(key) ?? []
+        if !list.contains(v) { list.push(v); l.fields.insert(key.clone(), move list); news = true }
+    } else { news = l.opaque.insert(key.clone()) }
+    if !l.replaced.insert(key) { return news }
     if owner.contains("\r") { l.effects.waiting.push((owner.clone(), name.clone(), instance)) }
     true
 }

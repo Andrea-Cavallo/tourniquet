@@ -1,0 +1,414 @@
+namespace tourniquet
+
+/// What a function gives back, from every one of its `return`s.
+pub struct Results {
+    file: u64
+    /// Empty where nothing is returned that has members.
+    values: Vec<Origin> = []
+    /// Some of it isn't followed.
+    lost: bool = false
+    /// Only `await` gives the value.
+    later: bool = false
+    /// `this` in it is the `this` around it.
+    arrow: bool = false
+}
+
+/// A value written as `text`, which starts at byte `at` of its file: what `read_origin` reads, and also
+/// `new A(x)`, `f(x)`, `a.b(x).c`, `await f(x)` and `null`. Nothing for anything else.
+priv fn read_value(text: [u8], at: i64) -> Option<Origin> {
+    if text.len > MAX_FLOW { return .None }
+    let .Some((value, end)) = value_at(text, at, 0) else { return .None }
+    let after = skip_space(text, end)
+    if after < text.len && text[after] == 59 { after = skip_space(text, after + 1) }
+    // `x as T`
+    if after == text.len || text_of(text[after..word_end(text, after)]) is "as" | "satisfies" { .Some(value) } else { .None }
+}
+
+/// The value that starts at byte `from`, with all that is taken from it or called on it, and where it ends.
+priv fn value_at(text: [u8], at: i64, from: u64) -> Option<(Origin, u64)> {
+    let start = skip_space(text, from)
+    if start == text.len { return .None }
+    let value = Origin { base: "", at: at + start.to_i64(), source: "", required: false, path: [], unsure: false }
+    let next = word_end(text, start)
+    if text[start] == 40 {
+        let .Some((inner, end)) = value_at(text, at, start + 1) else { return .None }
+        next = skip_space(text, end)
+        if text_of(text[next..word_end(text, next)]) is "as" | "satisfies" { next = type_end(text, next) }
+        if next >= text.len || text[next] != 41 { return .None }
+        next = next + 1
+        value = inner
+    } else {
+        if next == start || std.text.is_ascii_digit(text[start]) { return .None }
+        value.base = text_of(text[start..next])
+        match value.base {
+            "null" | "undefined" => { value.how = .Nothing; return .Some((value, next)) }
+            "void" => {
+                let zero = skip_space(text, next)
+                if zero == text.len || text[zero] != 48 { return .None }
+                value.how = .Nothing
+                return .Some((value, zero + 1))
+            }
+            "await" => {
+                let .Some((inner, end)) = value_at(text, at, next) else { return .None }
+                return .Some((Origin { base: "", at: value.at, source: "", required: false, path: [], unsure: false, how: .Awaited, of: [inner] }, end))
+            }
+            "new" => {
+                let first = skip_space(text, next)
+                let end = chain_end(text, first)
+                let .Some(made) = read_origin(text[first..end], at + first.to_i64()) else { return .None }
+                next = type_arguments_end(text, end)
+                let open = skip_space(text, next)
+                if open < text.len && text[open] == 40 {
+                    let .Some(close) = call_end(text, open) else { return .None }
+                    next = close
+                } else if next != end { return .None }
+                made.how = .Instance
+                value = made
+            }
+            "require" => if skip_space(text, next) < text.len && text[skip_space(text, next)] == 40 {
+                let .Some((source, end)) = read_argument(text, skip_space(text, next)) else { return .None }
+                value.base = ""
+                value.source = source
+                value.required = true
+                next = end
+            }
+            "import" | "super" | "function" | "class" | "typeof" | "delete" | "yield" | "async" => return .None
+            _ => ()
+        }
+    }
+    while true {
+        let here = skip_space(text, next)
+        if here == text.len { break }
+        // TypeScript's `x!`
+        if text[here] == 33 && (here + 1 == text.len || text[here + 1] != 61) { next = here + 1; continue }
+        if text[here] == 63 {
+            if here + 1 == text.len || text[here + 1] != 46 { break }
+            here = here + if here + 2 < text.len && text[here + 2] is 40 | 91 { 2 } else { 1 }
+        }
+        if text[here] == 46 {
+            let first = skip_space(text, here + 1)
+            let end = word_end(text, if first < text.len && text[first] == 35 { first + 1 } else { first })
+            if end <= first + 1 && (end == first || text[first] == 35) { return .None }
+            value = value.taking(text_of(text[first..end]))
+            next = end
+        } else if text[here] == 91 {
+            let .Some((key, end)) = read_quoted(text, here, 93) else { return .None }
+            value = value.taking(key)
+            next = end
+        } else if text[here] is 40 | 60 {
+            let open = if text[here] == 40 { here } else { skip_space(text, type_arguments_end(text, here)) }
+            if open == here && text[here] == 60 || open >= text.len || text[open] != 40 { break }
+            // What a returned function returns isn't followed.
+            if value.how != .Read || (value.path.is_empty() && !value.of.is_empty()) { return .None }
+            let .Some(close) = call_end(text, open) else { return .None }
+            value.how = .Result
+            next = close
+        } else if text[here] == 96 { return .None } else { break }
+    }
+    .Some((value, next))
+}
+
+/// `o.name`, whatever `o` is.
+pub fn Origin.taking(o: Origin, name: str) -> Origin {
+    let out = if o.how == .Read { o.clone() } else { Origin { base: "", at: o.at, source: "", required: false, path: [], unsure: false, of: [o.clone()] } }
+    out.path.push(name.clone())
+    out
+}
+
+/// The byte after the arguments that open at `at`, when they close.
+priv fn call_end(text: [u8], at: u64) -> Option<u64> {
+    let end = nested_end(text, at)
+    if end > at + 1 && text[end - 1] == 41 { .Some(end) } else { .None }
+}
+
+/// The byte after `<A, B<C>>` when that is what follows `from`, and otherwise `from`.
+priv fn type_arguments_end(text: [u8], from: u64) -> u64 {
+    let start = skip_space(text, from)
+    if start == text.len || text[start] != 60 { return from }
+    let depth: u64 = 0
+    let at = start
+    while at < text.len {
+        let b = text[at]
+        if b is 34 | 39 | 96 { at = quoted_end(text, at); continue }
+        if b is 40 | 91 | 123 { at = nested_end(text, at); continue }
+        // Not a list of types: `a < b && c`.
+        if b is 59 | 41 | 93 | 125 || (b == 38 && at + 1 < text.len && text[at + 1] == 38) { return from }
+        if b == 60 { depth = depth + 1 }
+        if b == 62 && text[at - 1] != 61 { depth = depth - 1; if depth == 0 { return at + 1 } }
+        at = at + 1
+    }
+    from
+}
+
+/// Records what the functions of a file return.
+pub fn Linker.add_results(mut l: Linker, file: u64) {
+    let names = l.files[file].facts.names
+    for (at, value) in names.results {
+        let scope = names.scope_at(at)
+        while scope != 0 && !(names.scopes[scope].kind is .Function | .Arrow | .Method) { scope = names.scopes[scope].parent }
+        let end = names.scopes[scope].end
+        let .Some(id) = l.modules[file].functions.lookup(end) else { continue }
+        // In `const f = a => b => c` both functions end together, and `f` is the outer one.
+        let outer = names.scopes[scope].parent
+        while outer != 0 && !(names.scopes[outer].kind is .Function | .Arrow | .Method) { outer = names.scopes[outer].parent }
+        if outer != 0 && names.scopes[outer].end == end { continue }
+        let start = names.scopes[scope].start
+        let known = l.results.lookup(id) ?? Results { file, later: names.promises.contains(start), arrow: names.scopes[scope].kind == .Arrow }
+        match value {
+            .Some(v) => if v.how != .Nothing { known.values.push(v.clone()) }
+            .None => known.lost = true
+        }
+        if names.generators.contains(start) { known.lost = true }
+        l.results.insert(id, move known)
+    }
+}
+
+/// The objects in `m`, or nothing when it can be anything else too.
+priv fn objects(m: Meanings) -> Option<Meanings> {
+    let out = Meanings.none("local_value")
+    for f in m.found { if f is .Instance(_, _) { out.found.push(f.clone()) } }
+    if out.found.is_empty() { return .None }
+    out.unsure = m.unsure || m.rebound
+    .Some(out)
+}
+
+/// What a value is that something was made for: see `read_value`.
+pub fn Linker.made(l: Linker, file: u64, origin: Origin, mut trail: Trail) -> Meanings {
+    if trail.left == 0 { return Meanings.none("local_value") }
+    let inner = Trail.new(trail.left - 1)
+    let plain = origin.clone()
+    plain.how = .Read
+    let out = match origin.how {
+        .Nothing => Meanings.none("local_value")
+        .Awaited => if origin.of[0].how == .Result { l.result(file, origin.of[0], true, mut inner) } else { l.follow(file, origin.of[0], mut inner) }
+        .Result => l.result(file, origin, false, mut inner)
+        .Instance => {
+            let class = l.opened(l.follow(file, plain, mut inner))
+            let ids = class.symbols()
+            let made = Meanings.none("local_value")
+            // A constructor can return another object.
+            if !ids.is_empty() && ids.all({ id => l.classes.contains(id) && !l.makes_others(id) }) { made.found = [Meaning.Instance(id.clone(), true) for id in ids] }
+            made.unsure = class.unsure || class.rebound
+            made
+        }
+        .Read => l.steps(l.follow(file, origin.of[0], mut inner), origin, 0, mut inner)
+    }
+    trail.left = inner.left
+    if origin.how == .Awaited && out.found.any({ m => l.is_thenable(m) }) { return Meanings.none("local_value") }
+    out
+}
+
+/// Whether `await` gives something else than the object itself.
+priv fn Linker.is_thenable(l: Linker, m: Meaning) -> bool {
+    let .Instance(id, _) = m else { return false }
+    let at = id.clone()
+    let seen: Set<str> = Set.new<str>()
+    while seen.insert(at.clone()) {
+        let key = member_key(at, "then", true)
+        if l.members.contains(key) || l.replaced.contains(key) { return true }
+        match l.parents.lookup(at) { .Some(.Some(parent)) => at = parent, .Some(.None) => return true, .None => return false }
+    }
+    false
+}
+
+priv fn Linker.makes_others(l: Linker, class: str) -> bool {
+    let at = class.clone()
+    let seen: Set<str> = Set.new<str>()
+    while seen.insert(at.clone()) {
+        for id in l.members.lookup(member_key(at, "constructor", true)) ?? [] {
+            if l.results.lookup(id) is .Some(r) && (r.lost || r.values.any({ v => v.base != "this" || !v.path.is_empty() })) { return true }
+        }
+        // `class A extends B`, where `B` is a function.
+        if !l.classes.contains(at) && l.results.contains(at) { return true }
+        let .Some(.Some(parent)) = l.parents.lookup(at) else { return l.strange.contains(at) }
+        at = parent
+    }
+    false
+}
+
+/// What calling `call` gives.
+priv fn Linker.result(l: Linker, file: u64, call: Origin, waited: bool, mut trail: Trail) -> Meanings {
+    let function = call.clone()
+    function.how = .Read
+    if function.path.is_empty() || (!function.source.is_empty() && function.path.len() == 1) {
+        return l.returned_by(l.opened(l.follow(file, function, mut trail)), .None, waited, mut trail)
+    }
+    let name = function.path[function.path.len() - 1].clone()
+    function.path.truncate(function.path.len() - 1)
+    let on = l.follow(file, function, mut trail)
+    let out = Meanings.none("local_value")
+    for one in on.found {
+        let got = l.step(one, name, mut trail)
+        // The variable that holds an object seldom has methods of its own.
+        if got.found.is_empty() && one is .Symbol(_) { continue }
+        let given = l.returned_by(l.opened(got), .Some(one.clone()), waited, mut trail)
+        if given.found.is_empty() { return given }
+        out.add(move given)
+    }
+    out.unsure = out.unsure || on.unsure || on.rebound
+    out
+}
+
+/// What the functions in `m` return when they are called on `receiver`.
+priv fn Linker.returned_by(l: Linker, m: Meanings, receiver: Option<Meaning>, waited: bool, mut trail: Trail) -> Meanings {
+    let nothing = Meanings.none("local_value")
+    let out = Meanings.none("local_value")
+    for id in m.symbols() {
+        let .Some(r) = l.results.lookup(id) else { return nothing }
+        if r.lost || (r.later && !waited) { return nothing }
+        for value in r.values {
+            if value.base == "this" && value.how == .Read && value.path.is_empty() && !r.arrow {
+                let .Some(caller) = receiver else { return nothing }
+                if !out.found.contains(caller) { out.found.push(caller.clone()) }
+                continue
+            }
+            let .Some(one) = objects(l.follow(r.file, value, mut trail)) else { return nothing }
+            out.add(move one)
+        }
+    }
+    out.unsure = out.unsure || m.unsure || m.rebound
+    out
+}
+
+/// What `name` of `m` is.
+pub fn Linker.step(l: Linker, m: Meaning, name: str, mut trail: Trail) -> Meanings {
+    let (owner, instance, exact) = match m {
+        .Module(at) => { trail.visited = Set.new<str>(); return l.exported(at, name, mut trail) }
+        .Symbol(id) => (id.clone(), false, true)
+        .Instance(id, exact) => (id.clone(), true, exact)
+    }
+    let out = if exact { l.member(owner, name, instance, "member") } else { l.own_member(owner, name, instance) }
+    // `x.name = ...`, where nothing says what `x` is, may be about this object.
+    if instance && exact && l.adrift.contains(name) { out.unsure = true }
+    // `a.__proto__ = B.prototype`
+    if instance && l.replaced.contains(member_key(owner, "__proto__", true)) { out.unsure = true }
+    if out.found.is_empty() && l.field(m, name, mut trail) is .Some(held) { return held }
+    if !out.found.is_empty() { return out }
+    let at = owner
+    let seen: Set<str> = Set.new<str>()
+    while seen.insert(at.clone()) {
+        if l.typed.lookup(member_key(at, name, instance)) is .Some((file, place)) { return l.declared_object(file, place, mut trail) ?? out }
+        let .Some(.Some(parent)) = l.parents.lookup(at) else { break }
+        at = parent
+    }
+    out
+}
+
+/// An object of the class that the name declared at `at` has for a type. Never certain: anything of that
+/// shape will do, as tests that pass a fake know.
+pub fn Linker.declared_object(l: Linker, file: u64, at: i64, mut trail: Trail) -> Option<Meanings> {
+    let .Some((name, place)) = l.files[file].facts.names.types.lookup(at) else { return .None }
+    if trail.left == 0 { return .None }
+    let inner = Trail.new(trail.left - 1)
+    let out = Meanings.none("local_value")
+    for id in l.opened(l.lookup(file, name, place, mut inner)).symbols() { if l.classes.contains(id) { out.found.push(Meaning.Instance(id.clone(), false)) } }
+    trail.left = inner.left
+    out.unsure = true
+    if out.found.is_empty() { .None } else { .Some(out) }
+}
+
+/// Takes the names in the path of `origin`, from number `done` on, out of what is found so far.
+pub fn Linker.steps(l: Linker, move now: Meanings, origin: Origin, done: u64, mut trail: Trail) -> Meanings {
+    for at in done..origin.path.len() {
+        if now.found.is_empty() { return Meanings.none(if now.method == "local_value" { "unknown_receiver" } else { now.method }) }
+        let next = Meanings { found: [], named: [], method: "unknown_member", unsure: now.unsure || now.rebound, rebound: false }
+        let without = false
+        for m in now.found {
+            let one = l.step(m, origin.path[at], mut trail)
+            // `a.b.c`, where `b` is a getter, takes `c` from what it returns.
+            if at + 1 < origin.path.len() && l.any_getter(one) { one = l.returned_by(one, .Some(m.clone()), false, mut trail) }
+            if one.found.is_empty() && m is .Instance(_, _) { without = true }
+            next.add(move one)
+        }
+        // One of the objects gets that name from somewhere else.
+        next.unsure = next.unsure || (without && !next.found.is_empty())
+        now = move next
+    }
+    now
+}
+
+/// The objects that `name` of `m` holds, when everything ever assigned to it is known.
+pub fn Linker.field(l: Linker, m: Meaning, name: str, mut trail: Trail) -> Option<Meanings> {
+    let (owner, instance, exact) = match m {
+        .Module(_) => return .None
+        .Symbol(id) => (id.clone(), false, false)
+        .Instance(id, exact) => (id.clone(), true, exact)
+    }
+    if trail.left == 0 { return .None }
+    let owners: Vec<str> = [owner.clone()]
+    let at = owner.clone()
+    while l.parents.lookup(at) is .Some(.Some(parent)) { if owners.contains(parent) { break }; owners.push(parent.clone()); at = parent }
+    if !exact {
+        let below = l.children.lookup(owner) ?? []
+        let next: u64 = 0
+        while next < below.len() {
+            if !owners.contains(below[next]) { owners.push(below[next].clone()) }
+            for child in l.children.lookup(below[next]) ?? [] { if !below.contains(child) { below.push(child.clone()) } }
+            next = next + 1
+        }
+    }
+    let values: Vec<(u64, i64)> = []
+    for id in owners {
+        let key = member_key(id, name, instance)
+        if l.opaque.contains(key) || (!name.starts_with("#") && l.replaced.contains(member_key(id, "*", instance))) { return .None }
+        values.append_move(l.fields.lookup(key) ?? [])
+    }
+    let inner = Trail.new(trail.left - 1)
+    let out = Meanings.none("local_value")
+    for (file, start) in values {
+        let .Some(value) = l.files[file].facts.names.field_values.lookup(start) else { return .None }
+        if value.how == .Nothing { continue }
+        let .Some(one) = objects(l.follow(file, value, mut inner)) else { trail.left = inner.left; return .None }
+        out.add(move one)
+    }
+    trail.left = inner.left
+    out.unsure = out.unsure || l.adrift.contains(name)
+    if out.found.is_empty() { .None } else { .Some(out) }
+}
+
+/// Finds the properties that a file writes on objects that aren't known. Those on a parameter count too
+/// when nothing says what is passed there.
+pub fn Linker.add_adrift(mut l: Linker, file: u64) {
+    let m = l.modules[file]
+    let names = l.files[file].facts.names
+    let known: Map<str, bool> = Map.new<str, bool>()
+    for r in names.replaced {
+        if r.owner.is_empty() || r.removed { continue }
+        // ponytail: `x[key] = ...` on an unknown `x` isn't counted, or one would spoil every object.
+        let name = if r.key_expression { m.property_key(names, r) } else { r.name.clone() }
+        if name == "*" || l.adrift.contains(name) { continue }
+        let owner = std.bytes.of_str(r.owner)
+        let lost = true
+        for origin in possible_origins(owner.view_of(), r.start) {
+            let spelled = m.spelled(names, origin)
+            if !known.contains(spelled) { known.insert(spelled.clone(), l.holders(file, origin).any({ h => !h.0.contains("\r") || l.effects.passed.contains(h.0) })) }
+            if known.lookup(spelled) ?? false { lost = false }
+        }
+        if lost { let _ = l.adrift.insert(name) }
+    }
+}
+
+/// The objects that a variable holds, when everything ever assigned to it is known.
+pub fn Linker.held_objects(l: Linker, file: u64, key: u64, mut trail: Trail) -> Option<Meanings> {
+    let m = l.modules[file]
+    let names = l.files[file].facts.names
+    let declared = m.bindings.lookup(key) ?? []
+    let assigned = m.assigned.lookup(key) ?? []
+    if !declared.any({ at => names.made.contains(names.bindings[at].at) }) && !assigned.any({ at => names.made.contains(at) }) { return .None }
+    let values: Vec<Origin> = []
+    for index in declared {
+        let b = names.bindings[index]
+        if names.made.lookup(b.at) is .Some(v) { values.push(v); continue }
+        if b.origin is .Some(o) { values.push(o.clone()); continue }
+        // `let x` holds nothing yet. Parameters and the variables of loops hold anything.
+        if b.end < 0 || names.valued.contains(b.at) || names.looped.contains(b.at) { return .None }
+    }
+    for at in assigned { if names.made.lookup(at) is .Some(v) { values.push(v) } else { return .None } }
+    let out = Meanings.none("local_value")
+    for value in values {
+        if value.how == .Nothing { continue }
+        let .Some(one) = objects(l.follow(file, value, mut trail)) else { return .None }
+        out.add(move one)
+    }
+    if out.found.is_empty() { .None } else { .Some(out) }
+}

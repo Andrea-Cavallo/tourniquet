@@ -56,3 +56,6 @@ PLAN.md
 !.env.example
 .DS_Store
 Thumbs.db
+
+# Installed for bench/accuracy.mjs
+bench/node_modules/

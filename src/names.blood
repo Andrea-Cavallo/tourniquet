@@ -55,6 +55,8 @@ pub struct Origin {
     /// A default can take its place.
     pub unsure: bool
     pub how: Made = .Read
+    /// The value that `path` is taken from, instead of `base`.
+    pub of: Vec<Origin> = []
 }
 
 /// A piece of a destructuring pattern.
@@ -157,6 +159,22 @@ pub struct Names {
     pub statics: Set<i64>
     /// Where variables declared with a value start.
     pub valued: Set<i64> = Set.new<i64>()
+    /// What variables are given, by where the name starts, and what properties are, by where the assignment
+    /// or field does: see `read_value`.
+    pub made: Map<i64, Origin> = Map.new<i64, Origin>()
+    pub field_values: Map<i64, Origin> = Map.new<i64, Origin>()
+    /// The types that parameters, variables and fields are declared with, and where those are read, by where
+    /// the name and the declaration start.
+    pub types: Map<i64, (str, i64)> = Map.new<i64, (str, i64)>()
+    /// Where fields declared without a value start.
+    pub empty_fields: Set<i64> = Set.new<i64>()
+    /// Where the variables of `for (x of y)` start.
+    pub looped: Set<i64> = Set.new<i64>()
+    /// Every returned value, with a place in the function that returns it.
+    pub results: Vec<(i64, Option<Origin>)> = []
+    /// Where `async` functions and generators start.
+    pub promises: Set<i64> = Set.new<i64>()
+    pub generators: Set<i64> = Set.new<i64>()
     /// Names that only declare or export something, by first byte.
     pub not_uses: Set<i64>
     /// What only matters to find out which objects are written to.
@@ -184,186 +202,6 @@ pub fn Names.new() -> Names {
     }
 }
 
-/// Every match has one capture named after what it is; the others are its parts.
-priv const NAMES_QUERY: str = r#"
-[(statement_block) (for_statement) (for_in_statement) (catch_clause) (switch_body)] @block
-[(function_declaration) (generator_function_declaration) (function_expression) (generator_function)] @function
-(arrow_function) @arrow
-(method_definition) @method
-(class_body) @class
-(field_definition) @field
-(class_static_block) @static_block
-(class name: (identifier)) @block
-(with_statement body: (_) @with)
-(program (expression_statement (string) @directive))
-(method_definition "get") @getter
-(object) @object
-(variable_declaration) @var
-(for_in_statement kind: "var" left: (_) @var)
-(assignment_expression left: [(object_pattern) (array_pattern)] @assigned_pattern)
-(for_in_statement !kind left: [(identifier) (object_pattern) (array_pattern)] @assigned_pattern)
-(method_definition "static") @static
-[(method_definition (decorator) name: (_) @name) (field_definition (decorator) property: (_) @name)] @decorated
-(field_definition "static") @static
-
-(function_declaration name: (identifier) @name) @declared_outside
-(generator_function_declaration name: (identifier) @name) @declared_outside
-(function_expression name: (identifier) @name) @declared
-(generator_function name: (identifier) @name) @declared
-(class_declaration name: (identifier) @name) @declared
-(class name: (identifier) @name) @declared
-(variable_declarator name: (identifier) @name) @declared
-(variable_declarator name: (identifier) @name value: (_)) @valued
-(formal_parameters (identifier) @local)
-(arrow_function parameter: (identifier) @local)
-(catch_clause parameter: (identifier) @local)
-(for_in_statement left: (identifier) @local)
-(shorthand_property_identifier_pattern) @local
-(shorthand_property_identifier_pattern) @shorthand
-(pair_pattern key: [(property_identifier) (string)] @key value: (_) @bound) @pair
-(pair_pattern key: [(computed_property_name) (number)]) @lost
-[(array_pattern) (rest_pattern)] @lost
-[(assignment_pattern right: (_) @fallback) (object_assignment_pattern right: (_) @fallback)] @default
-(variable_declarator name: [(identifier) (object_pattern)] @bound value: (_) @value) @whole
-(variable_declarator name: (identifier) @bound value: (assignment_expression left: [(identifier) (member_expression)] @value)) @whole
-(variable_declarator name: (identifier) @name value: (call_expression
-  function: [(identifier) @wanted (member_expression property: (property_identifier) @wanted)] arguments: (arguments) @property)) @made_by
-(pair_pattern value: (identifier) @local)
-(assignment_pattern left: (identifier) @local)
-(rest_pattern (identifier) @local)
-(array_pattern (identifier) @local)
-
-(import_statement (import_clause (identifier) @name) source: (string) @from) @import_default
-(import_statement (import_clause (namespace_import (identifier) @name)) source: (string) @from) @import_all
-(import_statement (import_clause (named_imports (import_specifier name: (identifier) @name !alias))) source: (string) @from) @import_one
-(import_statement (import_clause (named_imports (import_specifier name: [(_) "default"] @wanted alias: (identifier) @name))) source: (string) @from) @import_one
-
-(export_statement declaration: (_ name: (identifier) @name)) @export
-(export_statement declaration: (_ (variable_declarator name: (identifier) @name))) @export
-(export_statement "default" declaration: (_ name: (identifier) @name)) @export_default
-(export_statement "default" value: (identifier) @name) @export_default
-(export_statement !source (export_clause (export_specifier name: [(_) "default"] @name !alias))) @export
-(export_statement !source (export_clause (export_specifier name: [(_) "default"] @name alias: [(_) "default"] @wanted))) @export
-(export_statement (export_clause (export_specifier name: [(_) "default"] @name !alias)) source: (string) @from) @export
-(export_statement (export_clause (export_specifier name: [(_) "default"] @name alias: [(_) "default"] @wanted)) source: (string) @from) @export
-(export_statement (namespace_export (_) @wanted) source: (string) @from) @export_space
-(export_statement "*" source: (string) @from) @export_star
-(assignment_expression
-  left: (member_expression object: (identifier) @owner property: (property_identifier) @wanted)
-  right: [(function_expression) (arrow_function)]) @assign_function
-(assignment_expression
-  left: (member_expression
-    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-    property: (property_identifier) @wanted)
-  right: [(function_expression) (arrow_function)]) @assign_function
-(assignment_expression
-  left: (member_expression object: (identifier) @owner property: (property_identifier) @wanted)
-  right: (class)) @assign_class
-(assignment_expression
-  left: (member_expression
-    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-    property: (property_identifier) @wanted)
-  right: (class)) @assign_class
-(assignment_expression
-  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-  right: (object (shorthand_property_identifier) @name)) @export_key
-(assignment_expression
-  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-  right: (object (pair key: [(property_identifier) (string)] @wanted value: (identifier) @name))) @export_key
-(assignment_expression
-  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-  right: (object (pair key: [(property_identifier) (string)] @wanted value: [(member_expression) (call_expression)] @value))) @export_key
-(assignment_expression
-  left: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-  right: (object [
-    (pair key: [(property_identifier) (string)] @wanted value: [(function_expression) (arrow_function)])
-    (method_definition name: [(property_identifier) (string)] @wanted)] @part)) @export_function
-
-(variable_declarator name: (identifier) @owner value: (object [
-  (pair key: [(property_identifier) (string)] @wanted value: [(function_expression) (arrow_function)])
-  (method_definition name: [(property_identifier) (string)] @wanted)] @part)) @member
-[(variable_declarator name: (identifier) @owner value: (object [
-  (pair key: [(property_identifier) (string) (computed_property_name)] @key)
-  (method_definition name: (computed_property_name) @key)
-  (shorthand_property_identifier) @key
-  (spread_element)] @part))
- (assignment_expression left: (member_expression object: (identifier) @module property: (property_identifier) @owner) right: (object [
-  (pair key: [(property_identifier) (string) (computed_property_name)] @key)
-  (method_definition name: (computed_property_name) @key)
-  (shorthand_property_identifier) @key
-  (spread_element)] @part))
-] @literal_write
-(call_expression function: [(identifier) @wanted (member_expression object: (identifier) @module property: (property_identifier) @wanted)
-    (subscript_expression object: (identifier) @module index: (string) @wanted)]
-  arguments: (arguments . (_) @owner . (_) @property)) @mutate
-(call_expression function: [(identifier) @wanted (member_expression object: (identifier) @module property: (property_identifier) @wanted)
-    (subscript_expression object: (identifier) @module index: (string) @wanted)]
-  arguments: (arguments . (_) @owner . (object [
-    (pair key: [(property_identifier) (string)] @key)
-    (method_definition name: (property_identifier) @key)
-    (shorthand_property_identifier) @key
-    (spread_element)
-    (pair key: (computed_property_name))
-    (method_definition name: (computed_property_name))]) .)) @assign_key
-(lexical_declaration "const" (variable_declarator name: (identifier) @name value: (string) @key)) @constant_key
-(lexical_declaration "const" (variable_declarator name: (identifier) @name value: (call_expression function: (identifier) @module))) @constant_key
-[(assignment_expression left: (subscript_expression object: (_) @owner index: (_) @property))
- (augmented_assignment_expression left: (subscript_expression object: (_) @owner index: (_) @property))
-] @index_write
-[(array_pattern [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
- (pair_pattern value: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
- (assignment_pattern left: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
- (rest_pattern [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
- (for_in_statement left: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)])
-] @write
-(unary_expression "delete" argument: [(member_expression object: (_) @owner property: (_) @name) (subscript_expression object: (_) @owner index: (_) @property)]) @delete
-(class_declaration (class_heritage (_) @value)) @extends
-(class (class_heritage (_) @value)) @extends
-(field_definition property: [(property_identifier) (private_property_identifier) (string)] @name) @own
-[(field_definition property: (computed_property_name (_) @property)) (method_definition name: (computed_property_name (_) @property))] @own_key
-(assignment_expression left: (identifier) @assigned)
-(assignment_expression left: (parenthesized_expression (identifier) @assigned))
-(augmented_assignment_expression left: (identifier) @assigned)
-[(assignment_expression left: (member_expression object: (_) @owner property: [(property_identifier) (private_property_identifier)] @name) right: (_) @value)
- (augmented_assignment_expression left: (member_expression object: (_) @owner property: [(property_identifier) (private_property_identifier)] @name) right: (_) @value)
-] @replaced
-(assignment_expression
-  left: (member_expression
-    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-    property: (property_identifier) @name)
-  right: (_) @value) @replaced
-(assignment_expression
-  left: (member_expression object: (identifier) @owner property: (property_identifier) @name)
-  right: (assignment_expression left: (member_expression) @value)) @replaced
-(assignment_expression
-  left: (member_expression
-    object: (member_expression object: (identifier) @module property: (property_identifier) @owner)
-    property: (property_identifier) @name)
-  right: (assignment_expression left: (member_expression) @value)) @replaced
-
-(variable_declarator name: (identifier) @name value: [(ternary_expression) (binary_expression) (parenthesized_expression) (call_expression) (new_expression) (await_expression)] @owner) @given
-(assignment_expression left: (identifier) @name right: [(identifier) (member_expression) (this) (ternary_expression) (binary_expression) (parenthesized_expression)
-  (assignment_expression) (call_expression) (new_expression) (await_expression)] @owner) @given
-(augmented_assignment_expression left: (identifier) @name right: [(identifier) (member_expression) (parenthesized_expression) (call_expression) (new_expression) (await_expression)] @owner) @given
-[(assignment_pattern left: (identifier) @name right: [(identifier) (member_expression) (call_expression) (new_expression)] @owner)
- (object_assignment_pattern left: (shorthand_property_identifier_pattern) @name right: [(identifier) (member_expression) (call_expression) (new_expression)] @owner)] @given
-(return_statement [(identifier) (member_expression) (this) (ternary_expression) (binary_expression) (parenthesized_expression) (assignment_expression)
-  (call_expression) (new_expression) (await_expression)] @owner) @returned
-(arrow_function body: [(identifier) (member_expression) (this) (ternary_expression) (binary_expression) (parenthesized_expression) (assignment_expression)
-  (call_expression) (new_expression) (await_expression)] @owner) @returned
-(formal_parameters (_) @owner) @param
-(arrow_function parameter: (identifier) @owner) @param
-(new_expression constructor: [(identifier) (member_expression)] @owner arguments: (arguments) @passed_values) @passed
-(call_expression function: [(identifier) (member_expression) (super)] @owner arguments: (arguments) @passed_values) @passed
-
-(jsx_closing_element name: (identifier) @ignored)
-(jsx_opening_element name: (identifier) @tag)
-(jsx_self_closing_element name: (identifier) @tag)
-(identifier) @use
-(shorthand_property_identifier) @use
-(member_expression object: (_) @owner property: (property_identifier) @name) @access
-"#
-
 /// One match of `NAMES_QUERY`, read out of its captures.
 pub struct NameMatch {
     kind: str = ""
@@ -387,7 +225,10 @@ pub struct NameMatch {
     fallback: i64 = -1
     fallback_end: i64 = -1
     origin: Option<Origin> = .None
+    /// The same, but also for what is made there.
+    value: Option<Origin> = .None
     voided: bool = false
+    value_start: i64 = -1
     values_start: i64 = -1
     values_end: i64 = -1
 }
@@ -413,7 +254,7 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
             }
             "bound" => { m.bound = start; m.bound_end = c.node.end_byte.to_i64() }
             "fallback" => { m.fallback = start; m.fallback_end = c.node.end_byte.to_i64() }
-            "value" => { m.origin = read_origin(text, start); m.voided = text_of(text[0..word_end(text, 0)]) is "void" | "undefined" }
+            "value" => { m.value_start = start; m.origin = read_origin(text, start); m.value = if m.origin is .Some(o) && !(o.path.is_empty() && o.base is "null" | "undefined") { m.origin.clone() } else { read_value(text, start) }; m.voided = text_of(text[0..word_end(text, 0)]) is "void" | "undefined" }
             "from" => m.from = unquoted(text)
             "part" => { m.part_start = start; m.part_end = c.node.end_byte.to_i64() }
             _ => {
@@ -421,7 +262,7 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
                 m.end = c.node.end_byte.to_i64()
                 m.line = c.node.start_point.row.to_i64() + 1
                 // The name is the whole match: `(identifier) @use`.
-                if label is "use" | "type_use" | "ignored" | "local" | "assigned" | "tag" | "shorthand" | "directive" { m.name = text_of(text); m.name_start = start }
+                if label is "use" | "type_use" | "ignored" | "local" | "assigned" | "tag" | "shorthand" | "directive" | "looped" { m.name = text_of(text); m.name_start = start }
                 m.kind = label
             }
         }
@@ -451,7 +292,15 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "static" => { let _ = names.statics.insert(m.start) }
             "given" | "returned" | "param" | "passed" => names.flows.add(m, source)
             "ignored" => { let _ = names.not_uses.insert(m.start) }
-            "replaced" => names.replace(m)
+            "replaced" => { if m.value is .Some(v) { names.field_values.insert(m.start, v.clone()) }; names.replace(m) }
+            "own_value" => { let _ = names.valued.insert(m.start); if m.value is .Some(v) { names.field_values.insert(m.start, v.clone()) } }
+            "set" => if m.value is .Some(v) { names.made.insert(m.bound, v.clone()) }
+            "typed" => for at in [m.name_start, m.start] { names.types.insert(at, (m.wanted.clone(), m.wanted_start)) }
+            "looped" => { let _ = names.looped.insert(m.start) }
+            // The body of `() => {}` isn't what it returns.
+            "result" => if m.value_start < 0 || source[m.value_start.to_u64()] != 123 { names.results.push((m.start, m.value.clone())) }
+            "promise" => { let _ = names.promises.insert(m.start) }
+            "generator" => { let _ = names.generators.insert(m.start) }
             "getter" => { let _ = names.getters.insert(m.start) }
             "with" => { names.open_scope(.Block, m); names.dynamic_at.push((m.start, false)) }
             "directive" => if m.name is "'use strict'" | "\"use strict\"" { names.strict = true }
@@ -475,7 +324,7 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
                 names.last_write.insert(key.clone(), std.num.max(m.part_start, names.last_write.lookup(key) ?? 0))
             }
             // A field hides the method it would inherit. Those that hold a function are methods too.
-            "own" => names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end })
+            "own" | "own_param" => { if m.kind == "own" { let _ = names.empty_fields.insert(m.start) }; names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: m.end }) }
             // A decorator can put another function in its place.
             "decorated" => names.replaced.push(Use { name: m.name.clone(), owner: "", line: m.line, start: m.start, end: -1 })
             "extends" => names.parents.insert(m.end, m.origin.clone())
@@ -494,7 +343,10 @@ pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sit
             "import_default" => names.declare(mut declared, m, -1, .Some(["default"]))
             "import_all" => names.declare(mut declared, m, -1, .Some([]))
             "import_one" => names.declare(mut declared, m, -1, .Some([if m.wanted.is_empty() { m.name.clone() } else { m.wanted.clone() }]))
-            "whole" => if m.origin is .Some(_) { names.part(.Whole, m, m.bound, m.bound_end) }
+            "whole" => {
+                if m.value is .Some(v) && source[m.bound.to_u64()] != 123 && (m.origin is .None || v.how == .Nothing) { names.made.insert(m.bound, v.clone()) }
+                if m.origin is .Some(_) { names.part(.Whole, m, m.bound, m.bound_end) }
+            }
             "pair" => names.part(.Key, m, m.bound, m.bound_end)
             "shorthand" => {
                 m.key = m.name.clone()
@@ -609,6 +461,8 @@ priv fn Names.offer(mut names: Names, m: NameMatch) {
 /// where each binding's value comes from.
 pub fn Names.finish(mut names: Names) {
     names.trace_patterns()
+    let valued = names.valued
+    names.empty_fields.retain() { at => !valued.contains(at) }
     let renamed = Map.new<str, str>()
     for b in names.bindings { if b.origin is .Some(o) && o.base is "Object" | "Reflect" && o.path.len() == 1 { renamed.insert(b.name.clone(), o.path[0].clone()) } }
     let maybe = std.mem.take(mut names.maybe_writes)

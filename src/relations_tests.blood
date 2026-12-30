@@ -133,15 +133,15 @@ function f(x) { x.go(); A.make(); tools.go(); tools.stop(); tools.hidden(); new 
             "tools:9 reference resolved scope a.js#tools", "tools.go:9 call resolved member a.js#tools.go",
             "tools:9 reference resolved scope a.js#tools", "tools.stop:9 call resolved member a.js#tools.stop",
             "tools:9 reference resolved scope a.js#tools", "tools.hidden:9 call unresolved unknown_member ",
-            "A:9 call resolved scope a.js#A", "new A().go:9 call unresolved unknown_receiver ", "console.log:9 call unresolved global ",
+            "A:9 call resolved scope a.js#A", "new A().go:9 call resolved member a.js#A.go", "console.log:9 call unresolved global ",
         ]
-        // What could still reach a method is counted, and listed on request: `x.go()`, `new A().go()`,
+        // What could still reach a method is counted, and listed on request: `x.go()`
         // and the callback's `this.go()`. `this.go()` in A may run the override in B.
         let known = find_callers(root, "a.js#B.go", false, ALL)?
         assert known.total == 3
-        assert known.possible == .Some(3)
-        assert find_callers(root, "a.js#B.go", true, ALL)?.calls.len() == 6
-        assert find_callers(root, "a.js#A.go", false, ALL)?.possible == .Some(3)
+        assert known.possible == .Some(2)
+        assert find_callers(root, "a.js#B.go", true, ALL)?.calls.len() == 5
+        assert find_callers(root, "a.js#A.go", false, ALL)?.possible == .Some(2)
     }
 }
 

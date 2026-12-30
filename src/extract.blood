@@ -35,6 +35,8 @@ pub struct CallSite {
     pub caller: str
     pub callee: str
     pub receiver: str
+    /// The receiver, when it is more than names joined by dots.
+    pub value: Option<Origin> = .None
     pub line: i64
     pub start_byte: i64
     pub end_byte: i64
@@ -112,6 +114,7 @@ priv const JAVASCRIPT_QUERY: str = r#"
 
 (call_expression function: [(identifier) (super)] @callee) @call
 (call_expression function: (member_expression object: (_) @receiver property: (_) @callee)) @call
+(call_expression function: (subscript_expression object: (_) @receiver index: (string) @key)) @call
 (call_expression function: [(subscript_expression) (call_expression)
   (parenthesized_expression [(ternary_expression) (binary_expression) (sequence_expression) (await_expression) (yield_expression)
     (assignment_expression) (augmented_assignment_expression) (call_expression) (subscript_expression) (parenthesized_expression)])] @receiver) @call
@@ -183,6 +186,7 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
     let facts = FileFacts.none()
     let dialect = dialect_of(path) ?? .JavaScript
     if dialect.is_typed() && is_other_format(source) { return facts }
+    if dialect.is_typed() && without_type_stars(source) is .Some(readable) { return x.extract(path, readable.view_of())? }
     let grammar = x.grammar(dialect)?
     if !tree_sitter.parser_set_scanner(mut x.parser, x.grammars[grammar].language) { fail BadGrammar { reason: "no external scanner for ${dialect.language()}" } }
     let signatures: Set<i64> = Set.new<i64>()
@@ -255,7 +259,8 @@ priv fn Extractor.scan(mut x: Extractor, grammar: u64, path: str, source: [u8], 
                 }) }
             }
             "binding" => if found.name == "require" { let _ = required.insert(found.start_byte) }
-            "call" | "construct" => facts.calls.push(found.call_site())
+            // `a["b-c"]()` stays a computed call.
+            "call" | "construct" => if !found.keyed || (!found.name.is_empty() && word_end(std.bytes.of_str(found.name).view_of(), 0) == found.name.len()) { facts.calls.push(found.call_site()) }
             "error" => {
                 facts.syntax_errors = true
                 // The unread tail is the innermost error that reaches the end of the file.
@@ -282,7 +287,10 @@ priv struct Match {
     kind: str = ""
     name: str = ""
     receiver: str = ""
+    value: Option<Origin> = .None
     name_end: i64 = 0
+    /// Called as `a["name"]()`.
+    keyed: bool = false
     argument_start: i64 = -1
     argument_line: i64 = 0
     body_byte: i64 = -1
@@ -300,8 +308,9 @@ priv fn Match.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitte
         match label {
             "name" => { m.name = plain_name(text); m.name_end = c.node.end_byte.to_i64() }
             "callee" | "loader" | "bound_by" => { m.name = text_of(text); m.name_end = c.node.end_byte.to_i64() }
+            "key" => { m.name = unquoted(text); m.name_end = c.node.end_byte.to_i64(); m.keyed = true }
             "argument" => { m.argument_start = c.node.start_byte.to_i64(); m.argument_line = c.node.start_point.row.to_i64() + 1; if m.name is "require" | "import" { m.receiver = text_of(text) } }
-            "receiver" => m.receiver = if text.len > MAX_RECEIVER { "(expression)" } else { one_line(text_of(text)) }
+            "receiver" => { if text.len > MAX_RECEIVER || read_origin(text, 0) is .None { m.value = read_value(text, c.node.start_byte.to_i64()) }; m.receiver = if text.len > MAX_RECEIVER { "(expression)" } else { one_line(text_of(text)) } }
             "body" => m.body_byte = c.node.start_byte.to_i64()
             _ => {
                 m.start_line = c.node.start_point.row.to_i64() + 1
@@ -332,7 +341,7 @@ priv fn Match.dependency(m: Match) -> Import {
 
 priv fn Match.call_site(m: Match) -> CallSite {
     CallSite {
-        caller: "", construct: m.kind == "construct", callee: m.name.clone(), receiver: m.receiver.clone(),
+        caller: "", construct: m.kind == "construct", callee: m.name.clone(), receiver: m.receiver.clone(), value: m.value.clone(),
         line: m.start_line, start_byte: m.start_byte, end_byte: m.end_byte, callee_end: m.name_end,
     }
 }

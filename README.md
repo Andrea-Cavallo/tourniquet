@@ -102,7 +102,7 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 ## Current limits
 
 - JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) and TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`) only. Respects `.gitignore`; skips hidden files and files over 4 MiB.
-- TypeScript types are indexed, but not used to find out what a variable holds: `x.go()` stays unresolved when only the type of `x` says what `go` is. Members of interfaces aren't listed, and calls into a namespace (`N.go()`) stay unresolved. A decorator on a class is assumed not to replace it. Some recent syntax, such as `export type * from`, marks a file as partially indexed.
+- `x.go()` is resolved when the code shows which class `x` was made from: `new A()`, a field or variable that only ever holds such objects, or a function that returns them. A declared TypeScript type (`x: A`) only makes `A.go` a possible target, reported as ambiguous, and an interface says nothing. Members of interfaces aren't listed, and calls into a namespace (`N.go()`) stay unresolved. A decorator on a class is assumed not to replace it. Syntax that the grammar doesn't know marks a file as partially indexed.
 - Dynamic calls and methods on unknown types may remain unresolved. Results distinguish resolved, ambiguous and unresolved relationships, and show the code around those that aren't proven.
 - Packages ignored by Git, as `node_modules` usually is, are external: calls into them stay unresolved. So do calls between workspaces of the same repository by package name.
 - Syntax errors can leave files partially indexed. MCP queries follow edits on their own; for the CLI, refresh with `index` or `watch`.
@@ -116,31 +116,41 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 | Calls | by scope, import, `this`, `super`, known objects and classes | the same; not through declared types |
 | Uses | names and members | the same, plus uses in types |
 
-## TODO: benchmarks & validation
+## Benchmarks
 
-Use fixed commits of JavaScript repositories with ~20, ~400 and 2,000+ files (small, medium, large). Record hardware, OS and tool versions.
+Six public repositories, none of them used to develop tourniquet. [`bench/`](bench/) has the scripts, the exact commits and the method, so you can run it yourself. One fix came from these runs: typeorm showed that `export type * from` wasn't read, and went from 47% to 58%.
 
-- [ ] **Accuracy:** on a medium repository with ES modules and CommonJS, collect `tourniquet callees <symbol> --json` for every symbol. Compare with an independent type-checker baseline; report precision and recall separately for calls and references.
-- [ ] **Indexing:** on each repository, stop tourniquet processes, remove `.tourniquet/` and time `tourniquet index`; then time updates after one edit and with no changes. Report medians over 5 runs.
-- [ ] **Query latency:** on each repository, run `tourniquet callers <symbol>` and `tourniquet impact <symbol> --depth 3`, both as CLI and over MCP for 20 symbols, 5 times each. Report cold and warm p50/p95.
-- [ ] **Agent tokens:** run the same three code-navigation tasks in fresh sessions on a medium repository: with tourniquet MCP, without it, and with plain text search plus file reads. Report total tokens, tool calls and answer correctness.
-- [ ] **Resources:** on each repository, sample peak memory during `tourniquet index`, `watch` and MCP queries. Record `.tourniquet/index.db` size relative to source size.
-- [ ] **Watch:** with `tourniquet watch` on Windows, Linux and macOS, add, edit, rename and delete files in a medium repository. Time each update and compare CLI JSON output with a full rebuild, including after a restart.
-- [ ] **MCP:** in three different MCP-compatible agent hosts, list and run all seven tools, starting with `index`. Check results against the CLI, error handling for invalid arguments, and clean shutdown.
+| | pino | got | fastify | vue | eslint | typeorm |
+| --- | --- | --- | --- | --- | --- | --- |
+| Files / thousand lines | 176 / 20 | 183 / 83 | 309 / 86 | 534 / 180 | 1,538 / 560 | 3,639 / 308 |
+| `resolved` calls that match TypeScript | 373 | 3,351 | 992 | 13,445 | 12,851 | 24,045 |
+| `resolved` calls that don't | 0 | 0 | 0 | 7 | 0 | 0 |
+| Known calls resolved | 92% | 86% | 80% | 91% | 83% | 58% |
+| … or listed as ambiguous | 92% | 92% | 81% | 92% | 87% | 61% |
+| Full index | 0.12 s | 0.48 s | 0.44 s | 1.3 s | 1.2 s | 2.7 s |
+| Index update, one file edited | 0.13 s | 0.40 s | 0.35 s | 0.90 s | 1.0 s | 1.7 s |
+| `callers` over MCP, p50 / p95 | 1.1 / 1.8 ms | 1.3 / 2.5 ms | 1.3 / 1.6 ms | 1.6 / 3.1 ms | 2.2 / 2.7 ms | 4.3 / 10 ms |
+| `impact` over MCP, p50 / p95 | 1.2 / 8.3 ms | 1.9 / 5.8 ms | 2.1 / 13 ms | 3.8 / 24 ms | 4.1 / 6.9 ms | 9.4 / 284 ms |
+| `callers` right after an edit, p50 / p95 | 22 / 33 ms | 48 / 61 ms | 37 / 41 ms | 168 / 179 ms | 91 / 100 ms | 318 / 341 ms |
+| `callers` from the CLI, p50 / p95 | 14 / 19 ms | 14 / 21 ms | 15 / 22 ms | 24 / 30 ms | 49 / 60 ms | 132 / 233 ms |
+| Peak memory, index / MCP | 47 / 68 MB | 112 / 155 MB | 124 / 172 MB | 243 / 312 MB | 213 / 275 MB | 416 / 531 MB |
+| Index / source size | 2.8 / 0.5 MB | 11 / 2.6 MB | 12 / 2.5 MB | 39 / 5.3 MB | 26 / 14 MB | 79 / 11 MB |
 
-| Test | Small | Medium | Large |
-| --- | --- | --- | --- |
-| Accuracy: calls / references | _TBD_ | _TBD_ | _TBD_ |
-| Full index / update time | _TBD_ | _TBD_ | _TBD_ |
-| `callers` and `impact` p50/p95 | _TBD_ | _TBD_ | _TBD_ |
-| Agent tokens: with / without / text search | _TBD_ | _TBD_ | _TBD_ |
-| Peak memory / index size | _TBD_ | _TBD_ | _TBD_ |
-| Watch and MCP validation | _TBD_ | _TBD_ | _TBD_ |
+- **Known calls** are those for which TypeScript 5.9.3 finds exactly one function or class in the repository. Without installed dependencies many calls have no known target: 407 in pino, 41,626 in typeorm.
+- **The 7 in vue** were read by hand: `computed` is a wrapper declared as `typeof` the function it wraps. TypeScript names the wrapped function, tourniquet the wrapper, which is what runs.
+- **What is missed** is mostly methods on parameters and results whose class only a type or an interface tells. They are reported as unresolved or ambiguous, not left out.
+- Windows 11, Intel i7-14700KF, 64 GB, SSD, Blood 0.0.28, December 2026. On Linux and macOS every question still checks all files, so answers take longer; not measured yet.
+
+Still to measure:
+
+- [ ] Tokens, tool calls and correctness of an agent with and without tourniquet, on this version.
+- [ ] `watch` on Linux and macOS, and three different MCP hosts.
 
 ## Roadmap
 
-- Add TypeScript, Go, Python, Rust and Blood support.
-- Publish binaries for Windows, macOS and Linux, and a public benchmark harness.
+- Add Go, Python, Rust and Blood support.
+- Resolve packages of the same repository imported by name (workspaces).
+- Publish binaries for Windows, macOS and Linux.
 
 ## License
 

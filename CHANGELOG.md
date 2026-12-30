@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`): definitions, imports, calls and uses in types.
 - Imports of packages kept in the repository's own `node_modules` lead to their files, as Node resolves them.
 - `path#name` also finds a method or an inner function by its plain name; if several match, they are listed.
+- Methods are found on objects whose class the code shows: `new A().go()`, variables and fields that only hold such objects, functions that return them, chains of methods that return `this`, and `const self = this`. A declared TypeScript type gives a possible target, reported as ambiguous.
+- `a["go"]()` is read as `a.go()`.
+- `bench/`: scripts that measure accuracy against TypeScript, speed and memory on any repository.
 
 ### Changed
 
@@ -20,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Constructors are no longer ambiguous because of what is written to instances.
 - What a `require` made for another folder loads is reported as a possible import.
 - Requires Blood 0.0.28. Existing indexes are rebuilt by `index`.
+
+### Fixed
+
+- `export type * from` no longer hides the exports after it.
+- What a function does to an object made in the call, as in `patch(new A())`, counts as a write.
 
 ## [0.1.0]
 

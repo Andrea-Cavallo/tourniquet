@@ -1,0 +1,68 @@
+namespace tourniquet
+
+/// The calls of `run` in each case, which starts with the same two classes.
+priv const CLASSES: str = "class A { go() {} me() { return this } make() { return new B() } }\nclass B { go() {} stop() {} }\n"
+
+test "a method is found through the object it is called on" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let one = [
+            "function run() { const a = new A(); a.go() }", "const a = new A()\nfunction run() { a.go() }", "function run() { new A().go() }", "function run() { new A(1, ')').me().me().go() }",
+            "let a\nbefore(() => { a = new A() })\nfunction run() { a.go() }", "let a = null\na = new A(1)\na = new A(2)\nfunction run() { a.go() }", "class C { constructor() { this.a = new A() } run() { this.a.go() } }",
+            "class C { a = new A(); run() { this.a.go() } }", "class C { #a = new A(); run() { this.#a.go() } }", "class C { a; set() { this.a = new A() } run() { this.a.go() } }",
+            "function mk() { return new A() }\nfunction run() { mk().go() }", "const mk = () => new A()\nfunction run() { const a = mk(); a.go() }", "async function mk() { return new A() }\nasync function run() { const a = await mk(); a.go() }",
+            "class C { run() { const self = this; f(function () { self.a.go() }) } constructor() { this.a = new A() } }", "class C { get a() { return this.b } constructor() { this.b = new A() } run() { this.a.go() } }",
+            "function mk(c) { if (c) return null; return new A() }\nfunction run() { mk().go() }", "class D extends A {}\nfunction run() { new D().go() }", "class C { static a = new A() }\nfunction run() { C.a.go() }",
+            "function run() { const a = new A(); a['go']() }", "class C { mk() { return new A() } run() { this.mk().go() } }",
+        ]
+        for at in 0..one.len { put(root, "y$at.js", "$CLASSES${one[at]}\n")? }
+        let not = [
+            "function run(x) { let a = new A(); a = x; a.go() }", "function run(x) { let a = new A(); [a] = x; a.go() }", "class C { constructor(x) { this.a = new A(); this.a = x } run() { this.a.go() } }",
+            "class C { constructor() { this.a = new A() } set(k, x) { this[k] = x } run() { this.a.go() } }", "function mk(x) { if (x) return x; return new A() }\nfunction run() { mk().go() }", "async function mk() { return new A() }\nfunction run() { mk().go() }",
+            "function* mk() { return new A() }\nfunction run() { mk().go() }", "const mk = x => () => new A()\nfunction run() { mk().go() }", "class E { constructor(x) { return x } go() {} }\nfunction run() { new E().go() }",
+            "class C { constructor() { this.a = new A() } }\nclass D extends C { constructor(x) { super(); this.a = x } }\nclass F extends C { run() { this.a.go() } }\nfunction run(x) { const c = new C(); c.a = x; c.a.go() }",
+            "const a = new A(); a.go = other\nfunction run() { a.go() }", "function run(c) { let a = new A(); if (c) a = new B(); a.go() }", "function run(c) { let a = new A(); if (c) a = new (mix())(); a.go() }",
+            "class A2 extends lib.X { constructor() { super(); this.a = new A() } }\nfunction run(x) { for (let a = new A(); a; a = x.next()) a.go() }", "class C { constructor() { this.a = new A() } run() { this.a.go() } }\nfunction swap(c, x) { c.a = x }\nswap(new C(), 1)",
+            "class K { constructor() { this.a = new A() } }\nfunction run() { const k = new K(); for (const o of [k]) o.a = new B(); k.a.go() }", "class K { constructor() { this.a = new A() } }\nfunction run() { const k = new K(); [k].forEach(o => { o.a = new B() }); k.a.go() }",
+            "class K { constructor() { this.a = new A(); init.call(this) } }\nfunction init() { this.a = new B() }\nfunction run() { new K().a.go() }", "function run() { const a = new A(); for (const o of [a]) o.go = new B().go; a.go() }",
+            "function Base() { return new B() }\nclass C extends Base { go() {} }\nfunction run() { new C().go() }", "const mk = () => class { constructor() { return new B() } }\nclass C extends mk() { go() {} }\nfunction run() { new C().go() }",
+            "class T { then(r) { r(new B()) } go() {} }\nclass U extends T {}\nasync function run() { const x = await new T(), y = await new U(); x.go(); y.go() }", "class T { then(r) { r(new B()) } go() {} }\nasync function mk() { return new T() }\nasync function run() { (await mk()).go() }",
+            "function run() { const a = new A(); a.__proto__ = B.prototype; a.go() }", "function run() { const a = new A(); Object.setPrototypeOf(a, B.prototype); a.go() }", "class K { constructor() { this.a = new A() } }\nfunction patch(o) { o.a = new B() }\nfunction run() { const k = new K(); [k].forEach(patch); k.a.go() }",
+            "class C { go() {} run() { const self = this; self.go() } }\nclass D extends C { go() {} }", "class S { go() {} }\nclass T extends unknown {}\nfunction run(c) { let a = new S(); if (c) a = new T(); a.go() }",
+        ]
+        let _ = index_repository(root)?
+        for at in 0..one.len { assert said(one[at], went(root, "y$at.js", one[at])?) == said(one[at], ["resolved"]) }
+        // One write on something unknown makes every member of that name uncertain, so these go elsewhere.
+        let apart = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move apart)?
+        let root = apart.path().clone()
+        for at in 0..not.len { put(root, "n$at.js", "$CLASSES${not[at]}\n")? }
+        let _ = index_repository(root)?
+        for at in 0..not.len { let got = went(root, "n$at.js", not[at])?
+            assert said(not[at], got) == said(not[at], [if s == "resolved" { "wrong" } else { s.clone() } for s in got]) }
+    }
+}
+
+test "objects are followed between files and with TypeScript's annotations" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.ts", "export class A<T = any> { go(): void {} set(x: T): this { return this } }\nexport const shared = new A<string>()\nexport function mk(): A { return new A<Map<string, number>>() as A }\n")?
+        put(root, "old.js", "const { A } = require('./a')\nexports.old = new A()\nexports.none = null\n")?
+        put(root, "use.ts", "import { A, shared, mk } from './a'\nimport { old } from './old'\nlet late: A\nlate = new A()\nexport function run() { shared.go(); mk().set(1).go(); old.go(); late!.go(); (late as A).go() }\n")?
+        let _ = index_repository(root)?
+        assert went(root, "use.ts", "function run")? == ["resolved", "resolved", "resolved", "resolved", "resolved"]
+        put(root, "typed.ts", "import { A } from './a'\nclass C { private b: A; constructor(private a: A, b: any) { this.b = b } run(x: A, y?: A) { this.a.go(); this.b.go(); x.go(); y?.go() } }\n")?
+        let _ = index_repository(root)?
+        assert went(root, "typed.ts", "")? == ["ambiguous", "ambiguous", "ambiguous", "ambiguous"]
+    }
+}
+
+/// What became of each `.go()` in the function `run`, wherever it is.
+priv fn went(root: str, path: str, source: str) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let from = if source.contains("function run") { "$path#run" } else { "$path#C.run" }
+    [c.status.clone() for c in find_callees(root, from, ALL)?.calls if c.relation == "call" && c.expression.ends_with("go")]
+}
