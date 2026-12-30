@@ -243,6 +243,10 @@ priv fn target_in(mut db: bsqlite.Database, name: str) -> Target needs { std.sys
         }
         if column == "id" && target.ids.len() == 1 { return target }
     }
+    if target.ids.is_empty() {
+        target.ids = inner_ids(mut db, name)?
+        if target.ids.len() == 1 { return target_in(mut db, target.ids[0])? }
+    }
     target
 }
 

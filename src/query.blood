@@ -109,6 +109,17 @@ pub struct MapPage {
     pub files: Vec<FileMap>
 }
 
+/// The identifiers of what `path#name` can mean when no symbol has that identifier: the members and
+/// inner functions called `name` in that file, whatever they belong to.
+pub fn inner_ids(mut db: bsqlite.Database, name: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(cut) = (try name.find("#")).ok() else { return [] }
+    let path = std.path.normalize(name[0..cut].clone()).replace("\\", "/")
+    let rows = db.query_params("SELECT id FROM symbols WHERE path = ? AND name = ? ORDER BY start_byte, id", [text(path), text(name[cut + 1..name.len()].clone())])?
+    let ids: Vec<str> = []
+    for row in 0..rows.len() { ids.push(text_cell(rows, row, 0)?) }
+    ids
+}
+
 /// The definitions whose name, qualified name or identifier is exactly `name`, with at most
 /// `body_lines` lines of source each when given.
 pub fn lookup_symbol(root: str, name: str, body_lines: Option<u64>, page: Page) -> SymbolPage needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
@@ -137,7 +148,9 @@ priv fn lookup_in(mut db: bsqlite.Database, meta: Metadata, root: str, name: str
         }
     }
     places.sort_by() { (a: Place, b: Place) -> std.Ordering => a.cmp(b) }
-    symbol_page(mut db, meta, root, [p.id.clone() for p in places], body_lines, page)?
+    let ids = [p.id.clone() for p in places]
+    if ids.is_empty() { ids = [id.clone() for id in inner_ids(mut db, name)? if globs.allow(id[0..id.find("#") ?? id.len()])] }
+    symbol_page(mut db, meta, root, ids, body_lines, page)?
 }
 
 @derive(Eq)

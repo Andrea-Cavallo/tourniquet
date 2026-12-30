@@ -109,7 +109,7 @@ pub fn Indexer.update(mut x: Indexer) -> IndexReport needs { std.sys.Clock, std.
 /// `touched` has the only files that can have changed, from `Indexer.touched`; without it, all is read.
 pub fn Indexer.refresh(mut x: Indexer, mut db: bsqlite.Database, revision: Option<i64>, touched: Option<Vec<str>> = .None) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     try {
-        if match touched { .Some(paths) => x.scan_some(paths)?, .None => x.scan()? } { x.unsaved = true; x.unput = true }
+        if match touched { .Some(paths) => x.scan_some(paths)?, .None => x.scan()? || x.has_moved_packages() } { x.unsaved = true; x.unput = true }
         if !x.unput && revision is .None { return }
         x.linker.link(x.root, x.found.configs, touched is .Some(_) && x.linked)
         x.linked = true
@@ -119,6 +119,12 @@ pub fn Indexer.refresh(mut x: Indexer, mut db: bsqlite.Database, revision: Optio
         BadGrammar { reason } => fail Failure { message: "grammar: $reason" }
         e => fail index_failure(e)
     }
+}
+
+/// Whether files that aren't indexed, but decide where an import leads, came or went.
+priv fn Indexer.has_moved_packages(x: Indexer) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let probes = [(path.clone(), seen.clone()) for (path, seen) in x.linker.probes.entries()]
+    std.tasks.for_n_bounded<bool>(probes.len(), WORKERS) { at => kind_on_disk(x.root, probes[at].0) != probes[at].1 }.any({ moved => moved })
 }
 
 /// Whether `refresh` found something that isn't on disk yet.

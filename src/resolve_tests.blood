@@ -74,3 +74,133 @@ test "a path that can only be a folder doesn't lead to the file beside it" {
         assert leads(root, "lib/use.js")? == ["lib/index.js", "index.js"]
     }
 }
+
+test "a member is found by its plain name inside a file" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "class A { go() {} both() {} run() { this.go(); } }\nclass B { both() {} }\nfunction top() {}\nclass C { top() {} }\n")?
+        put(root, "b.js", "class A { go() {} }\n")?
+        let _ = index_repository(root)?
+        let page = find_callers(root, "a.js#go", false, ALL)?
+        assert (page.target, page.total) == (.Some("a.js#A.go"), 1)
+        assert find_impact(root, "./a.js#go", 3, ALL)?.target == .Some("a.js#A.go")
+        assert [s.id.clone() for s in lookup_symbol(root, "a.js#go", .None, ALL)?.symbols] == ["a.js#A.go"]
+        // An identifier wins, several are never guessed, and a name that isn't there stays so.
+        assert find_callers(root, "a.js#top", false, ALL)?.target == .Some("a.js#top")
+        match try find_callers(root, "a.js#both", false, ALL) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("a.js#A.both, a.js#B.both")
+        }
+        assert lookup_symbol(root, "a.js#both", .None, ALL)?.total == 2
+        assert find_callers(root, "a.js#gone", false, ALL)?.target == .None
+        assert find_callers(root, "a.js#B.go", false, ALL)?.target == .None
+    }
+}
+
+test "a package kept in the repository is followed as Node does" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        for (path, text) in [
+            ("package.json", "{}"),
+            ("node_modules/main/package.json", r#"{"main":"lib/a"}"#), ("node_modules/main/lib/a.js", ""), ("node_modules/main/index.js", ""),
+            ("node_modules/plain/package.json", "{}"), ("node_modules/plain/index.js", ""), ("node_modules/plain/sub.js", ""),
+            ("node_modules/@me/two/package.json", r#"{"exports":{".":{"import":"./i.mjs","require":"./r.cjs"}}}"#),
+            ("node_modules/@me/two/i.mjs", ""), ("node_modules/@me/two/r.cjs", ""),
+            ("node_modules/bundled/package.json", r#"{"main":"m.js","module":"e.js"}"#), ("node_modules/bundled/m.js", ""), ("node_modules/bundled/e.js", ""),
+            ("node_modules/lost/package.json", r#"{"main":"gone.js"}"#), ("node_modules/lost/index.js", ""),
+            ("node_modules/events/package.json", "{}"), ("node_modules/events/index.js", ""),
+            ("node_modules/main/node_modules/plain/package.json", "{}"), ("node_modules/main/node_modules/plain/index.js", ""),
+            // Installed but not indexed, and nearer than the one that is.
+            ("app/.gitignore", "node_modules\n"), ("app/node_modules/plain/index.js", ""), (".git/HEAD", ""),
+        ] { put(root, path, text)? }
+        put(root, "use.js", "require('main'); require('plain'); require('plain/sub'); require('@me/two'); require('bundled'); require('lost'); require('events'); require('none'); require('@me/two/i.mjs');")?
+        put(root, "use.mjs", "import '@me/two'; import 'bundled'; import 'main';")?
+        put(root, "app/use.js", "require('plain'); require('main');")?
+        put(root, "typed.ts", "import '@me/two'; import 'main';")?
+        put(root, "node_modules/main/lib/use.js", "require('plain');")?
+        let _ = index_repository(root)?
+        assert leads(root, "use.js")? == [
+            "node_modules/main/lib/a.js", "node_modules/plain/index.js", "node_modules/plain/sub.js", "node_modules/@me/two/r.cjs", "node_modules/bundled/m.js",
+            "node_modules/lost/index.js", "events (external)", "none (external)", "@me/two/i.mjs (external)",
+        ]
+        assert leads(root, "use.mjs")? == ["node_modules/@me/two/i.mjs", "bundled (external)", "node_modules/main/lib/a.js"]
+        assert leads(root, "typed.ts")? == ["@me/two (external)", "node_modules/main/lib/a.js"]
+        assert leads(root, "app/use.js")? == ["plain (external)", "node_modules/main/lib/a.js"]
+        assert leads(root, "node_modules/main/lib/use.js")? == ["node_modules/main/node_modules/plain/index.js"]
+    }
+}
+
+test "a package whose file is in doubt stays external" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        // The files of each repository besides `node_modules/p/package.json`, the importer, and where it leads.
+        for (files, user, code, to) in [
+            ("d.json d/index.js", "use.js", "require('p/d')", "p/d (external)"),
+            ("d.cjs d/index.js", "use.js", "require('p/d')", "node_modules/p/d/index.js"),
+            ("d/index.js d.js", "use.js", "require('p/d/')", "node_modules/p/d/index.js"),
+            ("index.cjs", "use.js", "require('p')", "p (external)"),
+            ("index.mjs", "use.mjs", "import 'p'", "p (external)"),
+            ("index.js index.ts", "use.ts", "import 'p'", "node_modules/p/index.js"),
+            ("index.d.ts", "use.js", "require('p')", "p (external)"),
+            ("index.js ../p.js", "use.js", "require('p')", "node_modules/p.js"),
+            ("index.js ../p.json", "use.js", "require('p')", "p (external)"),
+            ("index.js ../../a/node_modules/p.json", "a/use.js", "require('p')", "p (external)"),
+        ] {
+            let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = dir.path().clone()
+            put(root, "package.json", "{}")?
+            put(root, "node_modules/p/package.json", "{}")?
+            for file in std.text.split(files, " ") { put(root, std.path.normalize("node_modules/p/$file"), "")? }
+            put(root, user, code)?
+            assert leads(root, user)? == [to.clone()]
+        }
+    }
+}
+
+test "a package gives way to what TypeScript, #imports and a nested package.json say" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        for (path, text) in [
+            ("package.json", r##"{"imports":{"#d":"dep"}}"##),
+            ("node_modules/dep/package.json", "{}"), ("node_modules/dep/index.js", ""),
+            ("node_modules/dep/in/package.json", r#"{"main":"real.js"}"#), ("node_modules/dep/in/real.js", ""), ("node_modules/dep/in/index.js", ""),
+            ("sub/node_modules/dep/package.json", "{}"), ("sub/node_modules/dep/index.js", ""),
+            ("sub/use.js", "require('#d'); require('dep'); require('dep/in');"),
+            ("based/tsconfig.json", r#"{"compilerOptions":{"baseUrl":"src"}}"#), ("based/src/dep/index.ts", ""), ("based/use.ts", "import 'dep'; import 'dep/in';"),
+            ("far/tsconfig.json", r#"{"extends":"@me/config"}"#), ("far/use.ts", "import 'dep';"),
+        ] { put(root, path, text)? }
+        assert leads(root, "sub/use.js")? == ["node_modules/dep/index.js", "sub/node_modules/dep/index.js", "dep/in (external)"]
+        assert leads(root, "based/use.ts")? == ["dep (external)", "node_modules/dep/in/real.js"]
+        assert leads(root, "far/use.ts")? == ["dep (external)"]
+    }
+}
+
+test "an ignored package that appears changes the answers already in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        for (path, text) in [
+            (".git/HEAD", ""), ("app/.gitignore", "node_modules\n"), ("app/use.js", "require('p').go();"),
+            ("node_modules/p/package.json", "{}"), ("node_modules/p/index.js", "exports.go = function go() {};"),
+        ] { put(root, path, text)? }
+        let x = Indexer.new(root)
+        let db = open_in_memory()?
+        defer bsqlite.Database.close(move db)
+        x.refresh(mut db, .Some(1))?
+        assert db.query_params("SELECT path FROM relations WHERE status = 'resolved'", [])?.len() == 1
+        put(root, "app/node_modules/p/index.js", "")?
+        x.refresh(mut db, .None)?
+        assert db.query_params("SELECT path FROM relations WHERE status = 'resolved'", [])?.len() == 0
+        std.sys.Fs.remove(std.path.join(root, "app/node_modules/p/index.js"))?
+        std.sys.Fs.remove(std.path.join(root, "app/node_modules/p"))?
+        x.refresh(mut db, .None)?
+        assert db.query_params("SELECT path FROM relations WHERE status = 'resolved'", [])?.len() == 1
+    }
+}

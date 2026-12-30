@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`): definitions, imports, calls and uses in types.
+- Imports of packages kept in the repository's own `node_modules` lead to their files, as Node resolves them.
+- `path#name` also finds a method or an inner function by its plain name; if several match, they are listed.
 
 ### Changed
 

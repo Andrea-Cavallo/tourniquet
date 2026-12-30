@@ -87,6 +87,8 @@ pub struct Linker {
     priv types: Set<str>
     priv values: Set<str>
     priv effects: Effects
+    /// What imports depend on beyond the indexed files: see `KnownFiles.on_disk`.
+    pub probes: Map<str, str>
 }
 
 pub fn Linker.new(root: str, move files: Vec<IndexedFile>, configs: Vec<str>) -> Linker needs { std.sys.Fs } {
@@ -100,7 +102,7 @@ pub fn Linker.unlinked(move files: Vec<IndexedFile>) -> Linker {
     let modules = [Module.new(f) for f in files]
     Linker {
         files: move files, modules, by_path: Map.new<str, u64>(), members: Map.new<str, Vec<str>>(), replaced: Set.new<str>(),
-        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(), getters: Set.new<str>(), types: Set.new<str>(), values: Set.new<str>(), effects: Effects {},
+        parents: Map.new<str, Option<str>>(), children: Map.new<str, Vec<str>>(), callables: Set.new<str>(), getters: Set.new<str>(), types: Set.new<str>(), values: Set.new<str>(), effects: Effects {}, probes: Map.new<str, str>(),
     }
 }
 
@@ -130,6 +132,8 @@ pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>, same_files: bool
         if same_files && l.modules[at].imports.len() > 0 { continue }
         l.modules[at].imports = import_targets(root, l.files[at], mut known)
     }
+    if !same_files { l.probes = Map.new<str, str>() }
+    for (path, seen) in known.probes.entries() { l.probes.insert(path.clone(), seen.clone()) }
     for at in 0..l.files.len() { l.add_methods(at); l.add_flows(at) }
     // A member can belong to something that is itself found through a member.
     while true {
