@@ -60,8 +60,8 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 ## Current limits
 
 - JavaScript only (`.js`, `.jsx`, `.mjs`, `.cjs`). Respects `.gitignore`; skips hidden files and files over 4 MiB.
-- Dynamic calls, inherited methods and methods on unknown types may remain unresolved. Results distinguish resolved, possible and unresolved relationships.
-- Syntax errors can leave files partially indexed. After edits, refresh with `index` or `watch`; MCP queries don't refresh automatically.
+- Dynamic calls and methods on unknown types may remain unresolved. Results distinguish resolved, ambiguous and unresolved relationships, and show the code around those that aren't proven.
+- Syntax errors can leave files partially indexed. MCP queries follow edits on their own; for the CLI, refresh with `index` or `watch`.
 - Tested mainly on Windows; Linux and macOS are not yet verified.
 
 ## TODO: benchmarks & validation
@@ -87,8 +87,6 @@ Use fixed commits of JavaScript repositories with ~20, ~400 and 2,000+ files (sm
 
 ## Roadmap
 
-- Improve resolution of destructuring and local aliases.
-- Refresh automatically on MCP queries and improve concurrent reads.
 - Add TypeScript, Go, Python, Rust and Blood support.
 - Publish binaries for Windows, macOS and Linux, and a public benchmark harness.
 

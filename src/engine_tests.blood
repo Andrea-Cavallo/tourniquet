@@ -77,7 +77,7 @@ test "bodies match the source, and changed files are flagged instead of quoted" 
         put(root, "a.js", "// è\nfunction area(w) {\n  return `à${"$$"}{w}`;\n}\n")?
         let _ = index_repository(root)?
         let hit = lookup_symbol(root, "area", .Some(DEFAULT_BODY_LINES), ALL)?.symbols[0].clone()
-        assert hit.source == "current"
+        assert hit.source == ""
         assert hit.body == "function area(w) {\n  return `à${"$$"}{w}`;\n}"
         assert (hit.start_line, hit.end_line) == (2, 4)
         assert lookup_symbol(root, "area", .None, ALL)?.symbols[0].body == ""

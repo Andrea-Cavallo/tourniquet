@@ -42,7 +42,7 @@ priv fn excludes(globs: [walk.Glob], folder: str) -> bool {
 }
 
 /// One definition in an answer. `source` compares the file on disk with the indexed one:
-/// `current`, `changed` (lines may have moved), `missing`, or `not_indexed` for a file in `map` that
+/// empty when current, `changed` (lines may have moved), `missing`, or `not_indexed` for a file in `map` that
 /// was too large or unreadable.
 @derive(Eq, Show, std.Json)
 pub struct Hit {
@@ -52,6 +52,7 @@ pub struct Hit {
     pub path: str
     pub start_line: i64
     pub end_line: i64
+    @std.Json(omit_empty)
     pub source: str
     @std.Json(omit_empty)
     pub note: str
@@ -85,6 +86,7 @@ pub struct FileMap {
     pub path: str
     /// `ok`, `syntax_errors` (partly indexed), `too_large` or `unreadable` (not indexed).
     pub status: str
+    @std.Json(omit_empty)
     pub source: str
     @std.Json(omit_empty)
     pub imports: Vec<str>
@@ -311,7 +313,7 @@ priv fn read_hit(rows: bsqlite.RowSet, body_lines: Option<u64>, mut sources: Sou
     let source = sources.state(path, text_cell(rows, 0, 8)?)
     let body = ""
     let more_lines: Option<u64> = .None
-    if source == "current" && body_lines is .Some(most) {
+    if source.is_empty() && body_lines is .Some(most) {
         body = sources.excerpt(int_cell(rows, 0, 6)?.to_u64(), int_cell(rows, 0, 7)?.to_u64())
         // ponytail: a minified definition is one long line, quoted whole; cap bytes too if it matters.
         let lines = body.split("\n")
@@ -328,6 +330,10 @@ priv fn read_hit(rows: bsqlite.RowSet, body_lines: Option<u64>, mut sources: Sou
 }
 
 /// Compares files on disk with their indexed fingerprint, keeping the last file read.
+/// The most bytes shown around a use.
+priv const CONTEXT_BEFORE: u64 = 240
+priv const CONTEXT_AFTER: u64 = 160
+
 pub struct Sources {
     root: str
     path: str
@@ -346,7 +352,7 @@ pub fn Sources.state(mut s: Sources, path: str, indexed: str) -> str needs { std
         let full = std.path.join(s.root, path)
         if std.sys.Fs.stat(full)?.len > MAX_FILE_BYTES { "changed" } else {
             s.bytes = std.sys.Fs.read(full)?
-            if fingerprint(s.bytes.view_of()) == indexed { "current" } else { "changed" }
+            if fingerprint(s.bytes.view_of()) == indexed { "" } else { "changed" }
         }
     } catch {
         std.sys.IoError { .. } => "missing"
@@ -357,6 +363,24 @@ pub fn Sources.state(mut s: Sources, path: str, indexed: str) -> str needs { std
 /// Bytes of the file `state` just checked.
 pub fn Sources.excerpt(s: Sources, start: u64, end: u64) -> str {
     if start <= end && end <= s.bytes.len() { text_of(s.bytes.view_of()[start..end]) } else { "" }
+}
+
+/// The lines a use is on and the two before it, where its receiver is often declared. On long lines,
+/// as in minified files, only what is near.
+pub fn Sources.around(s: Sources, start: u64, end: u64) -> str {
+    if start > end || end > s.bytes.len() { return "" }
+    let from = start
+    let breaks: u64 = 0
+    while from > 0 && start - from < CONTEXT_BEFORE {
+        if s.bytes[from - 1] == '\n' { breaks = breaks + 1; if breaks == 3 { break } }
+        from = from - 1
+    }
+    // Not from the middle of a character.
+    while from < start && s.bytes[from] & 0xC0 == 0x80 { from = from + 1 }
+    let to = start
+    while to < s.bytes.len() && to - start < CONTEXT_AFTER && (s.bytes[to] != '\n' || to < end) { to = to + 1 }
+    while to > start && to < s.bytes.len() && s.bytes[to] & 0xC0 == 0x80 { to = to - 1 }
+    text_of(s.bytes.view_of()[from..to]).replace("\r", "").trim_end()
 }
 
 priv fn page_fault(page: Page) -> Option<Failure> {

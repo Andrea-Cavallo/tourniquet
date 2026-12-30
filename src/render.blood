@@ -36,6 +36,7 @@ priv fn calls_text(page: CallPage, asked: str) -> str {
         let who = if page.possible is .Some(_) { "${c.caller}  " } else { "" }
         let to = if c.targets.is_empty() { "" } else { " -> ${std.text.join(c.targets, ", ")}" }
         out.push("  $who${c.path}:${c.line}  ${c.relation} ${c.expression}$to  [${c.status}: ${c.method}]${source_note(c.source)}\n")
+        if !c.context.is_empty() { for line in c.context.split("\n") { out.push("    | $line\n") } }
     }
     out.push(footer(page.next_offset, page.calls.len(), page.total, page.revision))
     if (page.possible ?? 0) > 0 { out.push("not proven: ${page.possible ?? 0} other uses of this name may reach it (`--possible` lists them)\n") }

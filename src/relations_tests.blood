@@ -213,7 +213,7 @@ test "relations say what they could not follow, and which symbol was meant" {
         assert (page.incomplete_files, page.unsupported_files, page.outdated_files) == (1, 1, .Some(0))
         assert page.computed_calls == 1
         assert outgoing(root, "a.js")? == ["x[y]:5 call unresolved computed "]
-        assert page.calls[0].source == "current"
+        assert page.calls[0].source == ""
         assert find_callers(root, "nope", false, ALL)?.target == .None
         assert find_callers(root, "nope", false, ALL)?.outdated_files == .Some(0)
         match try find_callers(root, "go", false, ALL) {
@@ -567,5 +567,28 @@ pick();
         assert outgoing(root, "leaf.js#f")?[1] == "Leaf.make:13 call resolved inherited:member base.js#Base.make"
         assert calls_of(root, "leaf.js")? == ["pick resolved leaf.js#pick"]
         assert calls_of(root, "leaf.js#pick.pick")? == ["pick resolved leaf.js#pick.pick"]
+    }
+}
+
+test "uses that aren't proven come with the code around them" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.js", "class A { go() {} }\n")?
+        put(root, "use.js", "function f(list) {\r\n  setup();\r\n  const x = list.at(0);\r\n  // è una A\r\n  x.go();\r\n  after();\r\n}\r\n")?
+        put(root, "min.js", "function g(y) {${"è;".repeat(400)}y.go();${"z();".repeat(400)}}")?
+        let _ = index_repository(root)?
+        let calls = find_callers(root, "a.js#A.go", true, ALL)?.calls
+        assert [c.path.clone() for c in calls] == ["min.js", "use.js"]
+        assert calls[1].context == "  const x = list.at(0);\n  // è una A\n  x.go();"
+        assert calls[0].context.contains(";y.go();z();")
+        assert calls[0].context.len() <= CONTEXT_BEFORE + CONTEXT_AFTER
+        assert !calls[0].context.contains("\u{FFFD}")
+        // `setup` and `after` are globals: nothing around them says more.
+        assert [c.expression.clone() for c in find_callees(root, "use.js#f", ALL)?.calls if !c.context.is_empty()] == ["list.at", "x.go"]
+        // A line that moved is never quoted.
+        put(root, "use.js", "x.go();\n")?
+        assert find_callers(root, "a.js#A.go", true, ALL)?.calls[1].context == ""
     }
 }

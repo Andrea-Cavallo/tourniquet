@@ -22,7 +22,11 @@ pub struct Call {
     /// Only in `callees`: the definition reached, or every candidate of an ambiguous call.
     @std.Json(omit_empty)
     pub targets: Vec<str>
+    @std.Json(omit_empty)
     pub source: str
+    /// The code around a use that isn't `resolved`, when it can tell what the index can't.
+    @std.Json(omit_empty)
+    pub context: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -59,6 +63,7 @@ pub struct Affected {
     /// in that symbol's file, the next step is taken. `called`, `used` and `imported` are steps of
     /// the last commit, to something that was removed or moved since.
     pub path: str
+    @std.Json(omit_empty)
     pub source: str
 }
 
@@ -232,9 +237,9 @@ priv fn target_in(mut db: bsqlite.Database, name: str) -> Target needs { std.sys
 }
 
 /// A row of `relations` or `imports`, whichever way it was found.
-priv struct Site { call: Call, target: str, fingerprint: str }
+priv struct Site { call: Call, target: str, fingerprint: str, start: u64 = 0, end: u64 = 0 }
 
-priv const SITE_COLUMNS: str = "r.caller, r.callee, r.receiver, r.path, r.line, r.kind, r.status, r.method, coalesce(r.target, ''), f.fingerprint"
+priv const SITE_COLUMNS: str = "r.caller, r.callee, r.receiver, r.path, r.line, r.kind, r.status, r.method, coalesce(r.target, ''), f.fingerprint, r.start_byte, r.end_byte"
 
 priv fn read_sites(rows: bsqlite.RowSet) -> Vec<Site> fails { bsqlite.Error } {
     let sites: Vec<Site> = []
@@ -249,6 +254,7 @@ priv fn read_sites(rows: bsqlite.RowSet) -> Vec<Site> fails { bsqlite.Error } {
                 targets: [], source: "",
             },
             target: text_cell(rows, row, 8)?, fingerprint: text_cell(rows, row, 9)?,
+            start: int_cell(rows, row, 10)?.to_u64(), end: int_cell(rows, row, 11)?.to_u64(),
         })
     }
     sites
@@ -258,7 +264,7 @@ priv fn read_sites(rows: bsqlite.RowSet) -> Vec<Site> fails { bsqlite.Error } {
 priv fn uses_of(mut db: bsqlite.Database, id: str, is_file: bool) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = if is_file {
         db.query_params(
-            "SELECT i.path, i.source, '', i.path, i.line, 'import', i.status, i.kind, i.target, f.fingerprint FROM imports i JOIN files f ON f.path = i.path WHERE i.target = ? ORDER BY i.path, i.line, i.rowid",
+            "SELECT i.path, i.source, '', i.path, i.line, 'import', i.status, i.kind, i.target, f.fingerprint, 0, 0 FROM imports i JOIN files f ON f.path = i.path WHERE i.target = ? ORDER BY i.path, i.line, i.rowid",
             [text(id)],
         )?
     } else {
@@ -305,11 +311,11 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
 priv fn callees_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: Target, page: Page) -> CallPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let sites: Vec<Site> = []
     if !target.ids.is_empty() {
-        let rows = db.query_params("SELECT $SITE_COLUMNS, r.start_byte, r.end_byte FROM relations r JOIN files f ON f.path = r.path WHERE r.caller = ? ORDER BY r.start_byte, r.end_byte, r.kind, r.target", [text(target.ids[0])])?
-        let last: (i64, i64, str) = (-1, -1, "")
+        let rows = db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.caller = ? ORDER BY r.start_byte, r.end_byte, r.kind, r.target", [text(target.ids[0])])?
+        let last: (u64, u64, str) = (0, 0, "")
         let all = read_sites(rows)?
         for row in 0..all.len() {
-            let place = (int_cell(rows, row, 10)?, int_cell(rows, row, 11)?, all[row].call.relation.clone())
+            let place = (all[row].start, all[row].end, all[row].call.relation.clone())
             // The candidates of one ambiguous call are rows in a row.
             if place != last { sites.push(all[row].clone()) }
             last = place
@@ -326,6 +332,7 @@ priv fn call_page(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
     for at in std.num.min(page.offset, total)..std.num.min(page.offset + page.limit, total) {
         let call = sites[at].call.clone()
         call.source = sources.state(call.path, sites[at].fingerprint)
+        if call.source.is_empty() && needs_context(call) { call.context = sources.around(sites[at].start, sites[at].end) }
         calls.push(move call)
     }
     CallPage {
@@ -333,6 +340,11 @@ priv fn call_page(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
         computed_calls: meta.computed_calls, incomplete_files: incomplete_files(mut db, meta)?,
         unsupported_files: meta.unsupported, outdated_files: .Some(0), calls,
     }
+}
+
+/// Whether the code around a use could tell more: a global, a package or a missing file is an answer.
+priv fn needs_context(call: Call) -> bool {
+    call.relation != "import" && call.status != "resolved" && !(call.method is "global" | "package" | "missing_file")
 }
 
 /// A place `impact` has reached, and the step that led there from `from`.
