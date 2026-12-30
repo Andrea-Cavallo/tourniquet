@@ -134,14 +134,14 @@ priv const JAVASCRIPT_QUERY: str = r#"
 
 /// A parser and its compiled queries, reused for every file of one indexing run.
 pub struct Extractor {
-    priv parser: tree_sitter.Parser
+    priv parser: tree_sitter_typescript.Parser
     /// Loaded when the first file needs them.
     priv grammars: Vec<Grammar>
 }
 
-priv struct Grammar { dialect: Dialect, language: tree_sitter.Language, query: tree_sitter.Query, names_query: tree_sitter.Query }
+priv struct Grammar { dialect: Dialect, language: tree_sitter_typescript.Language, query: tree_sitter_typescript.Query, names_query: tree_sitter_typescript.Query }
 
-pub fn Extractor.new() -> Extractor { Extractor { parser: tree_sitter.parser_new(), grammars: [] } }
+pub fn Extractor.new() -> Extractor { Extractor { parser: tree_sitter_typescript.parser_new(), grammars: [] } }
 
 /// Which of the grammars is the one for `dialect`.
 priv fn Extractor.grammar(mut x: Extractor, dialect: Dialect) -> u64 needs { std.sys.Random } fails { BadGrammar } {
@@ -158,21 +158,21 @@ priv fn Extractor.grammar(mut x: Extractor, dialect: Dialect) -> u64 needs { std
     x.grammars.len() - 1
 }
 
-priv fn compile(language: tree_sitter.Language, query: str) -> tree_sitter.Query needs { std.sys.Random } fails { BadGrammar } {
+priv fn compile(language: tree_sitter_typescript.Language, query: str) -> tree_sitter_typescript.Query needs { std.sys.Random } fails { BadGrammar } {
     try {
-        tree_sitter.query_new(language, query)?
+        tree_sitter_typescript.query_new(language, query)?
     } catch {
-        tree_sitter.BadQuery { offset, .. } => fail BadGrammar { reason: "bad query at byte $offset" }
+        tree_sitter_typescript.BadQuery { offset, .. } => fail BadGrammar { reason: "bad query at byte $offset" }
         std.sys.IoError { .. } => fail BadGrammar { reason: "no random source for the query" }
     }
 }
 
-priv fn load_grammar(deflated: [u8], size: u64) -> tree_sitter.Language fails { BadGrammar } {
+priv fn load_grammar(deflated: [u8], size: u64) -> tree_sitter_typescript.Language fails { BadGrammar } {
     try {
         let table = std.compress.deflate.inflate_raw(deflated, size)?
-        tree_sitter.load_language(table.view_of())?
+        tree_sitter_typescript.load_language(table.view_of())?
     } catch {
-        tree_sitter.BadTable { msg } => fail BadGrammar { reason: msg }
+        tree_sitter_typescript.BadTable { msg } => fail BadGrammar { reason: msg }
         e => fail BadGrammar { reason: "$e" }
     }
 }
@@ -188,7 +188,7 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
     if dialect.is_typed() && is_other_format(source) { return facts }
     if dialect.is_typed() && without_type_stars(source) is .Some(readable) { return x.extract(path, readable.view_of())? }
     let grammar = x.grammar(dialect)?
-    if !tree_sitter.parser_set_scanner(mut x.parser, x.grammars[grammar].language) { fail BadGrammar { reason: "no external scanner for ${dialect.language()}" } }
+    if !tree_sitter_typescript.parser_set_scanner(mut x.parser, x.grammars[grammar].language) { fail BadGrammar { reason: "no external scanner for ${dialect.language()}" } }
     let signatures: Set<i64> = Set.new<i64>()
     let required: Set<i64> = Set.new<i64>()
     let stopped = x.scan(grammar, path, source, mut facts, mut required, mut signatures)
@@ -229,15 +229,15 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
 
 /// Adds one parse's findings to `facts`. Returns the byte where the parser gave up, if it did.
 priv fn Extractor.scan(mut x: Extractor, grammar: u64, path: str, source: [u8], mut facts: FileFacts, mut required: Set<i64>, mut signatures: Set<i64>) -> Option<u64> {
-    let tree = tree_sitter.parse_fresh(mut x.parser, x.grammars[grammar].language, source)
+    let tree = tree_sitter_typescript.parse_fresh(mut x.parser, x.grammars[grammar].language, source)
     let g = x.grammars[grammar]
     facts.names.scan(g.names_query, g.language, tree, source)
-    let cursor = tree_sitter.query_cursor_new()
-    tree_sitter.query_cursor_exec_root(mut cursor, tree)
+    let cursor = tree_sitter_typescript.query_cursor_new()
+    tree_sitter_typescript.query_cursor_exec_root(mut cursor, tree)
     let stopped: Option<u64> = .None
     let loads: Set<i64> = Set.new<i64>()
-    while tree_sitter.query_cursor_next_match(mut cursor, g.query, tree, g.language) is .Some(m) {
-        let found = Match.read(g.query, source, tree_sitter.query_cursor_captures(cursor, m))
+    while tree_sitter_typescript.query_cursor_next_match(mut cursor, g.query, tree, g.language) is .Some(m) {
+        let found = Match.read(g.query, source, tree_sitter_typescript.query_cursor_captures(cursor, m))
         match found.kind {
             // `"GET /users": () => {}` has no name to look for.
             "interface" | "type" | "enum" | "namespace" => facts.symbols.push(found.symbol(path, source))
@@ -300,10 +300,10 @@ priv struct Match {
     end_byte: i64 = 0
 }
 
-priv fn Match.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitter.QueryCapture]) -> Match {
+priv fn Match.read(query: tree_sitter_typescript.Query, source: [u8], captures: [tree_sitter_typescript.QueryCapture]) -> Match {
     let m = Match {}
     for c in captures {
-        let label = text_of(tree_sitter.query_capture_name(query, c.capture))
+        let label = text_of(tree_sitter_typescript.query_capture_name(query, c.capture))
         let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
         match label {
             "name" => { m.name = plain_name(text); m.name_end = c.node.end_byte.to_i64() }

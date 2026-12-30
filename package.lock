@@ -78,11 +78,11 @@ Lock {
       caps: [.Stdio]
     }
     LockedDep {
-      name: "tree_sitter"
+      name: "tree_sitter_typescript"
       url: "https://github.com/Andrea-Cavallo/blood.git"
       version: "0.1.0"
-      commit: "b0a5d8421baa2cb0d9ae7711a361def304b1e236"
-      hash: "blake3:552fc5ecb302fb56abdab18e4d897db293f07aaca98b8deb4b68661dd5dfdd64"
+      commit: "298e5cecff4d91e28030b6142162bc03217ab7b5"
+      hash: "blake3:162ef19e382676cfe2aa07bbe0b468878e50bdee428ac7b6a2aa860419493fef"
       path: "pkg/tree_sitter"
       caps: [.Random]
     }

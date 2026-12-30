@@ -233,10 +233,10 @@ pub struct NameMatch {
     values_end: i64 = -1
 }
 
-priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_sitter.QueryCapture]) -> NameMatch {
+priv fn NameMatch.read(query: tree_sitter_typescript.Query, source: [u8], captures: [tree_sitter_typescript.QueryCapture]) -> NameMatch {
     let m = NameMatch {}
     for c in captures {
-        let label = text_of(tree_sitter.query_capture_name(query, c.capture))
+        let label = text_of(tree_sitter_typescript.query_capture_name(query, c.capture))
         let start = c.node.start_byte.to_i64()
         let text = source[c.node.start_byte.to_u64()..c.node.end_byte.to_u64()]
         match label {
@@ -271,13 +271,13 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
 }
 
 /// Collects one parse's names into `names`. Call `finish` after the last one.
-pub fn Names.scan(mut names: Names, query: tree_sitter.Query, language: tree_sitter.Language, tree: tree_sitter.Tree, source: [u8]) {
-    let cursor = tree_sitter.query_cursor_new()
-    tree_sitter.query_cursor_exec_root(mut cursor, tree)
+pub fn Names.scan(mut names: Names, query: tree_sitter_typescript.Query, language: tree_sitter_typescript.Language, tree: tree_sitter_typescript.Tree, source: [u8]) {
+    let cursor = tree_sitter_typescript.query_cursor_new()
+    tree_sitter_typescript.query_cursor_exec_root(mut cursor, tree)
     // One identifier can match as a plain declaration and as an import: the import says more.
     let declared: Map<i64, u64> = Map.new<i64, u64>()
-    while tree_sitter.query_cursor_next_match(mut cursor, query, tree, language) is .Some(found) {
-        let m = NameMatch.read(query, source, tree_sitter.query_cursor_captures(cursor, found))
+    while tree_sitter_typescript.query_cursor_next_match(mut cursor, query, tree, language) is .Some(found) {
+        let m = NameMatch.read(query, source, tree_sitter_typescript.query_cursor_captures(cursor, found))
         match m.kind {
             "block" => names.open_scope(.Block, m)
             "function" => names.open_scope(.Function, m)

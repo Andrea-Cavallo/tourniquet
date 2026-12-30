@@ -329,6 +329,7 @@ pub fn read_file(root: str, path: str, mut extractor: Extractor) -> IndexedFile 
     IndexedFile { path: path.clone(), status, fingerprint: print, facts }
 }
 
+/// Only tells whether a file changed. It protects no data, so an unaudited BLAKE3 is enough.
 pub fn fingerprint(source: [u8]) -> str {
     let hex = std.bytes.Bytes.new()
     for b in std.hash.blake3(source) { hex.push_hex(b.to_u64(), 2, .Lower) }
