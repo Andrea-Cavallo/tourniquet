@@ -138,7 +138,7 @@ pub fn answer_reach(mut db: bsqlite.Database, meta: Metadata, root: str, target:
     if depth_fault(depth) is .Some(bad) { return .Err(bad) }
     let asked = match one_target(mut db, target)? { .Ok(asked) => asked, .Err(bad) => return .Err(bad) }
     let starts = if asked.ids.is_empty() { [] } else { starting_points(mut db, asked)? }
-    let answer = impact_in(mut db, meta, root, starts, Map.new<str, Vec<Call>>(), [asked.file.clone()], depth, page)?
+    let answer = impact_in(mut db, meta, root, starts, Map.new<str, Vec<Call>>(), depth, page)?
     answer.target = asked.id()
     .Ok(answer)
 }
@@ -169,9 +169,7 @@ pub fn answer_diff(mut db: bsqlite.Database, meta: Metadata, root: str, diff: Di
     for id in diff.previous.keys() {
         starts.push(Reached { past: true, id: id.clone(), name: "", file: id.clone(), fingerprint: "", depth: 0, certain: true, from: 0, step: "" })
     }
-    let files: Vec<str> = []
-    for s in work.starts { if !files.contains(s.path) { files.push(s.path.clone()) } }
-    let answer = impact_in(mut db, meta, root, starts, diff.previous, files, depth, page)?
+    let answer = impact_in(mut db, meta, root, starts, diff.previous, depth, page)?
     let indexed = fingerprints(mut db)?
     let report = work.report.clone()
     let now = work.now
@@ -341,7 +339,7 @@ priv fn call_page(mut db: bsqlite.Database, meta: Metadata, root: str, target: T
 priv struct Reached { past: bool = false, id: str, name: str, file: str, fingerprint: str, depth: u64, certain: bool, from: u64, step: str }
 
 /// `starts` are what changes, with all it contains. `previous` has uses that the index can't know.
-priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, starts: Vec<Reached>, previous: Map<str, Vec<Call>>, files: Vec<str>, depth: u64, page: Page) -> ImpactPage needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, starts: Vec<Reached>, previous: Map<str, Vec<Call>>, depth: u64, page: Page) -> ImpactPage needs { std.sys.Fs } fails { bsqlite.Error } {
     let answer = ImpactPage {
         revision: meta.revision, target: .None, diff: .None, total: 0, next_offset: .None, deeper: false, possible: 0,
         computed_calls: meta.computed_calls, incomplete_files: incomplete_files(mut db, meta)?, unsupported_files: meta.unsupported,
@@ -392,7 +390,7 @@ priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, starts: V
             id: r.id.clone(), depth: r.depth, certain: r.certain, path: path_to(reached.view_of(), order[at]), source: sources.state(r.file, r.fingerprint),
         })
     }
-    let tests = candidate_tests(mut db, files, reached.view_of(), order.view_of())?
+    let tests = candidate_tests(reached.view_of(), order.view_of())
     let shown = std.num.min(tests.len(), MAX_TESTS)
     answer.more_tests = tests.len() - shown
     answer.tests = tests.slice(0, shown)
@@ -457,21 +455,13 @@ priv fn count_possible(mut db: bsqlite.Database, reached: [Reached], ids: Set<st
     total
 }
 
-/// Test files that reach what changes, and those named after its files.
-priv fn candidate_tests(mut db: bsqlite.Database, files: Vec<str>, reached: [Reached], order: [u64]) -> Vec<TestCandidate> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Test files that reach what changes.
+priv fn candidate_tests(reached: [Reached], order: [u64]) -> Vec<TestCandidate> {
     let out: Vec<TestCandidate> = []
     let seen: Set<str> = Set.new<str>()
     for at in order {
         let r = reached[at]
         if is_test(r.file) && seen.insert(r.file.clone()) { out.push(TestCandidate { path: r.file.clone(), reason: "${r.step} ${reached[r.from].id}" }) }
-    }
-    let rows = db.query("SELECT path FROM files")?
-    for row in 0..rows.len() {
-        let path = text_cell(rows, row, 0)?
-        if !is_test(path) { continue }
-        for file in files {
-            if path != file && subject(path) == subject(file) && seen.insert(path.clone()) { out.push(TestCandidate { path: path.clone(), reason: "named after $file" }) }
-        }
     }
     out.sort_by() { (a: TestCandidate, b: TestCandidate) -> std.Ordering => a.path.cmp(b.path) }
     out
@@ -482,12 +472,4 @@ priv fn is_test(path: str) -> bool {
     for mark in [".test.", ".spec.", "-test.", "_test."] { if lower.contains(mark) { return true } }
     for folder in ["test/", "tests/", "__tests__/", "spec/"] { if lower.starts_with(folder) || lower.contains("/$folder") { return true } }
     false
-}
-
-/// `core` for `src/core.js`, `test/core.js` and `core.test.js`.
-priv fn subject(path: str) -> str {
-    let name = std.text.lower(std.path.file_name(path) ?? path)
-    for ext in JAVASCRIPT_EXTENSIONS { if name.ends_with(ext) { name = name[0..name.len() - ext.len()].clone(); break } }
-    for mark in [".test", ".spec", "-test", "_test"] { if name.ends_with(mark) { name = name[0..name.len() - mark.len()].clone() } }
-    name
 }

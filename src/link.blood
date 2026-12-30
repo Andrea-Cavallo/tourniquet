@@ -157,7 +157,9 @@ pub fn import_targets(root: str, file: IndexedFile, mut known: KnownFiles) -> Ma
     for i in file.facts.imports {
         let required = i.kind == "require"
         let key = import_key(i.source, required)
-        if out.lookup(key) is .None { out.insert(move key, resolve_import(root, file.path, string_value(i.source), required, mut known)) }
+        if out.contains(key) { continue }
+        // ponytail: escapes aren't decoded; nobody writes them in a path.
+        out.insert(move key, if i.source.contains("\\") { Resolution { status: "unresolved", target: "" } } else { resolve_import(root, file.path, i.source, required, mut known) })
     }
     out
 }

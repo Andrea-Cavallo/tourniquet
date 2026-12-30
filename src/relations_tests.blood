@@ -183,7 +183,7 @@ test "impact follows callers and importers, with the path to each and an end to 
         assert [r.depth for r in all.affected] == [1, 2, 3, 3]
         assert all.affected[2].path == "src/app.js:2 calls src/api.js#api:2 calls src/core.js#mid:2 calls src/core.js#core"
         assert ["${t.path}: ${t.reason}" for t in all.tests] == [
-            "src/core.test.js: named after src/core.js", "test/api.js: test/api.js:2 calls src/api.js#api",
+            "test/api.js: test/api.js:2 calls src/api.js#api",
         ]
         assert !all.deeper
         let near = find_impact(root, "src/core.js#core", 1, ALL)?

@@ -64,7 +64,7 @@ test "the CLI explains callers, callees and impact" {
             assert callees.contains("  a.js:2  call x.area  [unresolved: unknown_receiver]\n")
             assert run(root, ["impact", "area", "--depth", "2"])? == 0
             let impact = std.sys.Stdio.Capture.stdout_text()?
-            assert impact.contains("depth 1  a.js#use:2 calls a.js#area\ntest a.test.js: named after a.js\n1 of 1")
+            assert impact.contains("depth 1  a.js#use:2 calls a.js#area\n1 of 1")
             assert run(root, ["impact", "area", "--json"])? == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains("\"certain\":true")
             assert run(root, ["callers", "nope"])? == 1

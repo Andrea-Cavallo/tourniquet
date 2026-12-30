@@ -243,15 +243,14 @@ test "Git's own files are never indexed, even when an ignore file asks for them"
     }
 }
 
-test "imports resolve by their value, whatever escapes the source uses" {
+test "an import written with escapes is unresolved, and stays as written" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
-        put(root, "a.js", r"import './l\u0069b.js'; import './g\x6fne.js';")?
+        put(root, "a.js", r"import './lib.js'; import './l\u0069b.js'; import 'r\x65act';")?
         put(root, "lib.js", "")?
         let _ = index_repository(root)?
-        // An unresolved import stays as written, so it can be found in the source.
-        assert map_repository(root, ALL)?.files[0].imports == ["lib.js", r"./g\x6fne.js (unresolved)"]
+        assert map_repository(root, ALL)?.files[0].imports == ["lib.js", r"./l\u0069b.js (unresolved)", r"r\x65act (unresolved)"]
     }
 }

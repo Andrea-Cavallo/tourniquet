@@ -19,8 +19,8 @@ pub struct Symbol {
     pub end_byte: i64
 }
 
-/// One declared dependency. `source` is what the quotes hold, as written: its value is
-/// `string_value(source)`.
+/// One declared dependency. `source` is what the quotes hold, as written: an escape in it leaves the
+/// import unresolved.
 pub struct Import {
     pub kind: str
     pub source: str
@@ -62,7 +62,7 @@ pub struct BadGrammar {
 priv const MAX_SIGNATURE: u64 = 200
 priv const MAX_RECEIVER: u64 = 80
 /// Each resume parses the rest of the file again, so a hopeless file has to stop somewhere.
-priv const MAX_RESUMES: u64 = 50
+priv const MAX_RESUMES: u64 = 5
 
 /// `@function`, `@class`, `@method` and `@variable` mark whole definitions and name their kind.
 priv const JAVASCRIPT_QUERY: str = r#"

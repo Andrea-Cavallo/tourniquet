@@ -290,7 +290,7 @@ priv fn NameMatch.read(query: tree_sitter.Query, source: [u8], captures: [tree_s
             "module" => m.module = text_of(text)
             "key" => {
                 let quoted = text[0] == 34 || text[0] == 39
-                m.key = if quoted { string_value(unquoted(text)) } else { text_of(text) }
+                m.key = if quoted { unquoted(text) } else { text_of(text) }
                 m.key_start = start
                 m.key_end = c.node.end_byte.to_i64()
             }
