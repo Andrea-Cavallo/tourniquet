@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `path#name` also finds a method or an inner function by its plain name; if several match, they are listed.
 - Methods are found on objects whose class the code shows: `new A().go()`, variables and fields that only hold such objects, functions that return them, chains of methods that return `this`, and `const self = this`. A declared TypeScript type gives a possible target, reported as ambiguous.
 - `a["go"]()` is read as `a.go()`.
-- `bench/`: scripts that measure accuracy against TypeScript, speed and memory on any repository.
+- `bench/`: scripts that measure accuracy against TypeScript, speed and memory on any repository, and the tokens an agent spends with and without tourniquet.
 
 ### Changed
 

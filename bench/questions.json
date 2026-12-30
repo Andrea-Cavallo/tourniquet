@@ -1,0 +1,297 @@
+[
+ {
+  "repository": "got",
+  "stratum": "common",
+  "name": "now",
+  "file": "source/core/utils/dns-cache.ts",
+  "line": 76,
+  "words": 105,
+  "callers": [
+   "source/core/utils/dns-cache.ts##deleteExpiredCacheEntries",
+   "source/core/utils/dns-cache.ts##deleteExpiredFallbackState",
+   "source/core/utils/dns-cache.ts##getCachedFamily",
+   "source/core/utils/dns-cache.ts##query",
+   "source/core/utils/dns-cache.ts##resolveAndCache",
+   "source/core/utils/dns-cache.ts#deleteExpiredMapEntries",
+   "source/core/utils/dns-cache.ts#hasUnexpired",
+   "source/core/utils/dns-cache.ts#normalizeResolverRecord"
+  ]
+ },
+ {
+  "repository": "got",
+  "stratum": "common",
+  "name": "once",
+  "file": "source/core/timed-out.ts",
+  "line": 101,
+  "words": 597,
+  "callers": [
+   "source/core/timed-out.ts#onSocket",
+   "source/core/timed-out.ts#timeSecureConnect",
+   "source/core/timed-out.ts#timedOut"
+  ]
+ },
+ {
+  "repository": "got",
+  "stratum": "rare",
+  "name": "removeAsciiTabOrNewline",
+  "file": "source/core/options.ts",
+  "line": 1104,
+  "words": 5,
+  "callers": [
+   "source/core/options.ts#assertRelativeUrlIfNeeded",
+   "source/core/options.ts#prefixUrl",
+   "source/core/options.ts#url"
+  ]
+ },
+ {
+  "repository": "got",
+  "stratum": "rare",
+  "name": "cloneHeaders",
+  "file": "source/core/options.ts",
+  "line": 1609,
+  "words": 10,
+  "callers": [
+   "source/core/options.ts#cloneInternals",
+   "source/core/options.ts#cloneRawOptions",
+   "source/core/options.ts#createNativeRequestOptions",
+   "source/core/options.ts#headers",
+   "source/core/options.ts#snapshotCrossOriginState"
+  ]
+ },
+ {
+  "repository": "fastify",
+  "stratum": "common",
+  "name": "next",
+  "file": "lib/hooks.js",
+  "line": 294,
+  "words": 142,
+  "callers": [
+   "lib/hooks.js#handleReject",
+   "lib/hooks.js#handleResolve",
+   "lib/hooks.js#onSendHookRunner"
+  ]
+ },
+ {
+  "repository": "fastify",
+  "stratum": "rare",
+  "name": "buildSchemaController",
+  "file": "lib/schema-controller.js",
+  "line": 15,
+  "words": 6,
+  "callers": [
+   "fastify.js#fastify",
+   "fastify.js#setSchemaController",
+   "lib/plugin-override.js#override"
+  ]
+ },
+ {
+  "repository": "fastify",
+  "stratum": "rare",
+  "name": "assertNotStarted",
+  "file": "lib/decorate.js",
+  "line": 145,
+  "words": 4,
+  "callers": [
+   "lib/decorate.js#decorateFastify",
+   "lib/decorate.js#decorateReply",
+   "lib/decorate.js#decorateRequest"
+  ]
+ },
+ {
+  "repository": "fastify",
+  "stratum": "rare",
+  "name": "wrapValidationError",
+  "file": "lib/validation.js",
+  "line": 526,
+  "words": 9,
+  "callers": [
+   "lib/validation.js#validate",
+   "lib/validation.js#validateAsyncBody",
+   "lib/validation.js#validateAsyncHeaders",
+   "lib/validation.js#validateAsyncParams",
+   "lib/validation.js#validateAsyncQuery"
+  ]
+ },
+ {
+  "repository": "vue",
+  "stratum": "common",
+  "name": "triggerEvent",
+  "file": "packages/runtime-core/src/components/Suspense.ts",
+  "line": 178,
+  "words": 170,
+  "callers": [
+   "packages/runtime-core/src/components/Suspense.ts#fallback",
+   "packages/runtime-core/src/components/Suspense.ts#mountSuspense",
+   "packages/runtime-core/src/components/Suspense.ts#patchSuspense",
+   "packages/runtime-core/src/components/Suspense.ts#resolve"
+  ]
+ },
+ {
+  "repository": "vue",
+  "stratum": "common",
+  "name": "trigger",
+  "file": "packages/reactivity/src/dep.ts",
+  "line": 167,
+  "words": 238,
+  "callers": [
+   "packages/reactivity/src/dep.ts#run",
+   "packages/reactivity/src/ref.ts#triggerRef",
+   "packages/reactivity/src/ref.ts#value"
+  ]
+ },
+ {
+  "repository": "vue",
+  "stratum": "rare",
+  "name": "finishEnter",
+  "file": "packages/runtime-dom/src/components/Transition.ts",
+  "line": 184,
+  "words": 4,
+  "callers": [
+   "packages/runtime-dom/src/components/Transition.ts#onAppearCancelled",
+   "packages/runtime-dom/src/components/Transition.ts#onEnterCancelled",
+   "packages/runtime-dom/src/components/Transition.ts#resolve"
+  ]
+ },
+ {
+  "repository": "vue",
+  "stratum": "rare",
+  "name": "finalizeForParseResult",
+  "file": "packages/compiler-core/src/transforms/vFor.ts",
+  "line": 322,
+  "words": 5,
+  "callers": [
+   "packages/compiler-core/src/transforms/vFor.ts#processFor",
+   "packages/compiler-core/src/transforms/vSlot.ts#buildSlots",
+   "packages/compiler-core/src/transforms/vSlot.ts#trackVForSlotScopes"
+  ]
+ },
+ {
+  "repository": "eslint",
+  "stratum": "common",
+  "name": "bind",
+  "file": "tests/performance/jshint.js",
+  "line": 11235,
+  "words": 193,
+  "callers": [
+   "tests/performance/jshint.js#bindAll",
+   "tests/performance/jshint.js#foldr",
+   "tests/performance/jshint.js#inject"
+  ],
+  "aliases": {
+   "tests/performance/jshint.js#reduce": "tests/performance/jshint.js#inject",
+   "tests/performance/jshint.js#foldl": "tests/performance/jshint.js#inject",
+   "tests/performance/jshint.js#reduceRight": "tests/performance/jshint.js#foldr"
+  }
+ },
+ {
+  "repository": "eslint",
+  "stratum": "common",
+  "name": "advance",
+  "file": "lib/rules/utils/char-source.js",
+  "line": 41,
+  "words": 281,
+  "callers": [
+   "lib/rules/utils/char-source.js#parseStringLiteral",
+   "lib/rules/utils/char-source.js#parseTemplateToken",
+   "lib/rules/utils/char-source.js#readEscapeSequenceOrLineContinuation",
+   "lib/rules/utils/char-source.js#readHexSequence",
+   "lib/rules/utils/char-source.js#readOctalSequence"
+  ]
+ },
+ {
+  "repository": "eslint",
+  "stratum": "rare",
+  "name": "splitCommandResultToLines",
+  "file": "Makefile.js",
+  "line": 458,
+  "words": 5,
+  "callers": [
+   "Makefile.js#getCommitDeletingFile",
+   "Makefile.js#getFirstCommitOfFile",
+   "Makefile.js#getFirstVersionOfDeletion",
+   "Makefile.js#getFirstVersionOfFile"
+  ]
+ },
+ {
+  "repository": "eslint",
+  "stratum": "rare",
+  "name": "normalizeFilename",
+  "file": "lib/linter/linter.js",
+  "line": 343,
+  "words": 4,
+  "callers": [
+   "lib/linter/linter.js#_verifyWithFlatConfigArrayAndProcessor",
+   "lib/linter/linter.js#_verifyWithFlatConfigArrayAndWithoutProcessors",
+   "lib/linter/linter.js#normalizeVerifyOptions"
+  ]
+ },
+ {
+  "repository": "typeorm",
+  "stratum": "common",
+  "name": "escape",
+  "file": "packages/typeorm/src/driver/spanner/SpannerDriver.ts",
+  "line": 346,
+  "words": 385,
+  "callers": [
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#addColumn",
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#buildCreateColumnSql",
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#createDatabase",
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#createForeignKeySql",
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#createIndexSql",
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#createTableSql",
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#dropColumn",
+   "packages/typeorm/src/driver/spanner/SpannerQueryRunner.ts#dropDatabase"
+  ]
+ },
+ {
+  "repository": "typeorm",
+  "stratum": "common",
+  "name": "escapePath",
+  "file": "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts",
+  "line": 2473,
+  "words": 631,
+  "callers": [
+   "packages/typeorm/src/driver/better-sqlite3/BetterSqlite3QueryRunner.ts#loadTableRecords",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#clearTable",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#createIndexSql",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#createTableSql",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#dropIndexSql",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#dropTableSql",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#hasColumn",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#loadTableRecords",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#recreateTable",
+   "packages/typeorm/src/driver/sqlite-abstract/AbstractSqliteQueryRunner.ts#renameTable"
+  ]
+ },
+ {
+  "repository": "typeorm",
+  "stratum": "rare",
+  "name": "dropUniqueConstraintSql",
+  "file": "packages/typeorm/src/driver/oracle/OracleQueryRunner.ts",
+  "line": 3317,
+  "words": 13,
+  "callers": [
+   "packages/typeorm/src/driver/oracle/OracleQueryRunner.ts#createUniqueConstraint",
+   "packages/typeorm/src/driver/oracle/OracleQueryRunner.ts#dropColumn",
+   "packages/typeorm/src/driver/oracle/OracleQueryRunner.ts#dropUniqueConstraint"
+  ]
+ },
+ {
+  "repository": "typeorm",
+  "stratum": "rare",
+  "name": "createForeignKeySql",
+  "file": "packages/typeorm/src/driver/sap/SapQueryRunner.ts",
+  "line": 3718,
+  "words": 38,
+  "callers": [
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#addColumn",
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#changeColumn",
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#createForeignKey",
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#dropColumn",
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#dropForeignKey",
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#dropPrimaryKey",
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#renameTable",
+   "packages/typeorm/src/driver/sap/SapQueryRunner.ts#updatePrimaryKeys"
+  ]
+ }
+]

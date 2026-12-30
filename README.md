@@ -118,6 +118,26 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 
 ## Benchmarks
 
+### Tokens
+
+The same agent answered "which functions call X?" 20 times with text search only, and 20 times with tourniquet added. The questions were drawn at random from five public repositories.
+
+| Mean per question | Text search | With tourniquet | Difference |
+| --- | --- | --- | --- |
+| Tokens read while exploring | 5,078 | 2,621 | **-48%** (p = 0.004) |
+| Cost at API prices, warm cache | $0.042 | $0.033 | -21% (p < 0.001) |
+| Cost if every session starts with a cold cache | $0.059 | $0.053 | -9% (not proven, p = 0.16) |
+| Total input tokens, cache included | 28,251 | 29,095 | +3% (no real difference, p = 0.78) |
+| Tool calls | 2.8 | 2.6 | -5% (no real difference, p = 0.74) |
+| Correct answers | 20 of 20 | 20 of 20 | |
+
+- **Tokens read while exploring** are what the answers of the tools add to the conversation. They leave out tourniquet's own instructions and tool definitions, about 1,300 tokens in every request; the total includes them.
+- **The total doesn't fall** because of those, and because in 19 of 20 sessions the agent also ran a text search to confirm the answer.
+- **The cost depends on the cache.** The sessions ran back to back, so many found the start of the conversation already cached. The cold figure is recomputed from the same sessions.
+- **What it doesn't show:** one kind of question, one model (Claude Sonnet 5.6 in Claude Code 2.1.356) and one session per question. Writing code was not measured.
+
+### Accuracy and speed
+
 Six public repositories, none of them used to develop tourniquet. [`bench/`](bench/) has the scripts, the exact commits and the method, so you can run it yourself. One fix came from these runs: typeorm showed that `export type * from` wasn't read, and went from 47% to 58%.
 
 | | pino | got | fastify | vue | eslint | typeorm |
@@ -143,7 +163,7 @@ Six public repositories, none of them used to develop tourniquet. [`bench/`](ben
 
 Still to measure:
 
-- [ ] Tokens, tool calls and correctness of an agent with and without tourniquet, on this version.
+- [ ] Tokens on other tasks, such as changing code, and with other agents.
 - [ ] `watch` on Linux and macOS, and three different MCP hosts.
 
 ## Roadmap

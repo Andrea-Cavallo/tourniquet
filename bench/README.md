@@ -1,6 +1,6 @@
 # Benchmarks
 
-Two scripts, for any JavaScript or TypeScript repository. They run nothing from it and need none of its dependencies.
+Scripts for any JavaScript or TypeScript repository. They run nothing from it and need none of its dependencies.
 
 ```sh
 blood build
@@ -23,6 +23,37 @@ python3 -B bench/speed.py ./tourniquet <repository>
 ## Speed
 
 `speed.py` works on a temporary copy. Indexing: median of 5 runs. Queries: p50 / p95 for 20 random functions (fixed seed), `impact` at depth 3; CLI 2 runs each, MCP 5 runs each in one session. "After an edit" is the first question asked right after a file is written, 20 edits per tool. At the end the answers must equal those of a new index.
+
+## Tokens
+
+`tokens.py` starts Claude Code sessions and **uses your account**: the 40 below would cost about 1.50 USD at API prices. `<clones>` holds got, fastify, vue, eslint and typeorm at the commits below.
+
+```sh
+python3 -B bench/tokens.py run ./tourniquet bench/questions.json <clones> <results>
+python3 -B bench/tokens.py report bench/questions.json <results>
+```
+
+- **Questions:** `questions.mjs 20270115 4` drew four functions from each repository, with 3 to 12 callers according to TypeScript. Half have a name that appears over 100 times, the others at most 40; fastify has only one of the first kind, so 9 and 11 in all. pino was left out before drawing, with 5 suitable functions.
+- **Sessions:** one with Read, Grep and Glob (A), one with the same tools plus tourniquet, already indexed (B). Same prompt, which doesn't mention tourniquet, no user settings, alternating order.
+- **Tokens read while exploring:** size of the last request minus the first. It leaves out what tourniquet adds to the first request, about 1,300 tokens. **Input tokens:** sum over all requests, cache included. **p:** two-sided paired permutation test.
+- Questions, measures and rules were fixed before the first session. All 40 finished; none was repeated or dropped.
+- **One correction:** in question 12 the same function is assigned to `_.reduceRight` and `_.foldr`, and another one to `_.reduce`, `_.foldl` and `_.inject`. A used different names from TypeScript and was right, so `aliases`, added by hand to `questions.json`, accepts them all, for both.
+
+| | A | B | | p |
+| --- | --- | --- | --- | --- |
+| Tokens read while exploring | 5,078 | 2,621 | -48% | 0.004 |
+| – common names (9) | 6,506 | 3,646 | -44% | 0.130 |
+| – rare names (11) | 3,911 | 1,782 | -54% | 0.013 |
+| Input tokens | 28,251 | 29,095 | +3% | 0.775 |
+| Output tokens | 995 | 876 | -12% | 0.053 |
+| Tool calls | 2.75 | 2.60 | -5% | 0.744 |
+| Seconds | 9.8 | 10.0 | +2% | 0.713 |
+| Cost, USD, as run | 0.042 | 0.033 | -21% | < 0.001 |
+| Cost, USD, cold start | 0.059 | 0.053 | -9% | 0.161 |
+
+**Cold start** charges what the first request read from the cache as if it had been written (4 instead of 0.10 USD per million tokens). The sessions ran 8 at a time, one after the other, so the real figure is the best case and this one the worst.
+
+An earlier run on another build, with 20 questions on npm's source, gave -42% (p = 0.003), +8% input tokens and -19% cost (p = 0.052).
 
 ## Repositories
 
