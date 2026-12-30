@@ -6,7 +6,7 @@ priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
 }
 
 test "MCP answers match the engine, with only protocol on stdout" {
-    provide { std.tasks.PoolTasks, std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()
@@ -40,7 +40,7 @@ test "MCP answers match the engine, with only protocol on stdout" {
 }
 
 test "MCP answers follow the files without another call to index" {
-    provide { std.tasks.PoolTasks, std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path().clone()

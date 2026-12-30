@@ -37,7 +37,16 @@ priv struct Live {
 }
 
 /// Serves MCP on stdio until the client closes stdin. Only protocol messages go to stdout.
-pub fn serve(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, mcp.Error, mcp.stdio.Error } {
+pub fn serve(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, mcp.Error, mcp.stdio.Error } {
+    scope {
+        // Without it, only the first answer after an edit is slower.
+        let reader = fork { (try read_ahead(root)).is_ok() }
+        defer std.tasks.Task.cancel(move reader)
+        answer_calls(root)?
+    }
+}
+
+priv fn answer_calls(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, mcp.Error, mcp.stdio.Error } {
     let session = mcp.Session.new(mcp.Session.Config.new("tourniquet", VERSION.clone()), tool_catalog()?)?
     let runner = mcp.stdio.Runner.new()
     let live = Live { root: root.clone(), indexer: Indexer.new(root), loaded: false }
