@@ -1,1 +1,12 @@
 * text=auto eol=lf
+
+*.png binary
+*.webp binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.exe binary
+*.dll binary
+
+src/grammars/*.blood linguist-generated

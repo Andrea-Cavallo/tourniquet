@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      BLOOD_CPU: generic
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+      - name: Check
+        run: blood check
+      - name: Lint
+        run: blood lint
+      - name: Test
+        run: blood test
+      - name: Build
+        run: blood build
