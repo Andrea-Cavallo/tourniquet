@@ -64,6 +64,8 @@ pub struct FileFacts {
     pub loaders: Vec<Loader> = []
     pub names: Names
     pub syntax_errors: bool
+    /// Only for Go, instead of `names` and `calls`.
+    pub go: GoFacts = GoFacts {}
 }
 
 pub fn FileFacts.none() -> FileFacts {
@@ -139,7 +141,7 @@ pub struct Extractor {
     priv grammars: Vec<Grammar>
 }
 
-priv struct Grammar { dialect: Dialect, language: tree_sitter_typescript.Language, query: tree_sitter_typescript.Query, names_query: tree_sitter_typescript.Query }
+priv struct Grammar { dialect: Dialect, language: tree_sitter_typescript.Language, query: tree_sitter_typescript.Query, names_query: tree_sitter_typescript.Query, kinds: Vec<GoKind> = [] }
 
 pub fn Extractor.new() -> Extractor { Extractor { parser: tree_sitter_typescript.parser_new(), grammars: [] } }
 
@@ -150,6 +152,14 @@ priv fn Extractor.grammar(mut x: Extractor, dialect: Dialect) -> u64 needs { std
         .JavaScript => load_grammar(JAVASCRIPT_DEFLATED, JAVASCRIPT_LEN)?
         .TypeScript => load_grammar(TYPESCRIPT_DEFLATED, TYPESCRIPT_LEN)?
         .Tsx => load_grammar(TSX_DEFLATED, TSX_LEN)?
+        .Go => load_grammar(GO_DEFLATED, GO_LEN)?
+    }
+    if dialect == .Go {
+        let kinds = go_kinds(language)
+        let query = compile(language, GO_QUERY)?
+        let unused = compile(language, "")?
+        x.grammars.push(Grammar { dialect, language, query, names_query: unused, kinds })
+        return x.grammars.len() - 1
     }
     let (main, names) = queries(dialect)
     let query = compile(language, main)?
@@ -203,6 +213,7 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
         for i in before..facts.symbols.len() { facts.symbols[i].recovered = true }
         resumes = resumes + 1
     }
+    if dialect == .Go { name_go_symbols(mut facts.symbols); return facts }
     facts.names.strict = facts.names.strict || dialect.is_typed() || path.ends_with(".mjs")
     facts.names.finish()
     drop_overloads(mut facts, signatures)
@@ -229,8 +240,13 @@ pub fn Extractor.extract(mut x: Extractor, path: str, source: [u8]) -> FileFacts
 
 /// Adds one parse's findings to `facts`. Returns the byte where the parser gave up, if it did.
 priv fn Extractor.scan(mut x: Extractor, grammar: u64, path: str, source: [u8], mut facts: FileFacts, mut required: Set<i64>, mut signatures: Set<i64>) -> Option<u64> {
-    let tree = tree_sitter_typescript.parse_fresh(mut x.parser, x.grammars[grammar].language, source)
+    let readable: Option<Vec<u8>> = if x.grammars[grammar].dialect == .Go { without_new_values(source) } else { .None }
+    let tree = match readable {
+        .Some(text) => tree_sitter_typescript.parse_fresh(mut x.parser, x.grammars[grammar].language, text.view_of())
+        .None => tree_sitter_typescript.parse_fresh(mut x.parser, x.grammars[grammar].language, source)
+    }
     let g = x.grammars[grammar]
+    if g.dialect == .Go { return read_go(mut facts, g.kinds, g.query, g.language, tree, path, source) }
     facts.names.scan(g.names_query, g.language, tree, source)
     let cursor = tree_sitter_typescript.query_cursor_new()
     tree_sitter_typescript.query_cursor_exec_root(mut cursor, tree)

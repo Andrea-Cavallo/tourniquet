@@ -1,0 +1,125 @@
+namespace tourniquet
+
+/// The Go modules of a repository, and which folders have Go files.
+pub struct GoModules {
+    /// Longest folder first, so that the first one around a file is its own.
+    priv modules: Vec<GoModule> = []
+    priv folders: Set<str> = Set.new<str>()
+    /// Folders of the modules that each `go.work` joins.
+    priv works: Vec<Vec<str>> = []
+}
+
+/// `local` has the modules that `replace` takes from a folder, by name.
+priv struct GoModule { folder: str, name: str, local: Vec<(str, str)> }
+
+pub fn GoModules.new(root: str, files: [IndexedFile], configs: Vec<str>) -> GoModules needs { std.sys.Fs } {
+    let out = GoModules {}
+    for f in files { if is_go(f.path) { let _ = out.folders.insert(go_folder(f.path)) } }
+    for path in configs {
+        let name = std.path.file_name_in(.Posix, path) ?? ""
+        if !(name is "go.mod" | "go.work") { continue }
+        let text: Option<str> = try std.sys.Fs.read_text(std.path.join(root, path))
+        let folder = go_folder(path)
+        let module = GoModule { folder: folder.clone(), name: "", local: [] }
+        let joined: Vec<str> = []
+        for words in go_directives(text ?? "") {
+            if words[0] == "module" && words.len() > 1 { module.name = words[1].clone() }
+            if words[0] == "use" && words.len() > 1 { if inside_root(folder, words[1]) is .Some(at) { joined.push(at) } }
+            // replace name [version] => folder
+            if words[0] == "replace" && words.len() is 4 | 5 && words[words.len() - 2] == "=>" && words[words.len() - 1].starts_with(".") {
+                if inside_root(folder, words[words.len() - 1]) is .Some(at) { module.local.push((words[1].clone(), at)) }
+            }
+        }
+        if name == "go.mod" { out.modules.push(move module) } else { out.works.push(move joined) }
+    }
+    out.modules.sort_by() { (a: GoModule, b: GoModule) -> std.Ordering => if (a.folder == ".") != (b.folder == ".") { if a.folder == "." { .Greater } else { .Less } } else if a.folder.len() != b.folder.len() { b.folder.len().cmp(a.folder.len()) } else { a.folder.cmp(b.folder) } }
+    out
+}
+
+/// The folder of a file, `.` for the root.
+pub fn go_folder(path: str) -> str { let folder = std.path.parent(path) ?? ""; if folder.is_empty() { "." } else { folder } }
+
+priv fn go_path(folder: str, rest: str) -> str { if rest.is_empty() { folder.clone() } else if folder == "." { rest.clone() } else { "$folder/$rest" } }
+
+/// Each line as words, without comments and quotes. Those of `use ( ... )` start with `use` too.
+priv fn go_directives(text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let block = ""
+    for raw in text.lines() {
+        let end = raw.find("//") ?? raw.len()
+        let words = [w.replace("\"", "").replace("`", "") for w in std.text.split_whitespace(raw[0..end])]
+        if words.is_empty() { continue }
+        if words[0] == ")" { block = ""; continue }
+        if words.len() == 2 && words[1] == "(" { block = words[0].clone(); continue }
+        if block.is_empty() { out.push(words) } else {
+            let line: Vec<str> = [block.clone()]
+            for w in words { line.push(w.clone()) }
+            out.push(move line)
+        }
+    }
+    out
+}
+
+/// `path` seen from `folder`, or nothing when it leaves the repository.
+priv fn inside_root(folder: str, path: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for part in "$folder/${path.replace("\\", "/")}".split("/") {
+        if part is "" | "." { continue }
+        if part == ".." { if parts.is_empty() { return .None }; parts.truncate(parts.len() - 1) } else { parts.push(part.clone()) }
+    }
+    .Some(if parts.is_empty() { "." } else { std.text.join(parts, "/") })
+}
+
+priv fn GoModules.of(g: GoModules, folder: str) -> Option<u64> {
+    for at in 0..g.modules.len() {
+        let home = g.modules[at].folder
+        if home == "." || folder == home || folder.starts_with("$home/") { return .Some(at) }
+    }
+    .None
+}
+
+/// The folder of the package that a Go file imports as `source`. Everything that isn't in the repository,
+/// the standard library included, is external.
+pub fn GoModules.resolve(g: GoModules, importer: str, source: str) -> Resolution {
+    let folder = go_folder(importer)
+    let .Some(own) = g.of(folder) else { return Resolution.external() }
+    let module = g.modules[own]
+    if go_below(module.name, source) is .Some(rest) {
+        let at = go_path(module.folder, rest)
+        // A module inside this one is not part of it.
+        if g.of(at) == .Some(own) { return if g.folders.contains(at) { Resolution { status: "resolved", target: at } } else { Resolution.none() } }
+    }
+    let vendored = go_path(module.folder, "vendor/$source")
+    if g.folders.contains(vendored) { return Resolution { status: "resolved", target: vendored } }
+    let candidates = module.local.clone()
+    for joined in g.works {
+        if !joined.contains(module.folder) { continue }
+        for other in g.modules { if joined.contains(other.folder) { candidates.push((other.name.clone(), other.folder.clone())) } }
+    }
+    let best: Option<(str, str)> = .None
+    for (name, home) in candidates { if go_below(name, source) is .Some(_) && (match best { .Some((known, _)) => name.len() > known.len(), .None => true }) { best = .Some((name.clone(), home.clone())) } }
+    if best is .Some((name, home)) {
+        let at = go_path(home, go_below(name, source) ?? "")
+        // Nor is one inside the folder that takes its place: without a `replace` of its own, Go downloads it.
+        if g.folders.contains(at) && g.of(at) == g.of(home) { return Resolution { status: "resolved", target: at } }
+    }
+    Resolution.external()
+}
+
+/// What follows the name of a module in an import of one of its packages.
+priv fn go_below(name: str, source: str) -> Option<str> {
+    if name.is_empty() { return .None }
+    if source == name { return .Some("") }
+    if source.starts_with("$name/") { .Some(source[name.len() + 1..source.len()].clone()) } else { .None }
+}
+
+/// What a file most likely calls the package of one of its imports.
+pub fn go_import_name(facts: FileFacts, at: u64) -> str {
+    let alias = facts.go.aliases[at].clone()
+    if !alias.is_empty() { return alias }
+    let parts = facts.imports[at].source.split("/")
+    let last = parts[parts.len() - 1]
+    // `example.com/shop/v2` is still `shop`.
+    if parts.len() > 1 && last.len() > 1 && last.starts_with("v") && std.text.is_ascii_digit(last.byte(1)) { last = parts[parts.len() - 2] }
+    last.split(".")[0].clone()
+}

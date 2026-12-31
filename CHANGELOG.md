@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Go (`.go`): definitions, imports through `go.mod`, `go.work`, `replace` and `vendor`, calls found through declared types, embedding and generics, and implementations behind an interface as candidates.
+- `bench/accuracy_go.py` compares every call in a Go repository with `go/types`.
+
+### Changed
+
+- Existing indexes are rebuilt by `index`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

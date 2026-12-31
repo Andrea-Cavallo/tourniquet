@@ -1,0 +1,316 @@
+namespace tourniquet
+
+test "Go definitions are found with their receivers" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "a.go", r#"package shop
+
+import (
+	"fmt"
+	str "strings"
+	_ "embed"
+)
+
+type Store[K comparable] struct {
+	items map[K]int
+}
+
+type Reader interface {
+	Read(id string) (int, error)
+	fmt.Stringer
+}
+
+type (
+	ID    string
+	Alias = ID
+)
+
+const Max = 3
+
+const (
+	Red ID = "r"
+	Green
+)
+
+var a, b = 1, 2
+var _ Reader = nil
+
+func init() {}
+func init() {}
+func New[K comparable]() *Store[K] { return &Store[K]{} }
+func (s *Store[K]) Get(k K) int { return s.items[k] }
+func (ID) Name() string { return str.ToUpper("x") }
+func asm(x int) int
+"#)?
+        assert kinds(root, "a.go")? == "struct Store, interface Reader, method Reader.Read, type ID, type Alias, constant Max, constant Red, constant Green, variable a, variable b, function init, function init, function New, method Store.Get, method ID.Name, function asm"
+        let extractor = Extractor.new()
+        let file = read_file(root, "a.go", mut extractor)?
+        assert file.facts.go.package == "shop"
+        assert ["${i.kind} ${i.source} ${i.line}" for i in file.facts.imports] == ["import fmt 4", "import strings 5", "blank embed 6"]
+        assert [s.signature.clone() for s in file.facts.symbols if s.name is "Get" | "Store" | "asm"] == ["type Store[K comparable] struct", "func (s *Store[K]) Get(k K) int", "func asm(x int) int"]
+        assert [s.id.clone() for s in file.facts.symbols if s.name == "init"] == ["a.go#init", "a.go#init~2"]
+        put(root, "bad.go", "package shop\n\nfunc ok() {}\n\nfunc broken( {\n\nfunc after() {}\n")?
+        let bad = read_file(root, "bad.go", mut extractor)?
+        assert bad.status == "syntax_errors"
+        assert bad.facts.symbols.any({ s => s.name == "ok" && !s.recovered })
+        assert bad.facts.symbols.any({ s => s.name == "after" && s.recovered })
+    }
+}
+
+test "Go calls resolve by scope, package and type" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "go.mod", "module example.com/shop\n\ngo 1.22\n")?
+        put(root, "store/store.go", r#"package store
+
+type base struct{}
+
+func (base) Close() error { return nil }
+
+type Store struct {
+	base
+	next *Store
+	log  Logger
+	hook func()
+}
+
+type Logger interface{ Print(s string) }
+
+type File struct{}
+
+func (f *File) Print(s string) {}
+
+type Loud struct{}
+
+func (Loud) Print(n int) {}
+
+func Open(name string) (*Store, error) { return &Store{}, nil }
+func (s *Store) Next() *Store          { return s.next }
+func (s *Store) Save()                 { s.log.Print("x"); s.hook(); helper() }
+"#)?
+        put(root, "store/more.go", "package store\n\nfunc helper() {}\n")?
+        put(root, "main.go", r#"package main
+
+import (
+	"fmt"
+	db "example.com/shop/store"
+)
+
+func main() {
+	s, err := db.Open("a")
+	if err != nil {
+		fmt.Println(err.Error())
+	}
+	s.Next().Next().Save()
+	s.Close()
+	for _, one := range []*db.Store{s} {
+		one.Save()
+	}
+	run := s.Save
+	run()
+	helper()
+	func() { local(3) }()
+}
+
+func local(helper int) { _ = len("x"); _ = int64(helper); table[0]() }
+
+var table []func()
+"#)?
+        put(root, "tool.go", "package main\n\nfunc helper() {}\n")?
+        let report = index_repository(root)?
+        assert report.syntax_errors == []
+        assert outgoing(root, "main.go#main")? == [
+            "db.Open:9 call resolved import store/store.go#Open", "fmt.Println:11 call unresolved package ", "err.Error:11 call unresolved package ",
+            "s.Next:13 call resolved member store/store.go#Store.Next", "(expression).Next:13 call resolved member store/store.go#Store.Next", "(expression).Save:13 call resolved member store/store.go#Store.Save",
+            "s.Close:14 call resolved member store/store.go#base.Close", "db.Store:15 reference resolved import store/store.go#Store",
+            "one.Save:16 call resolved member store/store.go#Store.Save", "s.Save:18 reference resolved member store/store.go#Store.Save",
+            "run:19 call unresolved local_value ", "helper:20 call resolved scope tool.go#helper", "local:21 call resolved scope main.go#local",
+        ]
+        assert outgoing(root, "store/store.go#Store.Save")? == [
+            "Store:26 reference resolved scope store/store.go#Store",
+            "s.log.Print:26 call ambiguous interface store/store.go#File.Print+store/store.go#Logger.Print", "s.hook:26 call unresolved field ", "helper:26 call resolved scope store/more.go#helper",
+        ]
+        assert incoming(root, "store/store.go#File.Print")? == ["store/store.go#Store.Save:26 call ambiguous"]
+    }
+}
+
+test "Go generics, embedding, build tags and new values" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "go.mod", "module m\n")?
+        put(root, "a.go", r#"package m
+
+import (
+	"iter"; "sync"; "sync/atomic"
+)
+
+type List[T any] struct{ items []T }
+
+func NewList[T any](n int) *List[T] { return &List[T]{} }
+func Wrap[T any](v T) *List[T]      { return NewList[T](1) }
+func (l *List[E]) First() E         { return l.items[0] }
+
+type User struct{}
+
+func (User) Greet() {}
+
+type Outer struct {
+	sync.Mutex
+	*Inner
+}
+type Inner struct{ User }
+
+func use(v any, m map[string]User) {
+	NewList[User](2).First().Greet()
+	Wrap(User{}).First().Greet()
+	p := new(User(User{}))
+	p.Greet()
+	var o Outer
+	o.Lock()
+	o.Greet()
+	switch x := v.(type) {
+	case User:
+		x.Greet()
+	case *Outer, nil:
+		x.Greet()
+	}
+	if u, ok := m["a"]; ok {
+		u.Greet()
+	}
+	system()
+	User.Greet(User{})
+	for u := range all() {
+		u.Greet()
+	}
+	var box atomic.Pointer[User]
+	box.Load().Greet()
+	new(o.Inner.User).Greet()
+	new(o.Inner).Lock()
+	_, _, _, _ = new(m["a"]), new(List[User]), new(1), new(box.Load().x.y)
+}
+
+func all() iter.Seq[*User] { return nil }
+"#)?
+        put(root, "sys_linux.go", "package m\n\nfunc system() { local() }\nfunc local() {}\n")?
+        put(root, "sys_windows.go", "package m\n\nfunc system() { local() }\nfunc local() {}\n")?
+        put(root, "face_a.go", "//go:build a\n\npackage m\n\ntype Face interface{ Look() }\n\nfunc look(f Face) { f.Look() }\n")?
+        put(root, "face_b.go", "//go:build !a\n\npackage m\n\ntype Face interface{ Look() }\n")?
+        let report = index_repository(root)?
+        assert report.syntax_errors == []
+        let greet = "resolved member a.go#User.Greet"
+        for line in ["(expression).Greet:24 call $greet", "(expression).Greet:25 call $greet", "p.Greet:27 call $greet", "o.Lock:29 call unresolved package ",
+            // The embedded mutex is less deep, and could have had a method of that name.
+            "o.Greet:30 call ambiguous reassigned a.go#User.Greet", "x.Greet:33 call $greet", "x.Greet:35 call unresolved package ", "u.Greet:38 call $greet",
+            "system:40 call ambiguous several_definitions sys_linux.go#system+sys_windows.go#system", "User.Greet:41 call $greet", "u.Greet:43 call $greet", "(expression).Greet:46 call $greet", "(expression).Greet:47 call $greet", "NewList:24 call resolved scope a.go#NewList"] {
+            assert outgoing(root, "a.go#use")?.contains(line)
+        }
+        assert outgoing(root, "face_a.go#look")?.contains("f.Look:7 call ambiguous interface face_a.go#Face.Look")
+        assert outgoing(root, "sys_linux.go#system")? == ["local:3 call resolved scope sys_linux.go#local"]
+    }
+}
+
+test "Go imports follow go.mod, go.work, replace and vendor" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "go.mod", "module \"example.com/app\" // the app\n\nrequire (\n\texample.com/lib v1.0.0\n)\n\nreplace example.com/lib => ./lib\n")?
+        put(root, "go.work", "go 1.22\n\nuse (\n\t.\n\t./tools\n)\n")?
+        put(root, "root.go", "package app\n\nfunc Root() {}\n")?
+        put(root, "lib/go.mod", "module example.com/lib\n")?
+        put(root, "lib/sub/a.go", "package sub\n\nfunc Lib() {}\n")?
+        put(root, "lib/own/go.mod", "module example.com/lib/own\n")?
+        put(root, "lib/own/a.go", "package own\n\nfunc Own() {}\n")?
+        put(root, "cmd/own.go", "package main\n\nimport \"example.com/lib/own\"\n\nfunc published() { own.Own() }\n")?
+        put(root, "tools/go.mod", "module example.com/tools\n")?
+        put(root, "tools/a.go", "package tools\n\nfunc Tool() {}\n")?
+        put(root, "alone/go.mod", "module example.com/alone\n")?
+        put(root, "alone/a.go", "package alone\n\nimport \"example.com/tools\"\n\nfunc Far() { tools.Tool() }\n")?
+        put(root, "vendor/example.com/dep/a.go", "package dep\n\nfunc Dep() {}\n")?
+        put(root, "cmd/main.go", r#"package main
+
+import (
+	app "example.com/app"
+	"example.com/app/lib"
+	"example.com/app/missing"
+	"example.com/dep"
+	"example.com/lib/sub"
+	"example.com/tools"
+	"fmt"
+)
+
+func main() { app.Root(); sub.Lib(); tools.Tool(); dep.Dep(); fmt.Print(); missing.Go(); lib.No() }
+"#)?
+        let _ = index_repository(root)?
+        assert outgoing(root, "cmd/main.go#main")? == [
+            "app.Root:13 call resolved import root.go#Root", "sub.Lib:13 call resolved import lib/sub/a.go#Lib", "tools.Tool:13 call resolved import tools/a.go#Tool",
+            "dep.Dep:13 call resolved import vendor/example.com/dep/a.go#Dep", "fmt.Print:13 call unresolved package ", "missing.Go:13 call unresolved package ", "lib.No:13 call unresolved package ",
+        ]
+        // Not in `go.work`: it gets a published version.
+        assert outgoing(root, "alone/a.go#Far")? == ["tools.Tool:5 call unresolved package "]
+        // A module of its own inside a replaced one, without a `replace`.
+        assert outgoing(root, "cmd/own.go#published")? == ["own.Own:5 call unresolved package "]
+        assert incoming(root, "tools/a.go")? == ["cmd/main.go:9 import resolved"]
+        assert map_repository(root, ALL)?.files.any({ f => f.path == "cmd/main.go" && f.imports.contains("tools") && f.imports.contains("fmt (external)") })
+    }
+}
+
+test "a changed Go repository gives the same index as a new one" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        put(root, "go.mod", "module m\n")?
+        put(root, "s/s.go", "package s\n\ntype S struct{}\n\nfunc (S) Go() {}\nfunc New() S { return S{} }\n")?
+        put(root, "s/i.go", "package s\n\ntype Goer interface{ Go() }\n")?
+        put(root, "main.go", "package main\n\nimport \"m/s\"\n\nfunc main() { s.New().Go(); run(s.New()) }\nfunc run(g s.Goer) { g.Go() }\n")?
+        put(root, "a.js", "function New() {}\nx.Go()\n")?
+        let indexer = Indexer.new(root)
+        assert update_like_new(root, mut indexer)?.updated == 4
+        assert incoming(root, "s/s.go#S.Go")? == ["main.go#main:5 call resolved", "main.go#run:6 call ambiguous"]
+        // `x.Go()` in JavaScript can't be this one.
+        assert find_callers(root, "s/s.go#S.Go", true, ALL)?.possible == .Some(0)
+        // The interface asks for more now: `S` doesn't fit, and only an unchanged file calls it.
+        put(root, "s/i.go", "package s\n\ntype Goer interface{ Go(); Stop() }\n")?
+        assert update_like_new(root, mut indexer)?.updated == 2
+        assert incoming(root, "s/s.go#S.Go")? == ["main.go#main:5 call resolved"]
+        put(root, "s/s.go", "package s\n\ntype S struct{}\n\nfunc (S) Go() {}\nfunc New() *int { return nil }\n")?
+        assert update_like_new(root, mut indexer)?.updated == 2
+        assert incoming(root, "s/s.go#S.Go")? == []
+        put(root, "go.mod", "module other\n")?
+        let _ = update_like_new(root, mut indexer)?
+        assert incoming(root, "s/s.go#New")? == []
+        std.sys.Fs.remove(std.path.join(root, "s/i.go"))?
+        let _ = update_like_new(root, mut indexer)?
+    }
+}
+
+test "a diff in Go reaches callers in other files and packages" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-diff")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path().clone()
+        let user = "package main\n\nimport (\n\t\"m/lib\"\n\t_ \"m/side\"\n)\n\nfunc main() { lib.Edited(); lib.Gone() }\nfunc other() { lib.Kept() }\n"
+        commit(root, [
+            ("go.mod", "module m\n"), ("main.go", user),
+            ("lib/lib.go", "package lib\n\nfunc Edited() int {\n\treturn 1\n}\n\nfunc Gone() {}\nfunc Kept() {}\n"),
+            ("side/side.go", "package side\n\nfunc init() {\n\tprintln(1)\n}\n"),
+            ("lib/lib_test.go", "package lib\n\nfunc TestEdited() { Edited() }\n"),
+        ])?
+        put(root, "lib/lib.go", "package lib\n\nimport \"fmt\"\n\nfunc Edited() int {\n\tfmt.Println()\n\treturn 1\n}\n\nfunc Kept() {}\n")?
+        let _ = index_repository(root)?
+        let page = find_diff_impact(root, 3, ALL)?
+        assert changed(page) == ["modified lib/lib.go#Edited", "removed lib/lib.go#Gone"]
+        assert paths(page) == ["lib/lib_test.go#TestEdited:3 calls lib/lib.go#Edited", "main.go#main:8 calls lib/lib.go#Edited"]
+        assert [t.path.clone() for t in page.tests] == ["lib/lib_test.go"]
+        // Importing it as `_` is asking for what `init` does.
+        assert paths(find_impact(root, "side/side.go", 3, ALL)?) == ["main.go:5 imports side/side.go"]
+        assert find_impact(root, "lib/lib.go#Kept", 3, ALL)?.total == 1
+    }
+}

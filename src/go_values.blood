@@ -1,0 +1,334 @@
+namespace tourniquet
+
+/// Interface methods with more implementations than this don't list them.
+pub const MAX_BEHIND: u64 = 20
+
+/// What the expression at `node` is, and which definitions it names.
+pub fn GoWorld.value(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoValue {
+    if node == GO_NONE || memo.depth > MAX_GO_STEPS { return GoValue.none("unknown_receiver") }
+    let key = go_key(file, node)
+    let kept = files[file].facts.go.node(node).kind is .Call | .Selector
+    if kept { if memo.values.lookup(key) is .Some(known) { return known } }
+    memo.depth = memo.depth + 1
+    let out = w.read_value(files, modules, file, node, mut memo)
+    memo.depth = memo.depth - 1
+    // What was cut short this deep may be known from elsewhere.
+    if kept && memo.depth < MAX_GO_STEPS / 2 { memo.values.insert(key, out.clone()) }
+    out
+}
+
+pub fn GoWorld.read_value(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoValue {
+    let g = files[file].facts.go
+    let n = g.node(node)
+    match n.kind {
+        .Name | .TypeName | .Module => if n.bound == GO_OUTER { w.outer_value(files, modules, file, g.text(node), mut memo) }
+            else if n.bound == GO_NONE { GoValue.none("local_value") }
+            else { GoValue.of(w.local_value(files, modules, file, g.locals[n.bound.to_u64()], mut memo)) }
+        .Paren | .Element => w.value(files, modules, file, n.first, mut memo)
+        .Selector => w.selected(files, modules, file, node, mut memo)
+        .Call | .Conversion => GoValue.of(w.call_result(files, modules, file, node, mut memo))
+        .Qualified => {
+            // `new(v.field)` reads like `new(pkg.Type)`.
+            let of = g.node(n.first).bound
+            if (of != GO_OUTER && of != GO_NONE) || w.outer(files, modules, file, g.text(n.first)) is .Some(_) { return w.selected(files, modules, file, node, mut memo) }
+            // `pkg.F[int](x)` reads like a conversion to a type.
+            let folder = w.package_called(files, modules, file, g.text(n.first)) ?? ""
+            if w.offered(files, file, folder, g.text(g.last(node))) is .Some(group) { w.group_value(files, modules, file, group, "import", mut memo) } else { GoValue.of(go_wrap(.Type, [w.type_at(files, modules, file, node, mut memo)])) }
+        }
+        .Index | .Instance | .Generic => {
+            let of = w.value(files, modules, file, n.first, mut memo)
+            let given = g.kid(node, .TypeArguments)
+            let kids: Vec<u32> = [n.first]
+            for k in g.kids(if given == GO_NONE { node } else { given }) { if k != n.first { kids.push(k) } }
+            if of.kind.form is .Type | .Func {
+                let args = [w.type_at_value(files, modules, file, kids[i], mut memo) for i in 1..kids.len()]
+                if of.kind.form == .Func { if of.kind.node != 0 { of.kind = of.kind.with(go_key(of.kind.file, of.kind.node), args); of.kind.node = 0 } }
+                else { let base = of.kind.arg(0); base.args = args; of.kind = go_wrap(.Type, [base]) }
+                return of
+            }
+            let (kind, _, _) = w.underlying(files, modules, w.pointed(files, modules, of.kind, mut memo), mut memo)
+            GoValue.of(match kind.form { .List => kind.arg(0), .Map => kind.arg(1), .Basic => go_basic("uint8"), .External => kind, _ => go_unknown() })
+        }
+        .Slice => { let of = w.value(files, modules, file, n.first, mut memo); GoValue.of(of.kind.clone()) }
+        .Assertion => GoValue.of(w.type_at(files, modules, file, g.last(node), mut memo))
+        .Composite => GoValue.of(w.type_at(files, modules, file, n.first, mut memo))
+        .FunctionLiteral => GoValue.of(w.signature(files, modules, file, node, mut memo))
+        .Constant | .Text => GoValue.of(go_basic("untyped"))
+        .Nil => GoValue.of(go_basic("nil"))
+        .Unary => {
+            let of = w.value(files, modules, file, n.first, mut memo).kind.clone()
+            let kind = match g.text(node) {
+                "&" => go_wrap(.Pointer, [of])
+                "*" => if of.form == .Type { go_wrap(.Type, [go_wrap(.Pointer, [of.arg(0)])]) } else { let (kind, _, _) = w.underlying(files, modules, of, mut memo); if kind.form == .External { kind } else if kind.form == .Pointer { kind.arg(0) } else { go_unknown() } }
+                "<" => { let (kind, _, _) = w.underlying(files, modules, of, mut memo); if kind.form is .Channel { kind.arg(0) } else if kind.form == .External { kind } else { go_unknown() } }
+                _ => of.clone()
+            }
+            GoValue.of(kind.clone())
+        }
+        .Binary => {
+            let here = node
+            let terms: Vec<u32> = []
+            while g.node(here).kind == .Binary && g.node(here).first != GO_NONE { terms.push(g.last(here)); here = g.node(here).first }
+            let kind = w.value(files, modules, file, here, mut memo).kind
+            // A literal takes the type of what it is added to.
+            while kind.form == .Basic && kind.name == "untyped" && !terms.is_empty() { kind = w.value(files, modules, file, terms.pop() ?? GO_NONE, mut memo).kind }
+            GoValue.of(kind)
+        }
+        _ => if n.kind.is_type() { GoValue.of(go_wrap(.Type, [w.type_at(files, modules, file, node, mut memo)])) } else { GoValue.none("unknown_receiver") }
+    }
+}
+
+/// A type written where an expression can stand, as in `f[int]`.
+pub fn GoWorld.type_at_value(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoType {
+    let kind = w.value(files, modules, file, node, mut memo).kind
+    if kind.form == .Type { kind.arg(0) } else { w.type_at(files, modules, file, node, mut memo) }
+}
+
+/// What a pointer points to; anything else as it is.
+pub fn GoWorld.pointed(w: GoWorld, files: [IndexedFile], modules: [Module], t: GoType, mut memo: GoMemo) -> GoType {
+    if t.form == .Pointer { return t.arg(0) }
+    if t.form != .Named { return t.clone() }
+    let (kind, _, _) = w.underlying(files, modules, t, mut memo)
+    if kind.form == .Pointer { kind.arg(0) } else { t.clone() }
+}
+
+pub fn GoWorld.local_value(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, source: GoSource, mut memo: GoMemo) -> GoType {
+    match source.how {
+        .Typed => w.type_at(files, modules, file, source.node, mut memo)
+        .Many => go_wrap(.List, [w.type_at(files, modules, file, source.node, mut memo)])
+        .Value => {
+            let kind = w.value(files, modules, file, source.node, mut memo).kind
+            if kind.form == .Tuple { kind.arg(source.index.to_u64()) }
+            else if source.index == 0 || kind.form == .External { kind }
+            // The second of `v, ok := m[k]`.
+            else { go_basic("bool") }
+        }
+        .RangeKey | .RangeValue => {
+            let of = w.value(files, modules, file, source.node, mut memo).kind
+            let (kind, _, _) = w.underlying(files, modules, w.pointed(files, modules, of, mut memo), mut memo)
+            let key = source.how == .RangeKey
+            match kind.form {
+                .List => if key { go_basic("int") } else { kind.arg(0) }
+                .Map => kind.arg(if key { 0 } else { 1 })
+                .Channel => kind.arg(0)
+                .Func => kind.arg(0).arg(0).arg(0).arg(if key { 0 } else { 1 })
+                .Basic => go_basic("int")
+                // What `iter.Seq` gives is known without reading the library.
+                .External => if kind.name is "iter.Seq" | "iter.Seq2" { kind.arg(if key { 0 } else { 1 }) } else { kind }
+                _ => go_unknown()
+            }
+        }
+        .Type | .TypeParam | .ReceiverParam => go_wrap(.Type, [w.local_type(files, modules, file, source, mut memo)])
+        .Unknown => go_unknown()
+    }
+}
+
+priv const GO_BUILTINS: [str; 18] = ["append", "cap", "clear", "close", "complex", "copy", "delete", "imag", "len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover"]
+
+/// What a name that no function around it declares stands for.
+pub fn GoWorld.outer_value(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, name: str, mut memo: GoMemo) -> GoValue {
+    if w.outer(files, modules, file, name) is .Some(group) { return w.group_value(files, modules, file, group, "scope", mut memo) }
+    if w.package_called(files, modules, file, name) is .Some(folder) { if !is_go_builtin(name) && go_predeclared(name).form == .Unknown { return GoValue { kind: GoType { form: .Package, name: folder }, method: "package" } } }
+    let known = go_predeclared(name)
+    if known.form != .Unknown { return GoValue { kind: go_wrap(.Type, [known]), method: "builtin" } }
+    GoValue.none(if is_go_builtin(name) { "builtin" } else { "global" })
+}
+
+priv fn is_go_builtin(name: str) -> bool { for b in GO_BUILTINS { if b == name { return true } }; false }
+
+pub fn go_id(files: [IndexedFile], place: (u64, u32)) -> str {
+    let symbol = files[place.0].facts.go.decls[place.1.to_u64()].symbol
+    if symbol == GO_NONE { "" } else { files[place.0].facts.symbols[symbol.to_u64()].id.clone() }
+}
+
+/// What a declaration outside functions stands for in `file`.
+pub fn GoWorld.group_value(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, group: u64, method: str, mut memo: GoMemo) -> GoValue {
+    let seen = w.seen_from(files, file, group)
+    let ids = [go_id(files, place) for place in seen]
+    let kinds: Vec<GoType> = []
+    for (f, at) in seen {
+        let d = files[f].facts.go.decls[at.to_u64()]
+        let kind = if d.kind == .Function { w.signature(files, modules, f, d.node, mut memo) }
+            else if d.kind is .TypeSpec | .Alias { go_wrap(.Type, [w.named(files, modules, file, group, mut memo)]) }
+            else { w.local_value(files, modules, f, d.source, mut memo) }
+        if !kinds.contains(kind) { kinds.push(move kind) }
+    }
+    GoValue { kind: if kinds.len() == 1 { kinds[0].clone() } else { go_unknown() }, unsure: ids.len() > 1, ids, method: method.clone() }
+}
+
+pub fn GoWorld.selected(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoValue {
+    let g = files[file].facts.go
+    let name = g.text(g.last(node))
+    let of = w.value(files, modules, file, g.node(node).first, mut memo)
+    if of.kind.form == .Package {
+        if of.kind.name.is_empty() { return GoValue { kind: go_external("${g.text(g.node(node).first)}.$name"), method: "package" } }
+        let .Some(group) = w.offered(files, file, of.kind.name, name) else { return GoValue.none("unknown_export") }
+        return w.group_value(files, modules, file, group, "import", mut memo)
+    }
+    if of.kind.form == .Type {
+        // `T.Method` is a function that takes the receiver first.
+        let out = w.member(files, modules, file, of.kind.arg(0), name, mut memo)
+        if out.kind.form == .Func {
+            let params: Vec<GoType> = [of.kind.arg(0)]
+            for p in out.kind.arg(0).args { params.push(p.clone()) }
+            out.kind.args[0].args = params
+        }
+        return out
+    }
+    w.member(files, modules, file, of.kind, name, mut memo)
+}
+
+pub fn GoWorld.call_result(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoType {
+    let g = files[file].facts.go
+    let function = g.node(node).first
+    let list = g.kid(node, .Arguments)
+    let args: Vec<u32> = if g.node(node).kind == .Conversion { [g.last(node)] } else if list == GO_NONE { [] } else { g.kids(list) }
+    let called = w.value(files, modules, file, function, mut memo)
+    if called.method == "builtin" && called.kind.form == .Unknown {
+        return match g.text(function) {
+            "new" => if args.is_empty() { go_unknown() } else { { let of = w.value(files, modules, file, args[0], mut memo).kind; go_wrap(.Pointer, [if of.form == .Type { of.arg(0) } else { of.clone() }]) } }
+            "make" => if args.is_empty() { go_unknown() } else { w.type_at_value(files, modules, file, args[0], mut memo) }
+            "append" | "min" | "max" => if args.is_empty() { go_unknown() } else { w.value(files, modules, file, args[0], mut memo).kind }
+            "recover" => go_external("any")
+            _ => go_basic("int")
+        }
+    }
+    if called.kind.form == .Type { return called.kind.arg(0) }
+    let (kind, _, _) = w.underlying(files, modules, called.kind, mut memo)
+    if kind.form == .External { return go_external("") }
+    if kind.form != .Func { return go_unknown() }
+    let results = kind.arg(1)
+    if kind.node != 0 {
+        let owner = go_key(kind.file, kind.node)
+        let found: Vec<GoType> = []
+        let given = g.kid(node, .TypeArguments)
+        if given != GO_NONE { found = [w.type_at(files, modules, file, k, mut memo) for k in g.kids(given)] }
+        let wanted = kind.arg(0)
+        for at in 0..args.len() {
+            let last = wanted.args.len() > 0 && at + 1 >= wanted.args.len() && kind.at == 1
+            let to = if last { wanted.arg(wanted.args.len() - 1).arg(0) } else { wanted.arg(at) }
+            go_infer(to, w.value(files, modules, file, args[at], mut memo).kind, owner, mut found)
+        }
+        results = results.with(owner, found)
+    }
+    if results.args.len() == 1 { results.arg(0) } else { results }
+}
+
+/// A type to look into, and the interface that it stands for, if any.
+priv struct GoPart { kind: GoType, face: Option<u64> }
+
+/// What `name` is in a value of type `of`, embedded fields included: the least deep one counts.
+pub fn GoWorld.member(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, of: GoType, name: str, mut memo: GoMemo) -> GoValue {
+    let level: Vec<GoPart> = [GoPart { kind: w.pointed(files, modules, of, mut memo), face: .None }]
+    let seen: Vec<GoType> = []
+    let outside = false
+    let unknown = false
+    while !level.is_empty() {
+        let found: Vec<GoValue> = []
+        let below: Vec<GoPart> = []
+        let hidden = outside || unknown
+        for part in level {
+            let t = if part.kind.form == .Pointer { part.kind.arg(0) } else { part.kind.clone() }
+            if seen.contains(t) { continue }
+            seen.push(t.clone())
+            match t.form {
+                .External => {
+                    if t.name == "atomic.Pointer" && name is "Load" | "Swap" { return GoValue { kind: go_wrap(.Func, [go_wrap(.Tuple, []), go_wrap(.Tuple, [go_wrap(.Pointer, [t.arg(0)])])]), method: "package" } }
+                    outside = true
+                }
+                .Unknown => unknown = true
+                .Param => below.push(GoPart { kind: w.constraint(files, modules, t, mut memo), face: part.face })
+                .Named | .Struct | .Interface => {
+                    let (inner, owner, args) = w.underlying(files, modules, t, mut memo)
+                    let face = part.face ?? t.at
+                    let methods = if t.form == .Named { go_seen(files, file, w.methods.lookup("${t.at}\n$name") ?? []) } else { [] }
+                    if !methods.is_empty() {
+                        let kinds: Vec<GoType> = []
+                        for (f, d) in methods {
+                            let kind = w.signature(files, modules, f, files[f].facts.go.decls[d.to_u64()].node, mut memo).with(owner, args)
+                            if !kinds.contains(kind) { kinds.push(move kind) }
+                        }
+                        let ids = [go_id(files, place) for place in methods]
+                        let one = GoValue { kind: if kinds.len() == 1 { kinds[0].clone() } else { go_unknown() }, unsure: ids.len() > 1, ids, method: "member" }
+                        // Defined once per build tag, its form isn't known, but the method still says it's an interface.
+                        if inner.form == .Interface || methods.any({ m => files[m.0].facts.go.decls[m.1.to_u64()].kind == .MethodElem }) { w.stand_behind(face, name, mut one) }
+                        found.push(move one)
+                        continue
+                    }
+                    if inner.form == .External { outside = true }
+                    if inner.form == .Unknown { unknown = true }
+                    if inner.form == .Struct { w.look_in_struct(files, modules, inner, owner, args, name, mut found, mut below, mut memo) }
+                    if inner.form == .Interface { w.look_in_interface(files, modules, inner, owner, args, name, .Some(face), mut found, mut below, mut memo) }
+                }
+                _ => ()
+            }
+        }
+        if !found.is_empty() {
+            let out = found[0].clone()
+            for at in 1..found.len() { out.unsure = true; out.kind = go_unknown(); for id in found[at].ids { if !out.ids.contains(id) { out.ids.push(id.clone()) } } }
+            // A type from outside, less deep, could have the same name.
+            if hidden { out.unsure = true }
+            return out
+        }
+        level = move below
+    }
+    if outside { GoValue { kind: go_external(""), method: "package" } } else { GoValue.none(if unknown { "unknown_receiver" } else { "unknown_member" }) }
+}
+
+/// What a type parameter can be.
+pub fn GoWorld.constraint(w: GoWorld, files: [IndexedFile], modules: [Module], t: GoType, mut memo: GoMemo) -> GoType {
+    let g = files[t.file].facts.go
+    let list = g.kid(t.node, .TypeParams)
+    if list == GO_NONE { return go_unknown() }
+    let at: u64 = 0
+    for param in g.kids(list) {
+        for name in g.kids(param) {
+            if g.node(name).kind != .Name { continue }
+            if at == t.at { return w.type_at(files, modules, t.file, g.last(param), mut memo) }
+            at = at + 1
+        }
+    }
+    go_unknown()
+}
+
+/// A call through an interface can run any of its implementations.
+pub fn GoWorld.stand_behind(w: GoWorld, face: u64, name: str, mut out: GoValue) {
+    let all = w.behind.lookup("$face\n$name") ?? []
+    out.unsure = true
+    out.method = if all.len() > MAX_BEHIND { "many_implementations" } else { "interface" }
+    if all.len() <= MAX_BEHIND { for id in all { if !out.ids.contains(id) { out.ids.push(id.clone()) } } }
+}
+
+pub fn GoWorld.look_in_struct(w: GoWorld, files: [IndexedFile], modules: [Module], inner: GoType, owner: u64, args: Vec<GoType>, name: str, mut found: Vec<GoValue>, mut below: Vec<GoPart>, mut memo: GoMemo) {
+    let g = files[inner.file].facts.go
+    let list = g.kid(inner.node, .Fields)
+    if list == GO_NONE { return }
+    for field in g.kids(list) {
+        if g.node(field).kind != .FieldDecl { continue }
+        let names = [k for k in g.kids(field) if g.node(k).kind == .Field]
+        let hit = names.any({ k => g.text(k) == name })
+        if !names.is_empty() && !hit { continue }
+        let kinds = [k for k in g.kids(field) if g.node(k).kind.is_type()]
+        if kinds.is_empty() { continue }
+        let kind = w.type_at(files, modules, inner.file, kinds[0], mut memo).with(owner, args)
+        if hit || go_type_name(g, kinds[0]) == name { found.push(GoValue { kind: move kind, method: "field" }) } else { below.push(GoPart { kind: move kind, face: .None }) }
+    }
+}
+
+/// What an embedded field is called.
+priv fn go_type_name(g: GoFacts, node: u32) -> str {
+    let at = go_base(g, node)
+    if g.node(at).kind == .Generic { at = g.node(at).first }
+    if g.node(at).kind == .Qualified { at = g.last(at) }
+    g.text(at)
+}
+
+pub fn GoWorld.look_in_interface(w: GoWorld, files: [IndexedFile], modules: [Module], inner: GoType, owner: u64, args: Vec<GoType>, name: str, face: Option<u64>, mut found: Vec<GoValue>, mut below: Vec<GoPart>, mut memo: GoMemo) {
+    let g = files[inner.file].facts.go
+    for element in g.kids(inner.node) {
+        if g.node(element).kind == .MethodElem {
+            // Of an interface without a name.
+            if g.text(g.node(element).first) == name { found.push(GoValue { kind: w.signature(files, modules, inner.file, element, mut memo).with(owner, args), method: "interface", unsure: true }) }
+        } else { below.push(GoPart { kind: w.type_at(files, modules, inner.file, element, mut memo).with(owner, args), face }) }
+    }
+}

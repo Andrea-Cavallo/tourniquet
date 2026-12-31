@@ -1,0 +1,383 @@
+namespace tourniquet
+
+/// What kind of thing a Go type is.
+@derive(Copy, Eq)
+pub enum GoForm {
+    /// Not followed.
+    Unknown,
+    /// Of a package that isn't in the repository, or `error`.
+    External,
+    /// `name` is `untyped` for literals.
+    Basic,
+    /// `at` is a number in `GoWorld.groups`, `args` the type arguments.
+    Named,
+    Pointer, List, Map, Channel,
+    /// `args` has two `Tuple`s: parameters and results. `at` is 1 when the last parameter is `...`.
+    Func,
+    /// `file` and `node` say where it is written.
+    Struct, Interface,
+    Tuple,
+    /// Parameter `at` of the type or function declared at `node` of `file`.
+    Param,
+    /// Not a value but the type in `args`.
+    Type,
+    /// The package at folder `name`, or an external one when it is empty.
+    Package,
+}
+
+@derive(Eq)
+pub struct GoType { pub form: GoForm, pub at: u64 = 0, pub file: u64 = 0, pub node: u32 = 0, pub name: str = "", pub args: Vec<GoType> = [] }
+
+pub fn go_unknown() -> GoType { GoType { form: .Unknown } }
+
+pub fn go_external(name: str) -> GoType { GoType { form: .External, name: name.clone() } }
+
+pub fn go_basic(name: str) -> GoType { GoType { form: .Basic, name: name.clone() } }
+
+pub fn go_wrap(form: GoForm, move args: Vec<GoType>) -> GoType { GoType { form, args: move args } }
+
+pub fn GoType.arg(t: GoType, at: u64) -> GoType { if at < t.args.len() { t.args[at].clone() } else { go_unknown() } }
+
+/// Whether some part of it isn't known.
+pub fn GoType.is_partial(t: GoType) -> bool { t.form is .Unknown | .Param || t.args.any({ a => a.is_partial() }) }
+
+/// All declarations of one name in one package. Several when each is for another system.
+pub struct GoGroup { pub package: u64, pub name: str, pub decls: Vec<(u64, u32)> }
+
+/// The files of one folder that say the same `package`.
+pub struct GoPackage { pub folder: str, pub name: str, pub names: Map<str, u64> }
+
+/// Everything declared in the Go files of a repository.
+pub struct GoWorld {
+    pub groups: Vec<GoGroup> = []
+    pub packages: Vec<GoPackage> = []
+    /// By folder.
+    pub folders: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    /// The package of each file, by file number.
+    pub homes: Map<u64, u64> = Map.new<u64, u64>()
+    /// Types declared inside functions, by `go_key` of the node that declares them.
+    pub inner: Map<u64, u64> = Map.new<u64, u64>()
+    /// By `group\nname`: files and declaration numbers.
+    pub methods: Map<str, Vec<(u64, u32)>> = Map.new<str, Vec<(u64, u32)>>()
+    /// By `group\nname` of an interface's method: the methods that can stand behind it.
+    pub behind: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    /// Names of every function and method.
+    pub callables: Set<str> = Set.new<str>()
+}
+
+pub fn go_key(file: u64, node: u32) -> u64 { file * 4294967296 + node.to_u64() }
+
+pub fn is_go_test(path: str) -> bool { path.ends_with("_test.go") }
+
+/// What a name or an expression stands for.
+pub struct GoValue {
+    pub kind: GoType
+    /// Identifiers of the definitions it names.
+    pub ids: Vec<str> = []
+    /// As in `Relation.method`.
+    pub method: str = ""
+    /// One of `ids`, or something else.
+    pub unsure: bool = false
+}
+
+pub fn GoValue.none(method: str) -> GoValue { GoValue { kind: go_unknown(), method: method.clone() } }
+
+pub fn GoValue.of(move kind: GoType) -> GoValue { GoValue { kind: move kind, method: "local_value" } }
+
+/// What was worked out while answering for one file.
+pub struct GoMemo { pub values: Map<u64, GoValue> = Map.new<u64, GoValue>(), pub depth: u64 = 0 }
+
+/// How far one value is followed through others.
+priv const MAX_GO_STEPS: u64 = 60
+
+/// Puts `args` in place of the parameters of `owner`. Those without an argument become unknown.
+pub fn GoType.with(t: GoType, owner: u64, args: Vec<GoType>) -> GoType {
+    if t.form == .Param { return if go_key(t.file, t.node) != owner { t.clone() } else if t.at < args.len() { args[t.at].clone() } else { go_unknown() } }
+    if t.args.is_empty() { return t.clone() }
+    GoType { args: [a.with(owner, args) for a in t.args], ..t.clone() }
+}
+
+/// Finds what the parameters of `owner` are when a value of type `actual` is passed as `wanted`.
+pub fn go_infer(wanted: GoType, actual: GoType, owner: u64, mut found: Vec<GoType>) {
+    if wanted.form == .Param && go_key(wanted.file, wanted.node) == owner {
+        while found.len() <= wanted.at { found.push(go_unknown()) }
+        if found[wanted.at].form == .Unknown && !(actual.form == .Basic && actual.name is "untyped" | "nil") { found[wanted.at] = actual.clone() }
+        return
+    }
+    if wanted.form != actual.form || (wanted.form == .Named && wanted.at != actual.at) || wanted.args.len() != actual.args.len() { return }
+    for at in 0..wanted.args.len() { go_infer(wanted.args[at], actual.args[at], owner, mut found) }
+}
+
+pub fn GoWorld.new(files: [IndexedFile], modules: [Module]) -> GoWorld {
+    let w = GoWorld {}
+    let places = Map.new<str, u64>()
+    for file in 0..files.len {
+        if !is_go(files[file].path) || files[file].facts.go.nodes.is_empty() { continue }
+        let g = files[file].facts.go
+        let folder = go_folder(files[file].path)
+        let key = "$folder\n${g.package}"
+        let package = places.lookup(key) ?? w.packages.len()
+        if package == w.packages.len() {
+            w.packages.push(GoPackage { folder: folder.clone(), name: g.package.clone(), names: Map.new<str, u64>() })
+            let list = w.folders.lookup(folder) ?? []
+            list.push(package)
+            w.folders.insert(folder, move list)
+            places.insert(key, package)
+        }
+        w.homes.insert(file, package)
+        for at in 0..g.decls.len() {
+            let d = g.decls[at]
+            let name = g.texts[d.text.to_u64()].clone()
+            if d.kind is .Function | .Method | .MethodElem { let _ = w.callables.insert(name.clone()) }
+            if d.kind is .Method | .MethodElem || name is "_" | "init" { continue }
+            let group = w.packages[package].names.lookup(name) ?? w.groups.len()
+            if group == w.groups.len() { w.groups.push(GoGroup { package, name: name.clone(), decls: [] }); w.packages[package].names.insert(name, group) }
+            w.groups[group].decls.push((file, at.to_u32()))
+        }
+        for source in g.locals {
+            if source.how != .Type { continue }
+            w.inner.insert(go_key(file, source.node), w.groups.len())
+            w.groups.push(GoGroup { package, name: g.text(g.node(source.node).first), decls: [] })
+        }
+    }
+    w.add_methods(files, modules)
+    w.add_behind(files, modules)
+    w
+}
+
+pub fn GoWorld.add_methods(mut w: GoWorld, files: [IndexedFile], modules: [Module]) {
+    let found: Vec<(str, (u64, u32))> = []
+    let memo = GoMemo {}
+    for file in 0..files.len {
+        let g = files[file].facts.go
+        for at in 0..g.decls.len() {
+            let d = g.decls[at]
+            let name = g.texts[d.text.to_u64()].clone()
+            if d.kind == .Method && d.owner != GO_NONE {
+                // An alias can stand for the type.
+                let owner = w.type_at(files, modules, file, go_base(g, d.owner), mut memo)
+                if owner.form == .Named { found.push(("${owner.at}\n$name", (file, at.to_u32()))) }
+            } else if d.kind == .MethodElem {
+                let of = g.decls[d.owner.to_u64()]
+                if w.homes.lookup(file) is .Some(home) && w.packages[home].names.lookup(g.texts[of.text.to_u64()]) is .Some(group) { found.push(("$group\n$name", (file, at.to_u32()))) }
+            }
+        }
+    }
+    for (key, place) in found {
+        let list = w.methods.lookup(key) ?? []
+        list.push(place)
+        w.methods.insert(key.clone(), move list)
+    }
+}
+
+/// The type written at `node`.
+pub fn GoWorld.type_at(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoType {
+    if node == GO_NONE || memo.depth > MAX_GO_STEPS { return go_unknown() }
+    memo.depth = memo.depth + 1
+    let out = w.read_type(files, modules, file, node, mut memo)
+    memo.depth = memo.depth - 1
+    out
+}
+
+pub fn GoWorld.read_type(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoType {
+    let g = files[file].facts.go
+    let n = g.node(node)
+    match n.kind {
+        .TypeName | .Name => {
+            if n.bound != GO_OUTER && n.bound != GO_NONE { return w.local_type(files, modules, file, g.locals[n.bound.to_u64()], mut memo) }
+            let name = g.text(node)
+            if w.outer(files, modules, file, name) is .Some(group) { return w.named(files, modules, file, group, mut memo) }
+            go_predeclared(name)
+        }
+        .Qualified => {
+            let name = g.text(g.last(node))
+            let package = g.text(n.first)
+            match w.package_called(files, modules, file, package) {
+                .Some(folder) => if !folder.is_empty() {
+                    if w.offered(files, file, folder, name) is .Some(group) { w.named(files, modules, file, group, mut memo) } else { go_unknown() }
+                } else { go_external("$package.$name") }
+                .None => go_unknown()
+            }
+        }
+        .Generic | .Instance => {
+            let base = w.type_at(files, modules, file, n.first, mut memo)
+            if !(base.form is .Named | .External) { return base }
+            let from = g.kid(node, .TypeArguments)
+            let args = if from == GO_NONE { g.kids(node) } else { g.kids(from) }
+            let skipped: u64 = if from == GO_NONE { 1 } else { 0 }
+            base.args = [w.type_at(files, modules, file, args[i], mut memo) for i in skipped..args.len()]
+            base
+        }
+        .ParenType | .TypeElem | .Paren | .Element => if g.kids(node).len() == 1 { w.type_at(files, modules, file, n.first, mut memo) } else { go_unknown() }
+        .Pointer => go_wrap(.Pointer, [w.type_at(files, modules, file, n.first, mut memo)])
+        .List => go_wrap(.List, [w.type_at(files, modules, file, g.last(node), mut memo)])
+        .Channel => go_wrap(.Channel, [w.type_at(files, modules, file, g.last(node), mut memo)])
+        .Map => go_wrap(.Map, [w.type_at(files, modules, file, n.first, mut memo), w.type_at(files, modules, file, g.last(node), mut memo)])
+        .FunctionType | .FunctionLiteral | .Function | .Method | .MethodElem => w.signature(files, modules, file, node, mut memo)
+        .Struct => GoType { form: .Struct, file, node }
+        .Interface => GoType { form: .Interface, file, node }
+        _ => go_unknown()
+    }
+}
+
+priv fn go_predeclared(name: str) -> GoType {
+    match name {
+        "error" => go_external("error")
+        "any" => go_external("any")
+        "byte" => go_basic("uint8")
+        "rune" => go_basic("int32")
+        "bool" | "string" | "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "uintptr" | "float32" | "float64" | "complex64" | "complex128" => go_basic(name)
+        _ => go_unknown()
+    }
+}
+
+pub fn GoWorld.local_type(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, source: GoSource, mut memo: GoMemo) -> GoType {
+    match source.how {
+        .Type => {
+            let g = files[file].facts.go
+            if g.node(source.node).kind == .Alias { return w.type_at(files, modules, file, g.last(source.node), mut memo) }
+            match w.inner.lookup(go_key(file, source.node)) { .Some(group) => GoType { form: .Named, at: group, file, node: source.node }, .None => go_unknown() }
+        }
+        .TypeParam => GoType { form: .Param, file, node: source.node, at: source.index.to_u64() }
+        .ReceiverParam => {
+            let g = files[file].facts.go
+            let base = go_base(g, source.node)
+            let owner = w.type_at(files, modules, file, g.node(base).first, mut memo)
+            let places = w.places(files, owner)
+            if places.len() == 1 { GoType { form: .Param, file: places[0].0, node: places[0].1, at: source.index.to_u64() } } else { go_unknown() }
+        }
+        _ => go_unknown()
+    }
+}
+
+/// The type that `group` declares, as seen from `file`.
+pub fn GoWorld.named(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, group: u64, mut memo: GoMemo) -> GoType {
+    let seen = w.seen_from(files, file, group)
+    let kinds = [files[f].facts.go.decls[at.to_u64()].kind for (f, at) in seen]
+    if kinds.is_empty() || kinds.any({ k => !(k is .TypeSpec | .Alias) }) { return go_unknown() }
+    if !kinds.contains(.Alias) { return GoType { form: .Named, at: group } }
+    let (f, at) = seen[0]
+    if seen.len() > 1 { return go_unknown() }
+    let g = files[f].facts.go
+    w.type_at(files, modules, f, g.last(g.decls[at.to_u64()].node), mut memo)
+}
+
+/// The declarations of `group` that count in `file`: those of the same file, as two can't be in one
+/// program, or all but those only tests see.
+pub fn GoWorld.seen_from(w: GoWorld, files: [IndexedFile], file: u64, group: u64) -> Vec<(u64, u32)> { go_seen(files, file, w.groups[group].decls) }
+
+pub fn go_seen(files: [IndexedFile], file: u64, all: Vec<(u64, u32)>) -> Vec<(u64, u32)> {
+    let own = [d for d in all if d.0 == file]
+    if !own.is_empty() { return own }
+    let from_test = is_go_test(files[file].path)
+    [d for d in all if from_test || !is_go_test(files[d.0].path)]
+}
+
+/// What a name means that no function around it declares.
+pub fn GoWorld.outer(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, name: str) -> Option<u64> {
+    let .Some(home) = w.homes.lookup(file) else { return .None }
+    if w.packages[home].names.lookup(name) is .Some(group) && !w.seen_from(files, file, group).is_empty() { return .Some(group) }
+    let g = files[file].facts.go
+    for at in 0..g.aliases.len() {
+        if g.aliases[at] != "." { continue }
+        let to = modules[file].imports.lookup(files[file].facts.imports[at].source) ?? Resolution.none()
+        if w.offered(files, file, to.target, name) is .Some(group) { return .Some(group) }
+    }
+    .None
+}
+
+/// The folder of the package that `name` stands for in a file, empty for an external one.
+pub fn GoWorld.package_called(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, name: str) -> Option<str> {
+    let g = files[file].facts.go
+    let external = false
+    for at in 0..g.aliases.len() {
+        let source = files[file].facts.imports[at].source
+        let to = modules[file].imports.lookup(source) ?? Resolution.none()
+        let alias = g.aliases[at]
+        if !alias.is_empty() {
+            if alias == name { return if to.status == "unresolved" { .None } else { .Some(to.target) } }
+            continue
+        }
+        // Without an alias only the package itself knows its name.
+        if to.status == "resolved" { if w.imported_package(to.target) is .Some(p) && w.packages[p].name == name { return .Some(to.target) } }
+        else if to.status == "external" { external = true }
+    }
+    if external { .Some("") } else { .None }
+}
+
+/// The package that importing `folder` gives: not its tests, and not programs kept next to it.
+pub fn GoWorld.imported_package(w: GoWorld, folder: str) -> Option<u64> {
+    let all = [p for p in w.folders.lookup(folder) ?? [] if !w.packages[p].name.ends_with("_test")]
+    let libraries = [p for p in all if w.packages[p].name != "main" && w.packages[p].name != "documentation"]
+    if libraries.len() == 1 { .Some(libraries[0]) } else { .None }
+}
+
+/// What the package in `folder` offers under `name`.
+pub fn GoWorld.offered(w: GoWorld, files: [IndexedFile], file: u64, folder: str, name: str) -> Option<u64> {
+    let .Some(p) = w.imported_package(folder) else { return .None }
+    let .Some(group) = w.packages[p].names.lookup(name) else { return .None }
+    // Tests in a package of their own see what the other tests in the folder add.
+    let near = is_go_test(files[file].path) && go_folder(files[file].path) == folder
+    if near || w.groups[group].decls.any({ d => !is_go_test(files[d.0].path) }) { .Some(group) } else { .None }
+}
+
+/// A function's type. What it says of its own type parameters stays open.
+pub fn GoWorld.signature(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, node: u32, mut memo: GoMemo) -> GoType {
+    let g = files[file].facts.go
+    let lists = [k for k in g.kids(node) if g.node(k).kind == .Params || g.node(k).kind.is_type()]
+    if g.node(node).kind == .Method && !lists.is_empty() { lists = lists.slice(1, lists.len()) }
+    let many: u64 = 0
+    let params: Vec<GoType> = []
+    let results: Vec<GoType> = []
+    if lists.len() > 0 { let (types, last) = w.listed(files, modules, file, lists[0], mut memo); params = types; if last { many = 1 } }
+    if lists.len() > 1 {
+        if g.node(lists[1]).kind == .Params { let (types, _) = w.listed(files, modules, file, lists[1], mut memo); results = types }
+        else { results.push(w.type_at(files, modules, file, lists[1], mut memo)) }
+    }
+    // Only a generic function has to be told from others.
+    let generic = g.kid(node, .TypeParams) != GO_NONE
+    GoType { form: .Func, at: many, file: if generic { file } else { 0 }, node: if generic { node } else { 0 }, args: [go_wrap(.Tuple, move params), go_wrap(.Tuple, move results)] }
+}
+
+/// The types of a parameter list, and whether the last one takes any number.
+pub fn GoWorld.listed(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, list: u32, mut memo: GoMemo) -> (Vec<GoType>, bool) {
+    let g = files[file].facts.go
+    let out: Vec<GoType> = []
+    let many = false
+    for param in g.kids(list) {
+        let kind = g.node(param).kind
+        if !(kind is .Param | .Variadic) { continue }
+        let one = w.type_at(files, modules, file, g.last(param), mut memo)
+        if kind == .Variadic { one = go_wrap(.List, [one]); many = true }
+        let names = [k for k in g.kids(param) if g.node(k).kind == .Name].len()
+        for _ in 0..std.num.max(names, 1) { out.push(one.clone()) }
+    }
+    (out, many)
+}
+
+/// The files and nodes that declare a named type. Several when each system has its own.
+pub fn GoWorld.places(w: GoWorld, files: [IndexedFile], t: GoType) -> Vec<(u64, u32)> {
+    if t.form != .Named { return [] }
+    if t.node != 0 { return [(t.file, t.node)] }
+    [(f, files[f].facts.go.decls[d.to_u64()].node) for (f, d) in w.groups[t.at].decls]
+}
+
+/// What a named type is made of. Follows `type A B`. The second and third value are for `GoType.with`:
+/// what is read inside a struct or interface still has the parameters of its declaration.
+pub fn GoWorld.underlying(w: GoWorld, files: [IndexedFile], modules: [Module], t: GoType, mut memo: GoMemo) -> (GoType, u64, Vec<GoType>) {
+    let at = t.clone()
+    let owner: u64 = 0
+    let args: Vec<GoType> = []
+    let steps: u64 = 0
+    while at.form == .Named && steps < 10 {
+        steps = steps + 1
+        let places = w.places(files, at)
+        if places.len() != 1 { return (go_unknown(), 0, []) }
+        let (file, node) = places[0]
+        let inner = w.type_at(files, modules, file, files[file].facts.go.last(node), mut memo)
+        owner = go_key(file, node)
+        args = at.args.clone()
+        at = if inner.form is .Struct | .Interface { inner } else { inner.with(owner, args) }
+    }
+    (at, owner, args)
+}

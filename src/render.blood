@@ -76,7 +76,7 @@ priv fn diff_text(d: DiffReport) -> str {
     for c in d.changes { out.push("${c.change} ${c.id}${if c.from.is_empty() { "" } else { " (was ${c.from})" }}\n") }
     if d.more_changes > 0 { out.push("... ${d.more_changes} more changes\n") }
     for p in d.partial { out.push("partly compared: $p\n") }
-    if d.unsupported_changes > 0 { out.push("not compared: ${d.unsupported_changes} changed files that aren't JavaScript or TypeScript\n") }
+    if d.unsupported_changes > 0 { out.push("not compared: ${d.unsupported_changes} changed files that aren't JavaScript, TypeScript or Go\n") }
     if d.outside_changes > 0 { out.push("not compared: ${d.outside_changes} changed files outside this folder\n") }
     out
 }
@@ -87,7 +87,7 @@ priv fn computed(calls: u64) -> str { if calls == 0 { "" } else { "not followed:
 priv fn coverage(incomplete: u64, unsupported: u64, outdated: Option<u64>) -> str {
     let out = ""
     if incomplete > 0 { out.push("some may be missing: $incomplete files are only partly indexed or unreadable (`tourniquet index` lists them)\n") }
-    if unsupported > 0 { out.push("not searched: $unsupported files that aren't JavaScript or TypeScript\n") }
+    if unsupported > 0 { out.push("not searched: $unsupported files that aren't JavaScript, TypeScript or Go\n") }
     if (outdated ?? 0) > 0 { out.push("stale index: ${outdated ?? 0} files changed since indexing: run `tourniquet index`\n") }
     out
 }

@@ -376,6 +376,13 @@ priv fn Side.touched(s: Side, lines: [i64]) -> Touched {
         }
         let shown = if line.to_u64() <= text.len() { text[line.to_u64() - 1].trim() } else { "" }
         if around.is_empty() && is_code(shown) {
+            if is_go(s.file.path) {
+                let names = [go_import_name(facts, at) for at in imports.lookup(line) ?? []]
+                for name in names { let _ = out.names.insert(name.clone()) }
+                // The lines around a list of imports say nothing by themselves.
+                if names.is_empty() && !(shown is "import (" | ")") || names.contains("_") { out.top_level = true }
+                continue
+            }
             let changed = on_line.lookup(line) ?? []
             for i in imports.lookup(line) ?? [] { for at in from_source.lookup(facts.imports[i].source) ?? [] { changed.push(at) } }
             touch_top_level(facts.names, changed, shown, mut out)
@@ -425,6 +432,14 @@ priv fn is_code(line: str) -> bool {
 priv fn Side.users(s: Side, root: str, before: Set<str>, after: Set<str>) -> Set<str> needs { std.sys.Fs } {
     let out: Set<str> = Set.new<str>()
     if before.is_empty() && after.is_empty() { return out }
+    if is_go(s.file.path) {
+        let g = s.file.facts.go
+        let sites = [CallSite { caller: "", callee: "", receiver: "", line: 0, start_byte: n.start.to_i64(), end_byte: n.end.to_i64(), callee_end: n.end.to_i64() } for n in g.nodes
+            if n.kind is .Name | .Module && n.bound == GO_OUTER && (before.contains(g.texts[n.text.to_u64()]) || after.contains(g.texts[n.text.to_u64()]))]
+        assign_callers(s.file.path, s.file.facts.symbols.view_of(), mut sites)
+        for site in sites { let _ = out.insert(site.caller.clone()) }
+        return out
+    }
     let names = s.file.facts.names
     let known = KnownFiles.new(root, [s.file.clone()], [])
     let module = Module.new(s.file)

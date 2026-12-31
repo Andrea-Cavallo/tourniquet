@@ -1,11 +1,12 @@
 # Benchmarks
 
-Scripts for any JavaScript or TypeScript repository. They run nothing from it and need none of its dependencies.
+Scripts for any JavaScript, TypeScript or Go repository. They run nothing from it; only the Go comparison needs its dependencies, which `go` downloads.
 
 ```sh
 blood build
 npm install --prefix bench --no-save --ignore-scripts typescript@5.9.3
 node bench/accuracy.mjs ./tourniquet <repository> --disputed 20 --missed 3
+python3 -B bench/accuracy_go.py ./tourniquet <repository> --disputed 20 --missed 3   # needs Go
 python3 -B bench/speed.py ./tourniquet <repository>
 ```
 
@@ -19,6 +20,14 @@ python3 -B bench/speed.py ./tourniquet <repository>
 - **disputed:** `resolved`, but to another function than TypeScript's. **Precision** is right / (right + disputed). Each one has to be read by hand: TypeScript believes annotations, which may name a wrapped function or a parent class.
 - **variable:** `resolved` to a variable that holds something else. Counted as missed.
 - **oneOfSeveral**, **unchecked:** `resolved` calls for which TypeScript knows several functions, or none. They prove nothing and are in neither figure.
+
+### Go
+
+`accuracy_go.py` does the same with `go/types`, through `gotruth.go`, for the build of the system it runs on: files left out by build tags aren't compared.
+
+- **known**, **right**, **listed**, **disputed:** as above, for calls that run exactly one function or method of the repository.
+- **interface:** calls through an interface of the repository. **interface_listed:** tourniquet doesn't say `resolved` and has the interface's method among the candidates. A `resolved` one is disputed.
+- A call into another module or the standard library is disputed too if tourniquet resolves it to a definition of the repository.
 
 ## Speed
 
@@ -77,3 +86,24 @@ Chosen before measuring. The first six were never used to develop tourniquet; th
 One exception: the first run on typeorm showed that `export type * from` was not read, a gap in the TypeScript grammar that also affected nest. Fixing it took typeorm's recall from 46.9% to 57.8%. Nothing else was changed after seeing the six.
 
 Development figures (right, disputed, recall, recall with candidates): commander 1,885, 0, 38.0%, 91.9% · koa 289, 0, 85.3%, 99.1% · hono 1,938, 0, 96.0%, 96.3% · nest 21,130, 0, 82.9%, 92.7% · three.js 54,908, 1, 74.0%, 84.0% · svelte 9,616, 0, 90.6%, 92.0%.
+
+### Go
+
+Split before measuring: the first six were not used to write the Go support.
+
+| Repository | Commit | Used for |
+| --- | --- | --- |
+| spf13/cobra | `7e347144575b042e329f09a3d14110197f6d293a` | results |
+| gin-gonic/gin | `83c3daf63456e7c05774e27678c345cad2f11a8d` | results |
+| junegunn/fzf | `f344eab223f217f3ab2bad8005c4eedb19a96634` | results |
+| caddyserver/caddy | `924e3b48b230200990ddb96c48912d2a6cff21b9` | results |
+| grpc/grpc-go | `93cbd02ef0056012c2792dfe6bde56e3a7826c1d` | results |
+| prometheus/prometheus | `4b63a2068d41021cbf1f57fed9f39d8f4a1f4d60` | results |
+| spf13/viper | `15bdf584bbf4b13f4234e0e8c196235b4898da7d` | development |
+| hashicorp/raft | `2acdff9d79e3242acdf7ed1e9a556e1f7f5024e8` | development |
+| charmbracelet/bubbletea | `a3809272b962132444722821c814d0facdb68e4d` | development |
+| gohugoio/hugo | `d08855cd6650a8efb88365317b5657929e6d4952` | development |
+
+The first run on the six had 14 disputed calls, all real mistakes, fixed afterwards. In grpc-go, 13 calls went to a nested module that `replace` doesn't cover, so Go downloads a published version. In gin, one call through an interface defined once per build tag was `resolved`. The published figures are from the second run, so for these two cases they say less.
+
+Development figures (right, disputed, recall, recall with candidates): viper 1,046, 0, 100%, 100% · raft 4,455, 0, 99.7%, 100% · bubbletea 2,047, 0, 99.8%, 100% · hugo 22,659, 0, 99.9%, 99.97%. `go list` failed on one nested module in viper and one in hugo, whose calls aren't all compared.

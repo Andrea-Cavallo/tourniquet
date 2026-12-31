@@ -56,6 +56,9 @@ def percentiles(values):
 
 
 def edit(path, number):
+    if path.suffix == ".go":
+        path.write_bytes(path.read_bytes() + f"\nfunc benchEdit{number}() int {{ return {number} }}\n".encode())
+        return
     path.write_bytes(f"function benchEdit{number}() {{ return {number} }}\n".encode() + path.read_bytes())
 
 

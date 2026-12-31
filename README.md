@@ -6,7 +6,7 @@
 
 **A local code index that helps AI coding agents find definitions, callers and the impact of a change.**
 
-Text search only finds matching lines, so agents often chain searches and read whole files to see what a change affects. **tourniquet** indexes JavaScript and TypeScript into `.tourniquet/index.db` and answers structural questions through a CLI or an MCP server. Everything runs locally, without telemetry.
+Text search only finds matching lines, so agents often chain searches and read whole files to see what a change affects. **tourniquet** indexes JavaScript, TypeScript and Go into `.tourniquet/index.db` and answers structural questions through a CLI or an MCP server. Everything runs locally, without telemetry.
 
 ## Install
 
@@ -113,7 +113,7 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 
 ## Current limits
 
-- JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`) and TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`) only. Respects `.gitignore`; skips hidden files and files over 4 MiB.
+- JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`) and Go (`.go`) only. Respects `.gitignore`; skips hidden files and files over 4 MiB.
 - `x.go()` is resolved when the code shows which class `x` was made from: `new A()`, a field or variable that only ever holds such objects, or a function that returns them. A declared TypeScript type (`x: A`) only makes `A.go` a possible target, reported as ambiguous, and an interface says nothing. Members of interfaces aren't listed, and calls into a namespace (`N.go()`) stay unresolved. A decorator on a class is assumed not to replace it. Syntax that the grammar doesn't know marks a file as partially indexed.
 - Dynamic calls and methods on unknown types may remain unresolved. Results distinguish resolved, ambiguous and unresolved relationships, and show the code around those that aren't proven.
 - Packages ignored by Git, as `node_modules` usually is, are external: calls into them stay unresolved. So do calls between workspaces of the same repository by package name.
@@ -121,12 +121,14 @@ Targets accept a name, `Class.method` or `path#name`. All queries support `--jso
 - A function put in place of another at run time is followed through variables, parameters, function results and instances of a class. It isn't when a test tool replaces a whole module (`jest.mock`, `require.cache`), when a callback does it, or when the object is reached through a property (`x.y.go = ...`): such calls can still be reported as resolved to the original.
 - Developed on Windows. On Linux and macOS the tests and the MCP check run in CI, and MCP queries read every file again instead of following events.
 
-| | JavaScript | TypeScript |
-| --- | --- | --- |
-| Definitions | functions, classes, methods, top-level variables | the same, plus interfaces, types, enums and namespaces |
-| Imports | ES modules, CommonJS, `package.json` aliases, packages whose `node_modules` folder is in the repository | the same, plus `import x = require()` and `.js` paths that mean `.ts` files |
-| Calls | by scope, import, `this`, `super`, known objects and classes | the same; not through declared types |
-| Uses | names and members | the same, plus uses in types |
+- **Go:** a call through an interface is ambiguous, with the implementations in the repository as candidates; with over 20 of them, such calls only show with `callers --possible`. So is a call to something defined once per build tag or system: tourniquet doesn't choose a build. Values that come out of generic functions of other modules, `reflect` and cgo aren't followed. `new([]T{...})`, new in Go 1.26, is a syntax error for the grammar.
+
+| | JavaScript | TypeScript | Go |
+| --- | --- | --- | --- |
+| Definitions | functions, classes, methods, top-level variables | the same, plus interfaces, types, enums and namespaces | functions, methods, structs, interfaces and their methods, types, package variables and constants |
+| Imports | ES modules, CommonJS, `package.json` aliases, packages whose `node_modules` folder is in the repository | the same, plus `import x = require()` and `.js` paths that mean `.ts` files | packages, through `go.mod`, `go.work`, `replace` and `vendor` |
+| Calls | by scope, import, `this`, `super`, known objects and classes | the same; not through declared types | by scope, package and declared type, with embedding and generics |
+| Uses | names and members | the same, plus uses in types | the same as TypeScript |
 
 ## Benchmarks
 
@@ -173,6 +175,24 @@ Six public repositories, none of them used to develop tourniquet. [`bench/`](ben
 - **What is missed** is mostly methods on parameters and results whose class only a type or an interface tells. They are reported as unresolved or ambiguous, not left out.
 - Windows 11, Intel i7-14700KF, 64 GB, SSD, Blood 0.0.28, December 2026. On Linux and macOS every question still checks all files, so answers take longer; not measured yet.
 
+**Go**, against the compiler's own type checker (`go/types`, Go 1.27.5), on six more public repositories. Two fixes came from these runs, after 14 `resolved` calls turned out wrong: 13 in grpc-go, 1 in gin. The table is from after the fixes.
+
+| | cobra | gin | fzf | caddy | grpc-go | prometheus |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go files / thousand lines | 36 / 17 | 105 / 27 | 94 / 38 | 442 / 145 | 1,105 / 370 | 790 / 437 |
+| `resolved` calls that match `go/types` | 2,207 | 3,480 | 3,289 | 10,287 | 34,773 | 38,249 |
+| `resolved` calls that don't | 0 | 0 | 0 | 0 | 0 | 0 |
+| Known calls resolved | 100% | 97% | 96% | 99.5% | 99.9% | 87% |
+| … or listed as ambiguous | 100% | 99% | 99.9% | 99.9% | 100% | 99.9% |
+| Full index | 0.07 s | 0.13 s | 0.17 s | 0.52 s | 2.0 s | 4.1 s |
+| Index update, one file edited | 0.08 s | 0.11 s | 0.15 s | 0.37 s | 1.1 s | 1.3 s |
+| `callers` over MCP, p50 / p95 | 1.1 / 1.4 ms | 2.2 / 3.3 ms | 1.2 / 1.5 ms | 1.3 / 1.8 ms | 1.8 / 3.7 ms | 1.7 / 4.3 ms |
+| `callers` right after an edit, p50 / p95 | 22 / 42 ms | 26 / 40 ms | 39 / 49 ms | 37 / 49 ms | 103 / 122 ms | 122 / 144 ms |
+| Peak memory, index / MCP | 27 / 52 MB | 43 / 78 MB | 48 / 89 MB | 130 / 186 MB | 322 / 418 MB | 427 / 578 MB |
+
+- **Known calls** run exactly one function or method of the repository. Calls through an interface are counted apart: the interface's method is among the candidates in 13,704 of 14,252.
+- **Prometheus** defines its labels three times, one per build tag, so 5,763 calls are ambiguous. Its speed and memory include 272 JavaScript and TypeScript files.
+
 Still to measure:
 
 - [ ] Tokens on other tasks, such as changing code, and with other agents.
@@ -184,7 +204,7 @@ Still to measure:
 | --- | --- |
 | `no index here` | Run `tourniquet index` in the repository root. |
 | `this index comes from another version` | Run `tourniquet index`: it builds a new one. An index only works with the version that made it, and nothing in `.tourniquet/` needs to be kept. |
-| 0 files indexed | Only JavaScript and TypeScript are read, and files ignored by Git are skipped. |
+| 0 files indexed | Only JavaScript, TypeScript and Go are read, and files ignored by Git are skipped. |
 | A caller is missing | Look at `--possible`, then at [Current limits](#current-limits). |
 | The agent doesn't see the tools | Use an absolute path to the executable and start the agent in the repository root. |
 
@@ -192,11 +212,11 @@ To uninstall, delete the executable and the `.tourniquet/` folders.
 
 ## Roadmap
 
-- Add Go, Python, Rust and Blood support.
+- Add Python, Rust and Blood support.
 - Resolve packages of the same repository imported by name (workspaces).
 
 ## License
 
-[MIT](LICENSE). Third-party grammar licenses: [`licenses/`](licenses/), including [`tree-sitter-javascript`](licenses/tree-sitter-javascript.txt) and [`tree-sitter-typescript`](licenses/tree-sitter-typescript.txt). The executable also contains parts of Blood and of the works it lists: [`blood.txt`](licenses/blood.txt), [`blood-third-party.md`](licenses/blood-third-party.md), [`unicode.txt`](licenses/unicode.txt).
+[MIT](LICENSE). Third-party grammar licenses: [`licenses/`](licenses/), including [`tree-sitter-javascript`](licenses/tree-sitter-javascript.txt), [`tree-sitter-typescript`](licenses/tree-sitter-typescript.txt) and [`tree-sitter-go`](licenses/tree-sitter-go.txt). The executable also contains parts of Blood and of the works it lists: [`blood.txt`](licenses/blood.txt), [`blood-third-party.md`](licenses/blood-third-party.md), [`unicode.txt`](licenses/unicode.txt).
 
 [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)

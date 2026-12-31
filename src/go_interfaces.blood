@@ -1,0 +1,106 @@
+namespace tourniquet
+
+/// Whether a method with one type can be the one that an interface asks for with another. What isn't
+/// known counts as fitting: a candidate too many is better than one missing.
+priv fn go_fits(wanted: GoType, actual: GoType) -> bool {
+    if wanted.form is .Unknown | .Param || actual.form is .Unknown | .Param { return true }
+    if wanted.form == .External || actual.form == .External {
+        if wanted.form != actual.form { return wanted.form is .Interface | .Named || actual.form is .Interface | .Named }
+        // The same package can have another name in another file.
+        return after_dot(wanted.name) == after_dot(actual.name)
+    }
+    if wanted.form != actual.form || wanted.args.len() != actual.args.len() { return false }
+    if wanted.form == .Named && wanted.at != actual.at { return false }
+    if wanted.form == .Basic && wanted.name != actual.name { return false }
+    if wanted.form == .Func && wanted.at != actual.at { return false }
+    for at in 0..wanted.args.len() { if !go_fits(wanted.args[at], actual.args[at]) { return false } }
+    true
+}
+
+priv fn after_dot(name: str) -> str { let parts = name.split("."); parts[parts.len() - 1].clone() }
+
+/// The methods that an interface asks for, embedded ones included, with their types.
+pub fn GoWorld.asked(w: GoWorld, files: [IndexedFile], modules: [Module], of: GoType, mut seen: Set<u64>, mut memo: GoMemo) -> Vec<(str, GoType)> {
+    let out: Vec<(str, GoType)> = []
+    let (inner, owner, args) = w.underlying(files, modules, of, mut memo)
+    if inner.form != .Interface || !seen.insert(go_key(inner.file, inner.node)) { return out }
+    let g = files[inner.file].facts.go
+    for element in g.kids(inner.node) {
+        if g.node(element).kind == .MethodElem { out.push((g.text(g.node(element).first), w.signature(files, modules, inner.file, element, mut memo).with(owner, args))) }
+        else { out.append_move(w.asked(files, modules, w.type_at(files, modules, inner.file, element, mut memo), mut seen, mut memo)) }
+    }
+    out
+}
+
+/// Finds the implementations of every interface.
+pub fn GoWorld.add_behind(mut w: GoWorld, files: [IndexedFile], modules: [Module]) {
+    let memo = GoMemo {}
+    // Which types have a method of some name, of their own or through what they embed.
+    let having = Map.new<str, Vec<u64>>()
+    let embedding = Map.new<u64, Vec<u64>>()
+    let faces: Vec<u64> = []
+    for group in 0..w.groups.len() {
+        if w.groups[group].decls.is_empty() { continue }
+        let (file, at) = w.groups[group].decls[0]
+        let g = files[file].facts.go
+        let d = g.decls[at.to_u64()]
+        if d.kind != .TypeSpec { continue }
+        let inner = w.type_at(files, modules, file, g.last(d.node), mut memo)
+        if inner.form == .Interface { faces.push(group) }
+        if inner.form != .Struct { continue }
+        let list = g.kid(inner.node, .Fields)
+        if list == GO_NONE { continue }
+        for field in g.kids(list) {
+            if g.kid(field, .Field) != GO_NONE { continue }
+            let kinds = [k for k in g.kids(field) if g.node(k).kind.is_type()]
+            if kinds.is_empty() { continue }
+            let of = w.type_at(files, modules, file, go_base(g, kinds[0]), mut memo)
+            if of.form == .Named { append<u64>(mut embedding, of.at, group) }
+        }
+    }
+    let is_face = Set.new<u64>()
+    for f in faces { let _ = is_face.insert(f) }
+    for key in w.methods.keys() {
+        let parts = key.split("\n")
+        let start = std.num.parse_u64(parts[0]) ?? 0
+        if is_face.contains(start) { continue }
+        let todo: Vec<u64> = [start]
+        let next: u64 = 0
+        while next < todo.len() {
+            append<str>(mut having, parts[1], todo[next])
+            for up in embedding.lookup(todo[next]) ?? [] { if !todo.contains(up) { todo.push(up) } }
+            next = next + 1
+        }
+    }
+    for face in faces {
+        let seen = Set.new<u64>()
+        let asked = w.asked(files, modules, GoType { form: .Named, at: face }, mut seen, mut memo)
+        if asked.is_empty() { continue }
+        // The rarest name leaves the fewest types to look at.
+        let candidates = having.lookup(asked[0].0) ?? []
+        for (name, _) in asked { let some = having.lookup(name) ?? []; if some.len() < candidates.len() { candidates = some } }
+        for group in candidates { w.stand_in(files, modules, face, group, asked, mut memo) }
+    }
+}
+
+/// Adds the methods of the type `group` to those behind `face`, if it has all that is asked.
+pub fn GoWorld.stand_in(mut w: GoWorld, files: [IndexedFile], modules: [Module], face: u64, group: u64, asked: Vec<(str, GoType)>, mut memo: GoMemo) {
+    let from = w.groups[group].decls[0].0
+    let found: Vec<(str, Vec<str>)> = []
+    for (name, wanted) in asked {
+        if !std.text.is_ascii_upper(std.bytes.of_str(name)[0]) && w.groups[group].package != w.groups[face].package { return }
+        let got = w.member(files, modules, from, GoType { form: .Named, at: group }, name, mut memo)
+        if got.method != "member" || !go_fits(wanted, got.kind) {
+            // An interface inside a struct gives it methods, but none of its own.
+            if !(got.method is "interface" | "many_implementations" | "package" | "unknown_receiver") { return }
+            continue
+        }
+        found.push((name.clone(), got.ids))
+    }
+    for (name, ids) in found {
+        let key = "$face\n$name"
+        let list = w.behind.lookup(key) ?? []
+        for id in ids { if !list.contains(id) { list.push(id.clone()) } }
+        w.behind.insert(key, move list)
+    }
+}

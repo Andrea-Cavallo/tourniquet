@@ -274,12 +274,14 @@ priv fn read_sites(rows: bsqlite.RowSet) -> Vec<Site> fails { bsqlite.Error } {
     sites
 }
 
-/// Every known use of one symbol, or every import of one file, in source order.
-priv fn uses_of(mut db: bsqlite.Database, id: str, is_file: bool) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Every known use of one symbol, or every import of one file, in source order. What Go imports is the
+/// folder. `loads` leaves only the imports made for what the package does when it is loaded: for the
+/// others, the uses say which definition matters.
+priv fn uses_of(mut db: bsqlite.Database, id: str, is_file: bool, loads: bool = false) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = if is_file {
         db.query_params(
-            "SELECT i.path, i.source, '', i.path, i.line, 'import', i.status, i.kind, i.target, f.fingerprint, 0, 0 FROM imports i JOIN files f ON f.path = i.path WHERE i.target = ? ORDER BY i.path, i.line, i.rowid",
-            [text(id)],
+            "SELECT i.path, i.source, '', i.path, i.line, 'import', i.status, i.kind, i.target, f.fingerprint, 0, 0 FROM imports i JOIN files f ON f.path = i.path WHERE i.target = ?${if loads && is_go(id) { " AND i.kind = 'blank'" } else { "" }} ORDER BY i.path, i.line, i.rowid",
+            [text(if is_go(id) { go_folder(id) } else { id.clone() })],
         )?
     } else {
         db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.target = ? ORDER BY r.path, r.start_byte, r.end_byte", [text(id)])?
@@ -292,12 +294,13 @@ priv fn uses_of(mut db: bsqlite.Database, id: str, is_file: bool) -> Vec<Site> n
 }
 
 /// Uses of `name` that could reach any of `ids`, though nothing proves it. A `this` call runs the
-/// override when the object belongs to a subclass.
-priv fn possible_uses(mut db: bsqlite.Database, name: str, ids: Set<str>) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// override when the object belongs to a subclass. Go and JavaScript don't call each other.
+priv fn possible_uses(mut db: bsqlite.Database, name: str, ids: Set<str>, go: bool) -> Vec<Site> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT $SITE_COLUMNS FROM relations r JOIN files f ON f.path = r.path WHERE r.callee = ? ORDER BY r.path, r.start_byte, r.end_byte", [text(name)])?
     let sites = read_sites(rows)?
+    sites.retain() { s => is_go(s.call.path) == go }
     sites.retain() { s =>
-        if s.call.status == "unresolved" { true } else { s.call.method is "this" | "inherited:this" && !ids.contains(s.target) }
+        if s.call.status == "unresolved" { true } else { s.call.method is "this" | "inherited:this" | "many_implementations" && !ids.contains(s.target) }
     }
     sites
 }
@@ -310,7 +313,7 @@ priv fn callers_in(mut db: bsqlite.Database, meta: Metadata, root: str, target: 
     if !target.is_file {
         let ids: Set<str> = Set.new<str>()
         let _ = ids.insert(target.ids[0].clone())
-        maybe = possible_uses(mut db, target.name, ids)?
+        maybe = possible_uses(mut db, target.name, ids, is_go(target.file))?
     }
     // Whoever loads the file can use what is in it.
     let (loads, broad) = possible_loads(mut db, [target.file.clone()], globs)?
@@ -393,7 +396,7 @@ priv fn impact_in(mut db: bsqlite.Database, meta: Metadata, root: str, starts: V
         let here = reached[next].clone()
         // ponytail: keeps the first shortest path; one of the same length without ambiguous steps
         // may exist.
-        let sites = if here.past { [] } else { uses_of(mut db, here.id, here.id == here.file)? }
+        let sites = if here.past { [] } else { uses_of(mut db, here.id, here.id == here.file, true)? }
         for call in previous.lookup(here.id) ?? [] {
             if indexed_fingerprint(mut db, call)? is .Some(fingerprint) { sites.push(Site { call: call.clone(), target: here.id.clone(), fingerprint }) }
         }
@@ -497,8 +500,8 @@ priv fn count_possible(mut db: bsqlite.Database, reached: [Reached], ids: Set<st
     let counted: Set<str> = Set.new<str>()
     let total: u64 = 0
     for r in reached {
-        if r.name.is_empty() || !counted.insert(r.name.clone()) { continue }
-        for site in possible_uses(mut db, r.name, ids)? { if globs.allow(site.call.path) { total = total + 1 } }
+        if r.name.is_empty() || !counted.insert("${is_go(r.file)} ${r.name}") { continue }
+        for site in possible_uses(mut db, r.name, ids, is_go(r.file))? { if globs.allow(site.call.path) { total = total + 1 } }
     }
     total
 }

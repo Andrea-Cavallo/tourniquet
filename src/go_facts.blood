@@ -1,0 +1,589 @@
+namespace tourniquet
+
+/// What a node of a Go syntax tree is, as far as resolving names needs to know.
+@derive(Copy, Eq)
+pub enum GoKind {
+    Other, Failed, Root, Package, Import, ConstDecl, ConstSpec, VarDecl, VarSpec, TypeDecl, TypeSpec, Alias, Function, Method, FunctionLiteral,
+    /// `Name` is a value or a type, `Field` what follows a dot or names a field, `Module` the package of `pkg.Type`.
+    Name, TypeName, Field, Module, Blank, Dot, Text,
+    TypeParams, TypeParam, Params, Param, Variadic, Results,
+    Generic, TypeArguments, Qualified, Pointer, List, Map, Channel, FunctionType, Struct, Fields, FieldDecl, Interface, MethodElem, TypeElem, Union, ParenType,
+    Block, Statements, If, For, Range, Switch, TypeSwitch, Case, TypeCase, Select, CommCase, Receive, ShortVar,
+    Expressions, Paren, Call, Arguments, Selector, Index, Slice, Assertion, Conversion, Instance, Composite, Literal, Element, Keyed, Unary, Binary,
+    /// A literal, or a constant such as `true`.
+    Constant, Nil,
+}
+
+pub const GO_NONE: u32 = 4294967295
+/// In `GoNode.bound`: a use of something that isn't declared in the function around it.
+pub const GO_OUTER: u32 = 4294967294
+
+@derive(Copy)
+pub struct GoNode {
+    pub kind: GoKind
+    pub start: u32
+    pub end: u32
+    /// Numbers of other nodes, or `GO_NONE`.
+    pub first: u32 = GO_NONE
+    pub next: u32 = GO_NONE
+    /// A number in `GoFacts.texts`.
+    pub text: u32 = GO_NONE
+    /// For names that are used: a number in `GoFacts.locals`, or `GO_OUTER`.
+    pub bound: u32 = GO_NONE
+}
+
+/// Where the type of a variable, constant or type parameter comes from.
+@derive(Copy, Eq)
+pub enum GoHow {
+    /// `node` is a type.
+    Typed,
+    /// The same with `...` before it.
+    Many,
+    /// `node` is a value. One with several results gives them in order.
+    Value,
+    RangeKey, RangeValue,
+    /// `node` declares a type or function, and `index` is the parameter's place in its list.
+    TypeParam,
+    /// The same for `func (l *List[T])`: `node` is the type of the receiver.
+    ReceiverParam,
+    /// `node` declares a type.
+    Type,
+    Unknown,
+}
+
+@derive(Copy)
+pub struct GoSource { pub how: GoHow, pub node: u32, pub index: u32 }
+
+/// One name declared outside functions, or a method.
+@derive(Copy)
+pub struct GoDecl {
+    /// `Function`, `Method`, `VarSpec`, `ConstSpec`, `TypeSpec`, `Alias` or, in an interface, `MethodElem`.
+    pub kind: GoKind
+    pub text: u32
+    pub node: u32
+    pub source: GoSource
+    /// The type of a method's receiver, or the declaration number of its interface.
+    pub owner: u32 = GO_NONE
+    /// A number in `FileFacts.symbols`.
+    pub symbol: u32 = GO_NONE
+}
+
+pub struct GoFacts {
+    pub package: str = ""
+    pub nodes: Vec<GoNode> = []
+    pub texts: Vec<str> = []
+    pub locals: Vec<GoSource> = []
+    pub decls: Vec<GoDecl> = []
+    /// What each import is called in the file: its alias, `.`, `_` or nothing.
+    pub aliases: Vec<str> = []
+    pub calls: u64 = 0
+    /// The byte each line starts at.
+    pub lines: Vec<i64> = []
+}
+
+pub fn GoFacts.node(g: GoFacts, at: u32) -> GoNode { g.nodes[at.to_u64()] }
+
+pub fn GoFacts.text(g: GoFacts, at: u32) -> str {
+    let text = g.nodes[at.to_u64()].text
+    if text == GO_NONE { "" } else { g.texts[text.to_u64()].clone() }
+}
+
+pub fn GoFacts.kids(g: GoFacts, at: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let kid = g.nodes[at.to_u64()].first
+    while kid != GO_NONE { out.push(kid); kid = g.nodes[kid.to_u64()].next }
+    out
+}
+
+/// The first child of a kind, or `GO_NONE`.
+pub fn GoFacts.kid(g: GoFacts, at: u32, kind: GoKind) -> u32 {
+    let kid = g.nodes[at.to_u64()].first
+    while kid != GO_NONE && g.nodes[kid.to_u64()].kind != kind { kid = g.nodes[kid.to_u64()].next }
+    kid
+}
+
+pub fn GoFacts.last(g: GoFacts, at: u32) -> u32 {
+    let kids = g.kids(at)
+    if kids.is_empty() { GO_NONE } else { kids[kids.len() - 1] }
+}
+
+pub fn GoKind.is_type(k: GoKind) -> bool {
+    k is .TypeName | .Generic | .Qualified | .Pointer | .List | .Map | .Channel | .FunctionType | .Struct | .Interface | .ParenType | .Union
+}
+
+/// Every named node, in source order: enough to rebuild the tree.
+pub const GO_QUERY: str = "(_) @node\n(ERROR) @error\n(MISSING) @error\n"
+
+/// The grammar only knows `new(T)`, not `new(f(x))` of Go 1.26, and gives up there. The same text with
+/// `new` as a name like any other, or nothing when it has no such call.
+pub fn without_new_values(source: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for at in 0..source.len {
+        if source[at] != 'n' || at + 4 >= source.len || source[at + 1] != 'e' || source[at + 2] != 'w' || source[at + 3] != '(' { continue }
+        if at > 0 && (source[at - 1] == '.' || word_end(source, at - 1) != at - 1) { continue }
+        let from = skip_space(source, at + 4)
+        let end = word_end(source, from)
+        // What starts like a type is left alone, and so is a name with nothing after it.
+        if from == source.len || source[from] is '[' | '*' | '(' | ')' | '<' || text_of(source[from..end]) is "map" | "chan" | "func" | "struct" | "interface" { continue }
+        if end > from && !std.text.is_ascii_digit(source[from]) {
+            let dots: u64 = 0
+            while end + 1 < source.len && source[end] == '.' && word_end(source, end + 1) > end + 1 { end = word_end(source, end + 1); dots = dots + 1 }
+            // `T[int]` is a type, `list[0]`, `map["a"]` and `list[i].name` aren't.
+            if end < source.len && source[end] == '[' && dots < 2 && !(end + 1 < source.len && (std.text.is_ascii_digit(source[end + 1]) || source[end + 1] is '"' | '`' | '\'')) {
+                let depth: u64 = 0
+                while end < source.len { if source[end] == '[' { depth = depth + 1 }; if source[end] == ']' { depth = depth - 1 }; end = end + 1; if depth == 0 { break } }
+            }
+            let next = skip_space(source, end)
+            if next == source.len || (dots < 2 && source[next] is ')' | ',') { continue }
+        }
+        if out.is_empty() { out = source.to_vec() }
+        out[at + 2] = 'W'
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn go_kind(name: str) -> GoKind {
+    match name {
+        "source_file" => .Root, "package_clause" => .Package, "import_spec" => .Import, "const_declaration" => .ConstDecl, "const_spec" => .ConstSpec
+        "var_declaration" => .VarDecl, "var_spec" => .VarSpec, "type_declaration" => .TypeDecl, "type_spec" => .TypeSpec, "type_alias" => .Alias
+        "function_declaration" => .Function, "method_declaration" => .Method, "func_literal" => .FunctionLiteral
+        "identifier" => .Name, "type_identifier" => .TypeName, "field_identifier" => .Field, "package_identifier" => .Module
+        "blank_identifier" => .Blank, "dot" => .Dot, "interpreted_string_literal" | "raw_string_literal" => .Text
+        "type_parameter_list" => .TypeParams, "type_parameter_declaration" => .TypeParam, "parameter_list" => .Params, "parameter_declaration" => .Param
+        "variadic_parameter_declaration" => .Variadic, "generic_type" => .Generic, "type_arguments" => .TypeArguments, "qualified_type" => .Qualified
+        "pointer_type" => .Pointer, "array_type" | "slice_type" | "implicit_length_array_type" => .List, "map_type" => .Map, "channel_type" => .Channel
+        "function_type" => .FunctionType, "struct_type" => .Struct, "field_declaration_list" => .Fields, "field_declaration" => .FieldDecl
+        "interface_type" => .Interface, "method_elem" => .MethodElem, "type_elem" | "type_constraint" => .TypeElem, "negated_type" => .Union, "parenthesized_type" => .ParenType
+        "block" => .Block, "statement_list" => .Statements, "if_statement" => .If, "for_statement" => .For, "range_clause" => .Range
+        "expression_switch_statement" => .Switch, "type_switch_statement" => .TypeSwitch, "expression_case" | "default_case" => .Case, "type_case" => .TypeCase
+        "select_statement" => .Select, "communication_case" => .CommCase, "receive_statement" => .Receive, "short_var_declaration" => .ShortVar
+        "expression_list" => .Expressions, "parenthesized_expression" => .Paren, "call_expression" => .Call, "argument_list" => .Arguments
+        "selector_expression" => .Selector, "index_expression" => .Index, "slice_expression" => .Slice, "type_assertion_expression" => .Assertion
+        "type_conversion_expression" => .Conversion, "type_instantiation_expression" => .Instance, "composite_literal" => .Composite
+        "literal_value" => .Literal, "literal_element" => .Element, "keyed_element" => .Keyed, "unary_expression" => .Unary, "binary_expression" => .Binary
+        "int_literal" | "float_literal" | "imaginary_literal" | "rune_literal" | "true" | "false" | "iota" => .Constant, "nil" => .Nil
+        "ERROR" => .Failed
+        _ => .Other
+    }
+}
+
+/// The kinds by symbol number, to look names up once.
+pub fn go_kinds(language: tree_sitter_typescript.Language) -> Vec<GoKind> {
+    let out: Vec<GoKind> = []
+    let count = tree_sitter_typescript.lang_symbol_count(language).to_u64()
+    for at in 0..count + 64 {
+        out.push(if tree_sitter_typescript.lang_symbol_name(language, at.to_u16()) is .Some(name) { go_kind(text_of(name)) } else { .Other })
+    }
+    out
+}
+
+/// Adds one parse to `facts`. Returns the byte where the parser gave up, if it did.
+pub fn read_go(mut facts: FileFacts, kinds: Vec<GoKind>, query: tree_sitter_typescript.Query, language: tree_sitter_typescript.Language, tree: tree_sitter_typescript.Tree, path: str, source: [u8]) -> Option<u64> {
+    let cursor = tree_sitter_typescript.query_cursor_new()
+    tree_sitter_typescript.query_cursor_exec_root(mut cursor, tree)
+    let g = std.mem.replace(mut facts.go, GoFacts {})
+    let numbers = Map.new<str, u32>()
+    for at in 0..g.texts.len() { numbers.insert(g.texts[at].clone(), at.to_u32()) }
+    let root = g.nodes.len().to_u32()
+    // The nodes around the next one, each with its last child so far.
+    let open: Vec<(u32, u32)> = []
+    let stopped: Option<u64> = .None
+    while tree_sitter_typescript.query_cursor_next_match(mut cursor, query, tree, language) is .Some(m) {
+        for c in tree_sitter_typescript.query_cursor_captures(cursor, m) {
+            let failed = text_of(tree_sitter_typescript.query_capture_name(query, c.capture)) == "error"
+            if failed {
+                facts.syntax_errors = true
+                if c.node.end_byte.to_u64() == source.len { stopped = .Some(std.num.max(stopped ?? 0, c.node.start_byte.to_u64())) }
+                if c.node.is_missing() { continue }
+            }
+            let kind = if failed { GoKind.Failed } else { kinds[(if c.node.alias_symbol != 0 { c.node.alias_symbol } else { c.node.symbol }).to_u64()] }
+            let start = c.node.start_byte
+            let end = c.node.end_byte
+            while open.len() > 0 && !(start >= g.nodes[open[open.len() - 1].0.to_u64()].start && end <= g.nodes[open[open.len() - 1].0.to_u64()].end) { open.truncate(open.len() - 1) }
+            // A failed node also matches as any node.
+            if failed && open.len() > 0 && g.nodes[open[open.len() - 1].0.to_u64()].kind == .Failed && g.nodes[open[open.len() - 1].0.to_u64()].start == start { continue }
+            let text = GO_NONE
+            if kind == .Unary {
+                // What tells `*p` from `&v` and `<-c` is their first byte.
+                let word = text_of(source[start.to_u64()..start.to_u64() + 1])
+                text = numbers.lookup(word) ?? g.texts.len().to_u32()
+                if text.to_u64() == g.texts.len() { g.texts.push(word.clone()); numbers.insert(word, text) }
+            }
+            if kind is .Name | .TypeName | .Field | .Module | .Text | .Blank {
+                let word = text_of(source[start.to_u64()..end.to_u64()])
+                // Only what is imported is ever read from a string.
+                if kind != .Text || (open.len() > 0 && g.nodes[open[open.len() - 1].0.to_u64()].kind == .Import) {
+                    text = numbers.lookup(word) ?? g.texts.len().to_u32()
+                    if text.to_u64() == g.texts.len() { g.texts.push(word.clone()); numbers.insert(word, text) }
+                }
+            }
+            let at = g.nodes.len().to_u32()
+            g.nodes.push(GoNode { kind, start, end, text })
+            if open.len() > 0 {
+                let (around, last) = open[open.len() - 1]
+                if last == GO_NONE { g.nodes[around.to_u64()].first = at } else { g.nodes[last.to_u64()].next = at }
+                open[open.len() - 1] = (around, at)
+            }
+            open.push((at, GO_NONE))
+            if kind == .Call { g.calls = g.calls + 1 }
+        }
+    }
+    if g.lines.is_empty() { g.lines = line_starts(source) }
+    facts.go = move g
+    if root.to_u64() < facts.go.nodes.len() {
+        let reader = GoReader { source: source.to_vec(), lines: line_starts(source), path: path.clone() }
+        reader.top(mut facts, root)
+    }
+    stopped
+}
+
+/// Binds the names of one file. `names` has what is declared around the current place, innermost last.
+priv struct GoReader { source: Vec<u8>, lines: Vec<i64>, path: str, names: Vec<(u32, u32)> = [], blocks: Vec<u64> = [], depth: u64 = 0 }
+
+/// Deeper trees are left unread, and the file counted as incomplete.
+priv const MAX_GO_DEPTH: u64 = 600
+
+priv fn GoReader.open(mut r: GoReader) { r.blocks.push(r.names.len()) }
+
+priv fn GoReader.close(mut r: GoReader) { let from = r.blocks.pop() ?? 0; r.names.truncate(from) }
+
+priv fn GoReader.declare(mut r: GoReader, mut g: GoFacts, text: u32, source: GoSource) {
+    let at = g.locals.len().to_u32()
+    g.locals.push(source)
+    r.names.push((text, at))
+}
+
+/// Declares what is on the left of `:=`, but for names that the same block already has.
+priv fn GoReader.define(mut r: GoReader, mut g: GoFacts, left: Vec<u32>, sources: Vec<GoSource>) {
+    let from = if r.blocks.is_empty() { 0 } else { r.blocks[r.blocks.len() - 1] }
+    let known = r.names.len()
+    for at in 0..left.len() {
+        let n = g.node(left[at])
+        if n.kind != .Name { continue }
+        let old = [i for i in from..known if r.names[i].0 == n.text]
+        if !old.is_empty() { g.nodes[left[at].to_u64()].bound = r.names[old[old.len() - 1]].1; continue }
+        r.declare(mut g, n.text, sources[at])
+    }
+}
+
+/// Where each of `count` names gets its value from, given what is on the right of `=`.
+priv fn go_values(g: GoFacts, count: u64, right: Vec<u32>, how: GoHow = .Value) -> Vec<GoSource> {
+    [if right.len() == count { GoSource { how, node: right[at], index: 0 } } else if right.len() == 1 { GoSource { how, node: right[0], index: at.to_u32() } } else { GoSource { how: .Unknown, node: GO_NONE, index: 0 } } for at in 0..count]
+}
+
+priv fn GoReader.bind(r: GoReader, mut g: GoFacts, at: u32) {
+    let text = g.node(at).text
+    let i = r.names.len()
+    while i > 0 {
+        i = i - 1
+        if r.names[i].0 == text { g.nodes[at.to_u64()].bound = r.names[i].1; return }
+    }
+    g.nodes[at.to_u64()].bound = GO_OUTER
+}
+
+/// Whether `:=` is what stands between two places.
+priv fn GoReader.is_defining(r: GoReader, from: u32, to: u32) -> bool {
+    let at = from.to_u64()
+    while at + 1 < to.to_u64() { if r.source[at] == ':' && r.source[at + 1] == '=' { return true }; at = at + 1 }
+    false
+}
+
+priv fn GoReader.walk_all(mut r: GoReader, mut facts: FileFacts, at: u32) { for kid in facts.go.kids(at) { r.walk(mut facts, kid) } }
+
+priv fn GoReader.walk(mut r: GoReader, mut facts: FileFacts, at: u32) {
+    if r.depth >= MAX_GO_DEPTH { facts.syntax_errors = true; return }
+    r.depth = r.depth + 1
+    let kind = facts.go.node(at).kind
+    match kind {
+        .Name | .TypeName | .Module => r.bind(mut facts.go, at)
+        .Function | .Method | .FunctionLiteral => r.function(mut facts, at)
+        .Block | .If | .For | .Switch | .Case | .CommCase | .Select => { r.open(); r.walk_all(mut facts, at); r.close() }
+        .TypeSwitch => r.type_switch(mut facts, at)
+        .ShortVar | .Range | .Receive => r.assignment(mut facts, at, kind)
+        .VarDecl | .ConstDecl => r.values(mut facts, at, true)
+        .TypeDecl => for spec in go_specs(facts.go, at) {
+            let name = facts.go.node(facts.go.node(spec).first).text
+            r.declare(mut facts.go, name, GoSource { how: .Type, node: spec, index: 0 })
+            r.type_spec(mut facts, spec)
+        }
+        .TypeSpec | .Alias => r.type_spec(mut facts, at)
+        .TypeParam | .Param | .Variadic => for kid in facts.go.kids(at) { if facts.go.node(kid).kind != .Name { r.walk(mut facts, kid) } }
+        // Long sums lean to the left, one level for each term.
+        .Binary => {
+            let here = at
+            let right: Vec<u32> = []
+            while facts.go.node(here).kind == .Binary && facts.go.node(here).first != GO_NONE {
+                let kids = facts.go.kids(here)
+                for i in 1..kids.len() { right.push(kids[i]) }
+                here = kids[0]
+            }
+            r.walk(mut facts, here)
+            for n in right { r.walk(mut facts, n) }
+        }
+        .Text | .Constant | .Nil | .Field | .Blank | .Dot => ()
+        _ => r.walk_all(mut facts, at)
+    }
+    r.depth = r.depth - 1
+}
+
+/// The declarations in `var a int` or `var ( a int; b int )`.
+priv fn go_specs(g: GoFacts, at: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for kid in g.kids(at) {
+        if g.node(kid).kind is .VarSpec | .ConstSpec | .TypeSpec | .Alias { out.push(kid) } else { out.append_move(go_specs(g, kid)) }
+    }
+    out
+}
+
+/// The names that a specification declares, with where their values come from.
+priv fn go_spec_values(g: GoFacts, spec: u32, before: u32) -> Vec<(u32, GoSource)> {
+    let names = [k for k in g.kids(spec) if g.node(k).kind == .Name]
+    // In `const ( A Kind = iota; B )`, B repeats what A says.
+    let from = if g.node(spec).kind == .ConstSpec && names.len() == g.kids(spec).len() && before != GO_NONE { before } else { spec }
+    let typed = [k for k in g.kids(from) if g.node(k).kind.is_type()]
+    if !typed.is_empty() { return [(name, GoSource { how: .Typed, node: typed[0], index: 0 }) for name in names] }
+    let list = g.kid(from, .Expressions)
+    let sources = go_values(g, names.len(), if list == GO_NONE { [] } else { g.kids(list) })
+    [(names[i], sources[i]) for i in 0..names.len()]
+}
+
+/// The last specification of a group that isn't just names.
+priv fn go_full_spec(g: GoFacts, spec: u32, before: u32) -> u32 { if g.kids(spec).any({ k => g.node(k).kind != .Name }) { spec } else { before } }
+
+priv fn GoReader.values(mut r: GoReader, mut facts: FileFacts, at: u32, local: bool) {
+    let before = GO_NONE
+    for spec in go_specs(facts.go, at) {
+        for kid in facts.go.kids(spec) { if facts.go.node(kid).kind != .Name { r.walk(mut facts, kid) } }
+        if local { for (name, source) in go_spec_values(facts.go, spec, before) { let text = facts.go.node(name).text; r.declare(mut facts.go, text, source) } }
+        before = go_full_spec(facts.go, spec, before)
+    }
+}
+
+priv fn GoReader.type_spec(mut r: GoReader, mut facts: FileFacts, spec: u32) {
+    r.open()
+    r.type_params(mut facts, spec)
+    let kids = facts.go.kids(spec)
+    for i in 1..kids.len() { if facts.go.node(kids[i]).kind != .TypeParams { r.walk(mut facts, kids[i]) } }
+    r.close()
+}
+
+priv fn GoReader.type_params(mut r: GoReader, mut facts: FileFacts, owner: u32) {
+    let list = facts.go.kid(owner, .TypeParams)
+    if list == GO_NONE { return }
+    let index: u32 = 0
+    for param in facts.go.kids(list) {
+        for name in facts.go.kids(param) {
+            if facts.go.node(name).kind != .Name { continue }
+            let text = facts.go.node(name).text
+            r.declare(mut facts.go, text, GoSource { how: .TypeParam, node: owner, index })
+            index = index + 1
+        }
+    }
+    r.walk_all(mut facts, list)
+}
+
+priv fn GoReader.function(mut r: GoReader, mut facts: FileFacts, at: u32) {
+    let kind = facts.go.node(at).kind
+    let kids = facts.go.kids(at)
+    r.open()
+    r.type_params(mut facts, at)
+    let receiver = if kind == .Method { facts.go.kid(at, .Params) } else { GO_NONE }
+    if receiver != GO_NONE && go_receiver(facts.go, at) is .Some(owner) {
+        let base = go_base(facts.go, owner)
+        if facts.go.node(base).kind == .Generic {
+            let index: u32 = 0
+            for argument in facts.go.kids(facts.go.kid(base, .TypeArguments)) {
+                let name = if facts.go.node(argument).kind == .TypeElem { facts.go.node(argument).first } else { argument }
+                let text = facts.go.node(name).text
+                r.declare(mut facts.go, text, GoSource { how: .ReceiverParam, node: owner, index })
+                index = index + 1
+            }
+        }
+    }
+    for kid in kids {
+        let k = facts.go.node(kid).kind
+        if k is .TypeParams | .Block | .Name | .Field { continue }
+        r.walk(mut facts, kid)
+        if k != .Params { continue }
+        for param in facts.go.kids(kid) {
+            let p = facts.go.node(param)
+            if !(p.kind is .Param | .Variadic) { continue }
+            let of = facts.go.last(param)
+            for name in facts.go.kids(param) {
+                if facts.go.node(name).kind != .Name { continue }
+                let text = facts.go.node(name).text
+                r.declare(mut facts.go, text, GoSource { how: if p.kind == .Variadic { .Many } else { .Typed }, node: of, index: 0 })
+            }
+        }
+    }
+    // Parameters and the body are one block: `x, err := f()` can assign to a parameter `err`.
+    let body = facts.go.kid(at, .Block)
+    if body != GO_NONE { r.walk_all(mut facts, body) }
+    r.close()
+}
+
+/// The type of a method's receiver.
+pub fn go_receiver(g: GoFacts, method: u32) -> Option<u32> {
+    let list = g.kid(method, .Params)
+    if list == GO_NONE { return .None }
+    let param = g.kid(list, .Param)
+    if param == GO_NONE { return .None }
+    let of = g.last(param)
+    if g.node(of).kind.is_type() { .Some(of) } else { .None }
+}
+
+/// A type without `*` and parentheses.
+pub fn go_base(g: GoFacts, node: u32) -> u32 {
+    let at = node
+    while g.node(at).kind is .Pointer | .ParenType && g.node(at).first != GO_NONE { at = g.node(at).first }
+    at
+}
+
+priv fn GoReader.assignment(mut r: GoReader, mut facts: FileFacts, at: u32, kind: GoKind) {
+    let kids = facts.go.kids(at)
+    if kids.len() < 2 { r.walk_all(mut facts, at); return }
+    let right = kids[kids.len() - 1]
+    r.walk(mut facts, right)
+    if kind != .ShortVar && !r.is_defining(facts.go.node(kids[0]).end, facts.go.node(right).start) { r.walk(mut facts, kids[0]); return }
+    let left = facts.go.kids(kids[0])
+    let sources = if kind == .Range { [GoSource { how: if i == 0 { .RangeKey } else { .RangeValue }, node: right, index: 0 } for i in 0..left.len()] }
+        else { go_values(facts.go, left.len(), if kind == .ShortVar { facts.go.kids(right) } else { [right] }) }
+    r.define(mut facts.go, left, sources)
+}
+
+priv fn GoReader.type_switch(mut r: GoReader, mut facts: FileFacts, at: u32) {
+    r.open()
+    let kids = facts.go.kids(at)
+    let cases = [k for k in kids if facts.go.node(k).kind is .TypeCase | .Case]
+    let head = [k for k in kids if !(facts.go.node(k).kind is .TypeCase | .Case)]
+    let alias = GO_NONE
+    let value = if head.is_empty() { GO_NONE } else { head[head.len() - 1] }
+    for k in head { if facts.go.node(k).kind == .Expressions && k != value { alias = facts.go.node(k).first } else { r.walk(mut facts, k) } }
+    for c in cases {
+        r.open()
+        let parts = facts.go.kids(c)
+        let types = [p for p in parts if facts.go.node(p).kind.is_type()]
+        for p in types { r.walk(mut facts, p) }
+        if alias != GO_NONE {
+            let one = types.len() == 1 && facts.go.text(types[0]) != "nil"
+            let text = facts.go.node(alias).text
+            r.declare(mut facts.go, text, if one { GoSource { how: .Typed, node: types[0], index: 0 } } else { GoSource { how: .Value, node: value, index: 0 } })
+        }
+        for p in parts { if !facts.go.node(p).kind.is_type() { r.walk(mut facts, p) } }
+        r.close()
+    }
+    r.close()
+}
+
+/// What stands outside functions.
+priv fn GoReader.top(mut r: GoReader, mut facts: FileFacts, at: u32) {
+    for kid in facts.go.kids(at) {
+        match facts.go.node(kid).kind {
+            .Failed => r.top(mut facts, kid)
+            .Package => if facts.go.package.is_empty() { facts.go.package = facts.go.text(facts.go.node(kid).first) }
+            .Function | .Method => { r.function_symbol(mut facts, kid); r.walk(mut facts, kid) }
+            .VarDecl | .ConstDecl => {
+                r.values(mut facts, kid, false)
+                let before = GO_NONE
+                let specs = go_specs(facts.go, kid)
+                for spec in specs {
+                    let kind = facts.go.node(spec).kind
+                    for (name, source) in go_spec_values(facts.go, spec, before) {
+                        let word = facts.go.text(name)
+                        let whole = if specs.len() == 1 { kid } else { spec }
+                        let symbol = r.symbol(mut facts, word, word, if kind == .VarSpec { "variable" } else { "constant" }, whole, facts.go.node(whole).end)
+                        facts.go.decls.push(GoDecl { kind, text: facts.go.node(name).text, node: spec, source, symbol })
+                    }
+                    before = go_full_spec(facts.go, spec, before)
+                }
+            }
+            .TypeDecl => {
+                let specs = go_specs(facts.go, kid)
+                for spec in specs { r.type_symbol(mut facts, spec, if specs.len() == 1 { kid } else { spec }); r.type_spec(mut facts, spec) }
+            }
+            .Import => r.import(mut facts, kid)
+            .Other => for spec in go_imports(facts.go, kid) { r.import(mut facts, spec) }
+            _ => ()
+        }
+    }
+}
+
+priv fn go_imports(g: GoFacts, at: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for kid in g.kids(at) { if g.node(kid).kind == .Import { out.push(kid) } else if g.node(kid).kind == .Other { out.append_move(go_imports(g, kid)) } }
+    out
+}
+
+priv fn GoReader.import(mut r: GoReader, mut facts: FileFacts, spec: u32) {
+    let kids = facts.go.kids(spec)
+    let alias = ""
+    if kids.len() > 1 { alias = match facts.go.node(kids[0]).kind { .Dot => ".", .Blank => "_", _ => facts.go.text(kids[0]) } }
+    let start = facts.go.node(spec).start
+    // Only what runs when the package is loaded matters to who imports it as `_`.
+    facts.imports.push(Import { kind: if alias == "_" { "blank" } else { "import" }, source: unquoted(std.bytes.of_str(facts.go.text(facts.go.last(spec))).view_of()), line: r.line(start), start_byte: start.to_i64() })
+    facts.go.aliases.push(alias)
+}
+
+priv fn GoReader.line(r: GoReader, at: u32) -> i64 { line_at(r.lines.view_of(), at.to_i64()) }
+
+/// Adds a symbol, and returns its number. `_` has none.
+priv fn GoReader.symbol(r: GoReader, mut facts: FileFacts, name: str, qualified: str, kind: str, node: u32, signature_end: u32) -> u32 {
+    if name == "_" || name.is_empty() { return GO_NONE }
+    let n = facts.go.node(node)
+    let shown = std.num.min(signature_end.to_u64(), n.start.to_u64() + 4 * MAX_SIGNATURE)
+    let start_line = r.line(n.start)
+    let end_line = r.line(n.end)
+    facts.symbols.push(Symbol {
+        id: "", name: name.clone(), qualified: qualified.clone(), kind: kind.clone(), signature: shortened(one_line(text_of(r.source[n.start.to_u64()..shown]))),
+        path: r.path.clone(), nested: false, recovered: false, start_line, end_line, start_byte: n.start.to_i64(), end_byte: n.end.to_i64(),
+    })
+    (facts.symbols.len() - 1).to_u32()
+}
+
+priv fn GoReader.function_symbol(r: GoReader, mut facts: FileFacts, at: u32) {
+    let kind = facts.go.node(at).kind
+    let name = facts.go.kid(at, if kind == .Method { .Field } else { .Name })
+    if name == GO_NONE { return }
+    let word = facts.go.text(name)
+    let owner = if kind == .Method { go_receiver(facts.go, at) ?? GO_NONE } else { GO_NONE }
+    let qualified = word.clone()
+    if owner != GO_NONE {
+        let base = go_base(facts.go, owner)
+        if facts.go.node(base).kind == .Generic { base = facts.go.node(base).first }
+        qualified = "${facts.go.text(base)}.$word"
+    }
+    let body = facts.go.kid(at, .Block)
+    let symbol = r.symbol(mut facts, word, qualified, if kind == .Method { "method" } else { "function" }, at, facts.go.node(if body == GO_NONE { at } else { body }).start)
+    if body == GO_NONE && symbol != GO_NONE { facts.symbols[symbol.to_u64()].signature = shortened(one_line(text_of(r.source[facts.go.node(at).start.to_u64()..facts.go.node(at).end.to_u64()]))) }
+    facts.go.decls.push(GoDecl { kind, text: facts.go.node(name).text, node: at, source: GoSource { how: .Unknown, node: GO_NONE, index: 0 }, owner, symbol })
+}
+
+priv fn GoReader.type_symbol(r: GoReader, mut facts: FileFacts, spec: u32, whole: u32) {
+    let name = facts.go.node(spec).first
+    let word = facts.go.text(name)
+    let of = facts.go.last(spec)
+    let kind = facts.go.node(of).kind
+    let fields = facts.go.kid(of, .Fields)
+    let end = match kind { .Struct => facts.go.node(if fields == GO_NONE { of } else { fields }).start, .Interface => facts.go.node(of).start + 9, _ => facts.go.node(whole).end }
+    let symbol = r.symbol(mut facts, word, word, match kind { .Struct => "struct", .Interface => "interface", _ => "type" }, whole, end)
+    let owner = facts.go.decls.len().to_u32()
+    facts.go.decls.push(GoDecl { kind: facts.go.node(spec).kind, text: facts.go.node(name).text, node: spec, source: GoSource { how: .Type, node: spec, index: 0 }, symbol })
+    if kind != .Interface { return }
+    for m in facts.go.kids(of) {
+        if facts.go.node(m).kind != .MethodElem { continue }
+        let method = facts.go.node(m).first
+        let called = facts.go.text(method)
+        let number = r.symbol(mut facts, called, "$word.$called", "method", m, facts.go.node(m).end)
+        facts.go.decls.push(GoDecl { kind: .MethodElem, text: facts.go.node(method).text, node: m, source: GoSource { how: .Unknown, node: GO_NONE, index: 0 }, owner, symbol: number })
+    }
+}
+
+/// Gives every symbol its identifier. They are in source order already.
+pub fn name_go_symbols(mut symbols: Vec<Symbol>) {
+    let seen = Map.new<str, u64>()
+    for s in mut symbols {
+        let count = (seen.lookup(s.qualified) ?? 0) + 1
+        seen.insert(s.qualified.clone(), count)
+        s.id = "${s.path}#${s.qualified}${if count == 1 { "" } else { "~$count" }}"
+    }
+}

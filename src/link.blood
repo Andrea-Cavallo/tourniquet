@@ -101,6 +101,8 @@ pub struct Linker {
     priv types: Set<str>
     priv values: Set<str>
     priv effects: Effects
+    /// What the Go files declare. They have no part in the rest.
+    priv go: GoWorld = GoWorld {}
     /// What imports depend on beyond the indexed files: see `KnownFiles.on_disk`.
     pub probes: Map<str, str>
 }
@@ -156,6 +158,7 @@ pub fn Linker.link(mut l: Linker, root: str, configs: Vec<str>, same_files: bool
     }
     if !same_files { l.probes = Map.new<str, str>() }
     for (path, seen) in known.probes.entries() { l.probes.insert(path.clone(), seen.clone()) }
+    l.go = GoWorld.new(l.files.view_of(), l.modules.view_of())
     for at in 0..l.files.len() { l.add_methods(at); l.add_flows(at); l.add_results(at) }
     // A member can belong to something that is itself found through a member.
     while true {
@@ -192,6 +195,7 @@ priv fn import_key(source: str, required: bool) -> str { if required { "\n$sourc
 priv fn member_key(owner: str, name: str, instance: bool) -> str { if instance { "$owner\n$name" } else { "$owner\t$name" } }
 
 priv fn Linker.add_methods(mut l: Linker, file: u64) {
+    if is_go(l.files[file].path) { return }
     let m = l.modules[file]
     let names = l.files[file].facts.names
     let found: Vec<(str, str)> = []
@@ -388,6 +392,7 @@ pub fn Linker.import_target(l: Linker, file: u64, source: str, required: bool) -
 
 /// Every call in one file, and every other use of a definition of this repository.
 pub fn Linker.relations(l: Linker, file: u64) -> Vec<Relation> {
+    if is_go(l.files[file].path) { return l.go.relations(l.files.view_of(), l.modules.view_of(), file) }
     let facts = l.files[file].facts
     let out: Vec<Relation> = []
     let called: Set<i64> = Set.new<i64>()

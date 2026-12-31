@@ -37,6 +37,7 @@ pub struct KnownFiles {
     priv aliases: Map<str, Vec<Alias>>
     /// The aliases in `PROJECT_FILE`.
     priv project: Vec<Alias>
+    go: GoModules = GoModules {}
     /// What `on_disk` found.
     pub probes: Map<str, str>
 }
@@ -62,7 +63,7 @@ pub const PROJECT_FILE: str = ".tourniquet.json"
 /// Whether the file can say where imports lead.
 pub fn is_config(path: str) -> bool {
     let name = std.path.file_name_in(.Posix, path) ?? ""
-    name == "package.json" || ((name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json"))
+    name is "package.json" | "go.mod" | "go.work" || ((name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json"))
 }
 
 pub fn KnownFiles.new(root: str, files: [IndexedFile], configs: Vec<str>) -> KnownFiles needs { std.sys.Fs } {
@@ -76,6 +77,7 @@ pub fn KnownFiles.new(root: str, files: [IndexedFile], configs: Vec<str>) -> Kno
         known.folded.insert(std.text.lower(f.path), f.path.clone())
     }
     for path in configs { let _ = known.configs.insert(path.clone()) }
+    if files.any({ f => is_go(f.path) }) { known.go = GoModules.new(root, files, configs) }
     if known.configs.contains(PROJECT_FILE) && read_config(root, PROJECT_FILE) is .Some(json) && member_value(json, "resolver") is .Some(resolver) {
         for a in alias_list(member_value(resolver, "aliases"), "") {
             known.project.push(a.clone())
@@ -93,6 +95,7 @@ priv fn below(path: str) -> str { if path.ends_with("/") { "$path*" } else { "$p
 /// Then come the aliases of `PROJECT_FILE`, `tsconfig.json` and `jsconfig.json`, and the packages kept in
 /// the repository. Every other name is external, aliases from a bundler's own configuration included.
 pub fn resolve_import(root: str, importer: str, source: str, required: bool, mut known: KnownFiles) -> Resolution needs { std.sys.Fs } {
+    if is_go(importer) { return known.go.resolve(importer, source) }
     let folder = std.path.parent(importer) ?? ""
     known.from_typed = known.typed && (dialect_of(importer) ?? .JavaScript).is_typed()
     if source == "." || source == ".." || source.starts_with("./") || source.starts_with("../") { return known.find(root, folder, source, SUFFIXES) }
@@ -199,9 +202,9 @@ pub fn kind_on_disk(root: str, path: str) -> str needs { std.sys.Fs } {
     try { if std.sys.Fs.stat(full)?.kind == .File { "file" } else { "other" } } catch { std.sys.IoError { .. } => "other" }
 }
 
-priv fn Resolution.none() -> Resolution { Resolution { status: "unresolved", target: "" } }
+pub fn Resolution.none() -> Resolution { Resolution { status: "unresolved", target: "" } }
 
-priv fn Resolution.external() -> Resolution { Resolution { status: "external", target: "" } }
+pub fn Resolution.external() -> Resolution { Resolution { status: "external", target: "" } }
 
 /// Node's own modules win over a package of the same name.
 priv const BUILTINS: str = " assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib assert/strict dns/promises fs/promises inspector/promises path/posix path/win32 readline/promises stream/consumers stream/promises stream/web timers/promises util/types "

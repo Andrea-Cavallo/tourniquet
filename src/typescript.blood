@@ -2,17 +2,19 @@ namespace tourniquet
 
 /// The grammar a file is read with.
 @derive(Copy, Eq)
-pub enum Dialect { JavaScript, TypeScript, Tsx }
+pub enum Dialect { JavaScript, TypeScript, Tsx, Go }
 
-pub fn Dialect.is_typed(d: Dialect) -> bool { d != .JavaScript }
+pub fn Dialect.is_typed(d: Dialect) -> bool { d is .TypeScript | .Tsx }
 
 /// As stored in the index.
-pub fn Dialect.language(d: Dialect) -> str { if d.is_typed() { "typescript" } else { "javascript" } }
+pub fn Dialect.language(d: Dialect) -> str { match d { .JavaScript => "javascript", .Go => "go", _ => "typescript" } }
 
-pub const EXTENSIONS: [(str, Dialect); 8] = [
+pub const EXTENSIONS: [(str, Dialect); 9] = [
     (".js", .JavaScript), (".jsx", .JavaScript), (".mjs", .JavaScript), (".cjs", .JavaScript),
-    (".ts", .TypeScript), (".mts", .TypeScript), (".cts", .TypeScript), (".tsx", .Tsx),
+    (".ts", .TypeScript), (".mts", .TypeScript), (".cts", .TypeScript), (".tsx", .Tsx), (".go", .Go),
 ]
+
+pub fn is_go(path: str) -> bool { path.ends_with(".go") }
 
 /// Nothing for a file that isn't indexed.
 pub fn dialect_of(path: str) -> Option<Dialect> {

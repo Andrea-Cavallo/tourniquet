@@ -1,0 +1,117 @@
+namespace tourniquet
+
+/// What a node was already counted as.
+@derive(Copy, Eq)
+priv enum GoMark { None, Done, MaybeField }
+
+/// Every call in one Go file, and every other use of a definition of this repository.
+pub fn GoWorld.relations(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64) -> Vec<Relation> {
+    let g = files[file].facts.go
+    let out: Vec<Relation> = []
+    let memo = GoMemo {}
+    let marks = Vec.filled<GoMark>(g.nodes.len(), .None)
+    let sites: Vec<CallSite> = []
+    let values: Vec<(GoValue, str)> = []
+    // Nodes are in source order, and what is around one comes first.
+    for at in 0..g.nodes.len() {
+        let n = g.nodes[at]
+        let node = at.to_u32()
+        if marks[at] == .Done { continue }
+        match n.kind {
+            .Composite => w.mark_keys(files, modules, file, g.last(node), w.type_at(files, modules, file, n.first, mut memo), mut marks, mut memo)
+            .Call | .Conversion => {
+                let named = go_called(g, n.first)
+                let value = w.value(files, modules, file, n.first, mut memo)
+                // `T(x)` and `len(x)` run nothing of the repository.
+                if value.kind.form == .Type || value.method == "builtin" { continue }
+                let of = g.node(named)
+                if of.kind is .Name | .TypeName | .Selector | .Qualified { marks[named.to_u64()] = .Done }
+                let callee = if of.kind is .Selector | .Qualified { g.text(g.last(named)) } else if of.kind is .Name | .TypeName { g.text(named) } else { "" }
+                if of.kind == .FunctionLiteral { continue }
+                if callee.is_empty() { value = GoValue.none("computed") }
+                sites.push(CallSite { caller: "", callee, receiver: go_receiver_text(g, named), line: 0, start_byte: n.start.to_i64(), end_byte: n.end.to_i64(), callee_end: of.end.to_i64() })
+                values.push((value, "call"))
+            }
+            .Selector => {
+                let name = g.text(g.last(node))
+                let value = w.value(files, modules, file, node, mut memo)
+                let possible = value.method is "unknown_receiver" | "unknown_member" && w.callables.contains(name)
+                if value.ids.is_empty() && !possible { continue }
+                sites.push(CallSite { caller: "", callee: name, receiver: go_receiver_text(g, node), line: 0, start_byte: n.start.to_i64(), end_byte: n.end.to_i64(), callee_end: n.end.to_i64() })
+                values.push((value, "reference"))
+            }
+            .Name | .TypeName | .Qualified => {
+                if n.kind != .Qualified && n.bound != GO_OUTER { continue }
+                // `new(v.field)` reads like `new(pkg.Type)`.
+                if n.kind == .Qualified && g.node(n.first).bound != GO_OUTER { continue }
+                let name = g.text(if n.kind == .Qualified { g.last(node) } else { node })
+                let group: Option<u64> = if n.kind == .Qualified { match w.package_called(files, modules, file, g.text(n.first)) { .Some(folder) => w.offered(files, file, folder, name), .None => .None } }
+                    else { w.outer(files, modules, file, name) }
+                if n.kind == .Qualified { for kid in g.kids(node) { marks[kid.to_u64()] = .Done } }
+                let .Some(known) = group else { continue }
+                let ids = [go_id(files, place) for place in w.seen_from(files, file, known)]
+                let field = marks[at] == .MaybeField
+                sites.push(CallSite { caller: "", callee: name, receiver: if n.kind == .Qualified { g.text(n.first) } else { "" }, line: 0, start_byte: n.start.to_i64(), end_byte: n.end.to_i64(), callee_end: n.end.to_i64() })
+                values.push((GoValue { kind: go_unknown(), unsure: field || ids.len() > 1, ids, method: if n.kind == .Qualified { "import" } else { "scope" } }, "reference"))
+            }
+            _ => ()
+        }
+    }
+    assign_callers(files[file].path, files[file].facts.symbols.view_of(), mut sites)
+    for at in 0..sites.len() {
+        sites[at].line = line_at(g.lines.view_of(), sites[at].start_byte)
+        relate_go(mut out, sites[at], values[at].1, values[at].0)
+    }
+    out
+}
+
+priv fn relate_go(mut out: Vec<Relation>, site: CallSite, kind: str, value: GoValue) {
+    let ids = [id.clone() for id in value.ids if !id.is_empty()]
+    if ids.is_empty() { out.push(Relation { site: site.clone(), kind: kind.clone(), status: "unresolved", method: value.method.clone(), target: "" }); return }
+    let certain = ids.len() == 1 && !value.unsure
+    let method = if certain || value.method is "interface" | "many_implementations" { value.method.clone() } else if ids.len() > 1 { "several_definitions" } else { "reassigned" }
+    for id in ids { out.push(Relation { site: site.clone(), kind: kind.clone(), status: if certain { "resolved" } else { "ambiguous" }, method: method.clone(), target: id.clone() }) }
+}
+
+/// The name or selector that says what is called, without parentheses and type arguments.
+priv fn go_called(g: GoFacts, function: u32) -> u32 {
+    let at = function
+    while g.node(at).kind is .Paren | .Index | .Instance | .Generic && g.node(at).first != GO_NONE { at = g.node(at).first }
+    at
+}
+
+/// What stands before the last dot, when it is only names. The dots are all there is between them.
+priv fn go_receiver_text(g: GoFacts, node: u32) -> str {
+    if g.node(node).kind == .Qualified { return g.text(g.node(node).first) }
+    if g.node(node).kind != .Selector { return "" }
+    let of = g.node(node).first
+    match g.node(of).kind {
+        .Name => g.text(of)
+        .Selector => { let around = go_receiver_text(g, of); if around.is_empty() || around == "(expression)" { "(expression)" } else { shortened("$around.${g.text(g.last(of))}") } }
+        _ => "(expression)"
+    }
+}
+
+/// Keys of a struct literal are fields, whatever else has their name.
+pub fn GoWorld.mark_keys(w: GoWorld, files: [IndexedFile], modules: [Module], file: u64, body: u32, of: GoType, mut marks: Vec<GoMark>, mut memo: GoMemo) {
+    let g = files[file].facts.go
+    if g.node(body).kind != .Literal { return }
+    let (inner, owner, args) = w.underlying(files, modules, w.pointed(files, modules, of, mut memo), mut memo)
+    for item in g.kids(body) {
+        let kids: Vec<u32> = if g.node(item).kind == .Keyed { g.kids(item) } else { [item] }
+        if kids.is_empty() { continue }
+        let key = g.node(kids[0]).first
+        let keyed = kids.len() == 2
+        if keyed && key != GO_NONE && g.node(key).kind == .Name && !(inner.form is .List | .Map) { marks[key.to_u64()] = if inner.form == .Struct { .Done } else { .MaybeField } }
+        let part = match inner.form {
+            .List => inner.arg(0)
+            .Map => inner.arg(1)
+            .Struct => if keyed && key != GO_NONE { w.member(files, modules, file, inner, g.text(key), mut memo).kind.with(owner, args) } else { go_unknown() }
+            _ => go_unknown()
+        }
+        // `[]T{{a: 1}}` leaves the type of the inner literals out.
+        let value = g.node(kids[kids.len() - 1]).first
+        if value != GO_NONE && g.node(value).kind == .Literal { w.mark_keys(files, modules, file, value, part, mut marks, mut memo) }
+        if keyed && key != GO_NONE && g.node(key).kind == .Literal { w.mark_keys(files, modules, file, key, inner.arg(0), mut marks, mut memo) }
+    }
+}

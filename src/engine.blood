@@ -145,7 +145,7 @@ priv fn Indexer.report(x: Indexer, saved: Saved) -> IndexReport {
                 report.files = report.files + 1
                 report.symbols = report.symbols + file.facts.symbols.len()
                 report.imports = report.imports + file.facts.imports.len()
-                report.calls = report.calls + file.facts.calls.len()
+                report.calls = report.calls + file.facts.calls.len() + file.facts.go.calls
             }
         }
     }
