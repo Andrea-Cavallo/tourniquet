@@ -2,7 +2,7 @@
 
 # tourniquet
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![CI](https://github.com/Andrea-Cavallo/tourniquet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Andrea-Cavallo/tourniquet/actions/workflows/ci.yml) [![Language: Blood](https://img.shields.io/badge/language-Blood-red.svg)](https://github.com/anomalyco/blood) [![MCP compatible](https://img.shields.io/badge/MCP-compatible-purple.svg)](#connect-an-ai-agent-mcp)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![CI](https://github.com/Andrea-Cavallo/tourniquet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Andrea-Cavallo/tourniquet/actions/workflows/ci.yml) [![Language: Blood](https://img.shields.io/badge/language-Blood-red.svg)](https://github.com/anomalyco/blood) [![MCP compatible](https://img.shields.io/badge/MCP-compatible-purple.svg)](#connect-an-ai-agent-mcp) [![HOL Blood scan](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fblood%2Fawesome-tourniquet)](https://hol.org/registry/blood-lang/awesome-tourniquet/trust)
 
 **A local code index that helps AI coding agents find definitions, callers and the impact of a change.**
 
