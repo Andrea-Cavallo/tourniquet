@@ -69,7 +69,7 @@ pub fn watch_repository(root: str) needs { std.os.Libc, std.sys.Clock, std.sys.E
     }
 }
 
-pub fn open_watcher(root: str) -> watch.Watch needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+pub fn open_watcher(root: str) -> watch.Watch needs { std.os.Libc, std.sys.Fs } fails { Failure, std.sys.IoError } {
     let config = watch.Config.new()
     config.coalesce_ms = GATHER_MS
     // Writing the index must not count as a change. Other ignored files only cost a needless

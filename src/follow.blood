@@ -29,12 +29,12 @@ pub linear struct Follower {
 
 /// Follows nothing, and always asks to read everything, where markers weren't measured: `watch` needs
 /// one handle per folder on Linux, and macOS delays its events.
-pub fn Follower.open(root: str) -> Follower needs { std.sys.Clock, std.sys.Fs } {
+pub fn Follower.open(root: str) -> Follower needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
     let watcher: Option<watch.Watch> = if std.os.target() == .Windows { attached(root) } else { .None }
     Follower { watcher: move watcher, id: "${std.sys.Clock.now()}", marks: 0, news: .None, recent: Map.new<str, u64>(), settled: 0 }
 }
 
-priv fn attached(root: str) -> Option<watch.Watch> needs { std.sys.Fs } {
+priv fn attached(root: str) -> Option<watch.Watch> needs { std.os.Libc, std.sys.Fs } {
     let config = watch.Config.new()
     // Waiting for more events would delay every answer.
     config.coalesce_ms = 0
@@ -44,7 +44,7 @@ priv fn attached(root: str) -> Option<watch.Watch> needs { std.sys.Fs } {
     .None
 }
 
-pub fn Follower.close(move f: Follower) needs { std.sys.Fs } {
+pub fn Follower.close(move f: Follower) needs { std.os.Libc, std.sys.Fs } {
     let Follower { watcher, .. } = move f
     drop_watcher(move watcher)
 }
@@ -87,7 +87,7 @@ priv fn Follower.catch_up(mut f: Follower, root: str) -> Option<Vec<str>> needs 
     seen
 }
 
-priv fn drop_watcher(move w: Option<watch.Watch>) needs { std.sys.Fs } {
+priv fn drop_watcher(move w: Option<watch.Watch>) needs { std.os.Libc, std.sys.Fs } {
     match move w { .Some(it) => watch.Watch.close(move it), .None => () }
 }
 

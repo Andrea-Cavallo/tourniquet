@@ -35,14 +35,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Blood
         if: runner.os != 'Windows'
-        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
+        uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
       # The action above doesn't support Windows.
       - name: Install Blood (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          BLOOD_VERSION: 0.0.28
-          BLOOD_SHA256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+          BLOOD_VERSION: 0.0.30
+          BLOOD_SHA256: cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
         run: |
           $zip = "$env:RUNNER_TEMP/blood.zip"
           Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip

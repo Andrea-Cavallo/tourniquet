@@ -4,7 +4,7 @@ Thanks for helping improve tourniquet. Bug reports, documentation fixes and code
 
 ## Set up, build and test
 
-Install [Blood](https://github.com/anomalyco/blood) `0.0.28`, the version pinned in `package.blood`. On Windows, you also need Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK.
+Install [Blood](https://github.com/anomalyco/blood) `0.0.30`, the version pinned in `package.blood`. On Windows, you also need Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK.
 
 ```sh
 blood build

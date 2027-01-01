@@ -180,7 +180,7 @@ pub fn go_kinds(language: tree_sitter_typescript.Language) -> Vec<GoKind> {
 /// Adds one parse to `facts`. Returns the byte where the parser gave up, if it did.
 pub fn read_go(mut facts: FileFacts, kinds: Vec<GoKind>, query: tree_sitter_typescript.Query, language: tree_sitter_typescript.Language, tree: tree_sitter_typescript.Tree, path: str, source: [u8]) -> Option<u64> {
     let cursor = tree_sitter_typescript.query_cursor_new()
-    tree_sitter_typescript.query_cursor_exec_root(mut cursor, tree)
+    tree_sitter_typescript.query_cursor_exec(mut cursor, tree)
     let g = std.mem.replace(mut facts.go, GoFacts {})
     let numbers = Map.new<str, u32>()
     for at in 0..g.texts.len() { numbers.insert(g.texts[at].clone(), at.to_u32()) }

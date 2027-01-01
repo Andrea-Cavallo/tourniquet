@@ -22,7 +22,7 @@ Download the archive for your system from [Releases](https://github.com/Andrea-C
 
 ## Build from source
 
-Requires [Blood](https://github.com/anomalyco/blood) `0.0.28`; on Windows, also Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK.
+Requires [Blood](https://github.com/anomalyco/blood) `0.0.30`; on Windows, also Clang 16+, `lld-link`, MSVC C++ Build Tools and the Windows SDK.
 
 ```sh
 blood build
