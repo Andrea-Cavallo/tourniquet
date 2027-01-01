@@ -249,7 +249,7 @@ priv fn Extractor.scan(mut x: Extractor, grammar: u64, path: str, source: [u8], 
     if g.dialect == .Go { return read_go(mut facts, g.kinds, g.query, g.language, tree, path, source) }
     facts.names.scan(g.names_query, g.language, tree, source)
     let cursor = tree_sitter_typescript.query_cursor_new()
-    tree_sitter_typescript.query_cursor_exec_root(mut cursor, tree)
+    tree_sitter_typescript.query_cursor_exec(mut cursor, tree)
     let stopped: Option<u64> = .None
     let loads: Set<i64> = Set.new<i64>()
     while tree_sitter_typescript.query_cursor_next_match(mut cursor, g.query, tree, g.language) is .Some(m) {

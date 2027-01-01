@@ -273,7 +273,7 @@ priv fn NameMatch.read(query: tree_sitter_typescript.Query, source: [u8], captur
 /// Collects one parse's names into `names`. Call `finish` after the last one.
 pub fn Names.scan(mut names: Names, query: tree_sitter_typescript.Query, language: tree_sitter_typescript.Language, tree: tree_sitter_typescript.Tree, source: [u8]) {
     let cursor = tree_sitter_typescript.query_cursor_new()
-    tree_sitter_typescript.query_cursor_exec_root(mut cursor, tree)
+    tree_sitter_typescript.query_cursor_exec(mut cursor, tree)
     // One identifier can match as a plain declaration and as an import: the import says more.
     let declared: Map<i64, u64> = Map.new<i64, u64>()
     while tree_sitter_typescript.query_cursor_next_match(mut cursor, query, tree, language) is .Some(found) {

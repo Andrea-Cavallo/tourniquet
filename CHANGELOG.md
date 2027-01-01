@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Existing indexes are rebuilt by `index`.
+- Requires Blood 0.0.30. Existing indexes are rebuilt by `index`.
 
 ## [0.2.0] - 2026-12-30
 
