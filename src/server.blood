@@ -102,11 +102,24 @@ priv fn Live.follow(mut l: Live, mut db: bsqlite.Database, mut follower: Followe
     if (try l.catch_up(mut db)).is_ok() { follower.settle(l.touched is .None) }
 }
 
+/// Writes the index to disk and takes it in memory.
+priv fn Live.build(mut l: Live, mut db: bsqlite.Database) -> IndexReport needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
+    let report = l.indexer.update()?
+    l.indexer.refresh(mut db, .Some(report.revision))?
+    l.loaded = true
+    report
+}
+
 /// Makes the index in memory follow the files, taking it from nothing the first time.
 priv fn Live.catch_up(mut l: Live, mut db: bsqlite.Database) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { Failure } {
     if l.loaded {
         l.indexer.refresh(mut db, .None, l.touched)?
         l.refreshed = true
+        return
+    }
+    // Only a repository gets an index unasked: a client may start this in a home folder.
+    if (is_git_root(l.root) || (std.sys.Fs.exists(index_path(l.root)) ?? false)) && !has_index(l.root)? {
+        let _ = l.build(mut db)?
         return
     }
     let (saved, outdated) = with_outdated<i64>(l.root) { mut _db, meta => .Ok(meta.revision) }?
@@ -172,10 +185,7 @@ priv fn call_tool(mut live: Live, mut db: bsqlite.Database, call: mcp.Tool.Call)
         match call.name {
             "index" => {
                 let _ = decode_args<IndexArgs>(call)?
-                let report = live.indexer.update()?
-                live.indexer.refresh(mut db, .Some(report.revision))?
-                live.loaded = true
-                mcp.Tool.Result.structured(report)?
+                mcp.Tool.Result.structured(live.build(mut db)?)?
             }
             "map" => {
                 let args = decode_args<MapArgs>(call)?

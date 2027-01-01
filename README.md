@@ -43,6 +43,8 @@ tourniquet impact src/auth.js#verifyToken --depth 3
 tourniquet impact --diff
 ```
 
+In a subfolder, commands work on the whole repository: the nearest folder above with an index or a `.git`. Paths always start from there, and a line on stderr says so. A repository in your home folder itself counts only when you are in that folder. The index keeps itself out of Git.
+
 ## Connect an AI agent (MCP)
 
 From your repository root, register tourniquet as a stdio MCP server in your agent, using this command:
@@ -53,8 +55,8 @@ tourniquet mcp
 
 Exposed tools: `index`, `map`, `symbol`, `search`, `callers`, `callees`, `impact`.
 
-Use an absolute executable path and start the server in the repository to index. Run
-`index` once for a new repository. Use `map` to pick a file and definition, then pass
+Use an absolute executable path and start the server in the repository to index, or in one
+of its folders. In a Git repository the first question makes the index; elsewhere run `index` once. Use `map` to pick a file and definition, then pass
 the same identifier (for example `lib/math.js#area`) to `symbol` as `name` and to
 `impact` as `target`. Close stdin to save pending edits.
 
@@ -202,8 +204,8 @@ Still to measure:
 
 | What you see | What to do |
 | --- | --- |
-| `no index here` | Run `tourniquet index` in the repository root. |
-| `this index comes from another version` | Run `tourniquet index`: it builds a new one. An index only works with the version that made it, and nothing in `.tourniquet/` needs to be kept. |
+| `no index here` | Run `tourniquet index` in the repository. |
+| `this index comes from another version` | Run `tourniquet index`: it builds a new one (over MCP this happens by itself). An index only works with the version that made it, and nothing in `.tourniquet/` needs to be kept. |
 | 0 files indexed | Only JavaScript, TypeScript and Go are read, and files ignored by Git are skipped. |
 | A caller is missing | Look at `--possible`, then at [Current limits](#current-limits). |
 | The agent doesn't see the tools | Use an absolute path to the executable and start the agent in the repository root. |

@@ -192,3 +192,23 @@ test "map caps symbols per file by default and honors --max-symbols" {
         }
     }
 }
+
+test "a subfolder uses the index of its repository, and not that of another one around it" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tourniquet-cli")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.path.resolve(dir.path())?
+        put(root, "src/deep/a.js", "function area() {}\n")?
+        let deep = std.path.join(root, "src/deep")
+        assert find_root(deep, "") == deep
+        let _ = index_repository(root)?
+        assert std.path.resolve(find_root(deep, ""))? == root
+        assert find_root(root, "") == root
+        assert std.sys.Fs.read(std.path.join(root, "$INDEX_DIR/.gitignore"))?.into_str_lossy() == "*\n"
+        assert find_root(deep, root) == deep
+        assert find_root(root, root) == root
+        // A worktree or submodule has a file by that name.
+        put(root, "src/.git", "gitdir: elsewhere\n")?
+        assert std.path.resolve(find_root(deep, ""))? == std.path.resolve(std.path.join(root, "src"))?
+    }
+}

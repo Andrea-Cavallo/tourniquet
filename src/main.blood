@@ -6,7 +6,7 @@ pub const VERSION: str = "0.2.0"
 @derive(cli.Command)
 @cli.Command(name: "tourniquet", after_help: "Exit status: 0 found or done, 1 nothing found, 2 error.")
 pub enum Cli {
-    /// Create or update the index of the repository in this folder.
+    /// Create or update the index of the repository this folder is in.
     Index {
         @cli.Command(help: "Print JSON")
         json: bool,
@@ -105,7 +105,12 @@ pub enum Cli {
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try {
-        provide { std.os.Libc, std.tasks.PoolTasks } { run(".", std.os.args())? }
+        let args = std.os.args()
+        let home = std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? ""
+        let root = find_root(".", home)
+        // `a.js` means the one in `root`, which may not be the one the user sees.
+        if root != "." && !args.is_empty() && args[0] != "mcp" && !args[0].starts_with("-") { std.sys.Stdio.eprintln("tourniquet: paths start from $root") }
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(root, args)? }
     } catch {
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("tourniquet: can't write to $path"); 2 }
     }
