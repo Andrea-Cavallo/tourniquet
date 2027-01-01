@@ -96,3 +96,31 @@ test "MCP tools have plain schemas, and a page size out of range is brought back
         }
     }
 }
+
+test "MCP makes a missing or old index by itself, but only in a repository" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        for (name, git, old) in [("git", true, false), ("old", false, true), ("plain", false, false)] {
+            let dir = std.r#test.TempDir.with_prefix("tourniquet-mcp")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = dir.path().clone()
+            put(root, "a.js", "function area() {}\n")?
+            if git { std.sys.Fs.make_dir_all(std.path.join(root, ".git"))? }
+            if old {
+                let _ = index_repository(root)?
+                let db = open_index(index_path(root), .Write, std.time.seconds(1))?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("UPDATE metadata SET value = '0' WHERE key = 'schema'")?
+            }
+            provide { std.sys.Stdio.Capture } {
+                feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+                feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"symbol","arguments":{"name":"area"}}}"#)
+                serve(root)?
+                let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+                assert lines[1].contains(if name == "plain" { "no index here" } else { "\"total\":1" })
+                assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+            }
+            assert has_index(root)? == (name != "plain")
+        }
+    }
+}

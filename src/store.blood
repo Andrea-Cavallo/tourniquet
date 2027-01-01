@@ -84,6 +84,27 @@ CREATE INDEX relations_target ON relations (target);
 
 pub fn index_path(root: str) -> str { std.path.join(std.path.join(root, INDEX_DIR), "index.db") }
 
+pub fn is_git_root(folder: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(folder, ".git")) ?? false }
+
+/// The repository that `start` is in: the nearest folder, going up, with an index or a `.git`.
+/// `start` itself when there is none. Nothing below `home` belongs to a repository of settings kept there.
+pub fn find_root(start: str, home: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let first = try { std.path.resolve(start)? } catch { std.sys.IoError { .. } => return start.clone() }
+    let top = if home.is_empty() { "" } else { try { std.path.resolve(home)? } catch { std.sys.IoError { .. } => home.clone() } }
+    let folder = first.clone()
+    while true {
+        if folder == top && folder != first { break }
+        if is_git_root(folder) || (std.sys.Fs.exists(index_path(folder)) ?? false) {
+            return if folder == first { start.clone() } else { folder }
+        }
+        let .Ok(up) = try std.path.parent_in(flavor, folder) else { break }
+        if up == folder { break }
+        folder = up
+    }
+    start.clone()
+}
+
 /// Opening to write checks the whole database first, which takes longer than most updates. `WriteAgain` skips that: only for a process that already did it, because an
 /// index can come with a repository someone else made.
 @derive(Copy, Eq)
@@ -138,7 +159,11 @@ priv struct Changes {
 /// the index: whoever is reading keeps the old one, and an update cut short leaves it as it was.
 /// `access` is `.WriteAgain` if this process wrote the index last.
 pub fn save_index(root: str, linker: Linker, found: Discovery, access: Access) -> Saved needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bsqlite.Error } {
-    std.sys.Fs.make_dir_all(std.path.join(root, INDEX_DIR))?
+    let folder = std.path.join(root, INDEX_DIR)
+    std.sys.Fs.make_dir_all(folder)?
+    // Keeps the index out of commits without touching the repository's own ignore file.
+    let ignore = std.path.join(folder, ".gitignore")
+    if !std.sys.Fs.exists(ignore)? { std.sys.write_text(ignore, "*\n")? }
     // Everything slow comes before the database is open, and with it locked.
     let (rows, count) = all_rows(linker, Map.new<str, str>())
     let now = Metadata { revision: 0, unsupported: found.unsupported, unread: found.errors.len(), computed_calls: count.computed }
@@ -427,6 +452,16 @@ priv fn stored_metadata(mut db: bsqlite.Database) -> Option<Metadata> needs { st
         unread: std.num.parse_u64(values.lookup("unread") ?? "") ?? 0
         computed_calls: std.num.parse_u64(values.lookup("computed_calls") ?? "") ?? 0
     })
+}
+
+/// Whether there is an index that this version can read.
+pub fn has_index(root: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.exists(index_path(root))? && on_snapshot<bool>(root) { mut db => try { stored_metadata(mut db)? is .Some(_) } }?
+    } catch {
+        std.sys.IoError { path, .. } => fail Failure { message: "can't access $path" }
+        e => fail index_failure(e)
+    }
 }
 
 /// Runs `body` on one snapshot of the index.

@@ -7,13 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Added
 
 - Go (`.go`): definitions, imports through `go.mod`, `go.work`, `replace` and `vendor`, calls found through declared types, embedding and generics, and implementations behind an interface as candidates.
 - `bench/accuracy_go.py` compares every call in a Go repository with `go/types`.
+- Over MCP, the first question in a Git repository makes the index if there is none, and remakes one from another version.
+- `.tourniquet/` has its own `.gitignore`, so the index doesn't show up in Git.
 
 ### Changed
 
+- In a subfolder, commands work on the repository it is in: the nearest folder above with an index or a `.git`. `index` used to make a separate index there.
 - Requires Blood 0.0.30. Existing indexes are rebuilt by `index`.
 
 ## [0.2.0] - 2026-12-30

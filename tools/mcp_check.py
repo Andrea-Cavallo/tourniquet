@@ -98,10 +98,15 @@ def check(root, version):
     source.write_text("export function area(x) { return x*x }\n")
     with Session(root, version) as session:
         session.start()
-        missing = session.request("tools/call", name="map", arguments={})
-        assert missing["isError"] and "index" in missing["content"][0]["text"]
-        report = session.call("index")
-        assert report["updated"] == 3
+        # The first question makes the index, which Git doesn't see.
+        assert session.call("map")["total"] == 3
+        status = sp.run(["git", "status", "--short"], cwd=root, check=True, capture_output=True, timeout=15)
+        assert status.stdout.split() == [b"M", b"a.js"], status.stdout
+        assert session.call("index")["updated"] == 0
+        (root / "deep").mkdir()
+        assert cli(root / "deep", "map") == cli(root, "map")
+        note = sp.run([EXE, "map"], cwd=root / "deep", capture_output=True, timeout=30).stderr
+        assert b"paths start from" in note, note
         assert session.call("index") == cli(root, "index")
         for tool, args in [("map", {"limmit": 1}), ("symbol", {}), ("search", {"query": 42}),
                            ("impact", {"diff": True, "target": "area"})]:
