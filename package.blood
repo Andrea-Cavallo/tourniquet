@@ -2,7 +2,7 @@
 /// through a CLI and an MCP server on stdio.
 Package {
     name: "tourniquet"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "src"
     toolchain: "0.0.30"
     entry: "tourniquet.main"

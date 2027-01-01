@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Added
 
 - Go (`.go`): definitions, imports through `go.mod`, `go.work`, `replace` and `vendor`, calls found through declared types, embedding and generics, and implementations behind an interface as candidates.
