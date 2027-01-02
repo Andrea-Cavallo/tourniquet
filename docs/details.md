@@ -36,7 +36,7 @@ to benchmark a disposable copy. The script compares the final map with a clean b
 - A function put in place of another at run time is followed through variables, parameters, function results and instances of a class. It isn't when a test tool replaces a whole module (`jest.mock`, `require.cache`), when a callback does it, or when the object is reached through a property (`x.y.go = ...`): such calls can still be reported as resolved to the original.
 - Developed on Windows. On Linux and macOS the tests and the MCP check run in CI, and MCP queries read every file again instead of following events.
 
-- **Go:** a call through an interface is ambiguous, with the implementations in the repository as candidates; with over 20 of them, such calls only show with `callers --possible`. So is a call to something defined once per build tag or system: tourniquet doesn't choose a build. Values that come out of generic functions of other modules, `reflect` and cgo aren't followed. `new([]T{...})`, new in Go 1.26, is a syntax error for the grammar.
+- **Go:** a call through an interface is ambiguous, with the implementations in the repository as candidates; with over 20 of them, such calls only show with `callers --possible`. So is a call to something defined once per build tag or system: tourniquet doesn't choose a build. Values that come out of generic functions of other modules, `reflect` and cgo aren't followed. `new([]T{...})`, new in Go 1.26, and type parameters on methods are syntax errors for the grammar.
 
 | | JavaScript | TypeScript | Go |
 | --- | --- | --- | --- |

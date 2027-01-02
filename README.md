@@ -98,6 +98,22 @@ OpenCode (`opencode.json`):
 
 Targets accept a name, `Class.method` or `path#name`. All queries support `--json`, `--limit <1..200>` and `--offset <N>`; all but `callees` support repeatable `--glob <GLOB>` (`!` excludes). `impact --diff` covers all changes since `HEAD`, including untracked files. Exit codes: `0` found/done, `1` nothing found, `2` error.
 
+## Go compatibility
+
+No Go toolchain is needed: tourniquet reads the source files itself, on Windows, Linux and macOS.
+
+| | Support |
+| --- | --- |
+| Syntax | Go 1.26 and earlier, generics included, apart from the two cases below |
+| Modules | `go.mod`, `go.work`, `replace` with a local folder, `vendor` |
+| Calls | Resolved by scope, package and declared type, with embedding and generics |
+| Calls through an interface | Ambiguous, with the implementations in the repository as candidates |
+| Build tags | All variants are indexed; a call to something defined once per variant is ambiguous |
+| Standard library and downloaded modules | External: calls into them stay unresolved |
+| cgo and `reflect` | Not followed |
+
+`new([]T{...})` and type parameters on methods are syntax errors for the grammar: the file is marked as partly indexed and the rest of it still works. Checked against `go/types` of Go 1.27.5 on cobra, gin, fzf, caddy, grpc-go and prometheus.
+
 ## Limits
 
 - Only JavaScript, TypeScript and Go. Files ignored by Git, hidden files and files over 4 MiB are skipped.
