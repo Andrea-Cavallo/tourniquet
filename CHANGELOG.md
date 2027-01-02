@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
+### Changed
+
+- The README is shorter and lists what is supported for Go. Details moved to `docs/details.md`, full measurements to `bench/README.md`.
+- CI tests each commit once instead of twice when a pull request is open.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added

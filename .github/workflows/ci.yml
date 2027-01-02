@@ -17,6 +17,9 @@ concurrency:
 
 jobs:
   test:
+    # A pull request from a branch of this repository was already tested by its push.
+    # Running it twice makes the jobs wait for a macOS machine until GitHub cancels them.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:

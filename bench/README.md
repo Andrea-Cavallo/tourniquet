@@ -10,6 +10,54 @@ python3 -B bench/accuracy_go.py ./tourniquet <repository> --disputed 20 --missed
 python3 -B bench/speed.py ./tourniquet <repository>
 ```
 
+## Results
+
+Six public repositories, none of them used to develop tourniquet. One fix came from these runs: typeorm showed that `export type * from` wasn't read, and went from 47% to 58%.
+
+| | pino | got | fastify | vue | eslint | typeorm |
+| --- | --- | --- | --- | --- | --- | --- |
+| Files / thousand lines | 176 / 20 | 183 / 83 | 309 / 86 | 534 / 180 | 1,538 / 560 | 3,639 / 308 |
+| `resolved` calls that match TypeScript | 373 | 3,351 | 992 | 13,445 | 12,851 | 24,045 |
+| `resolved` calls that don't | 0 | 0 | 0 | 7 | 0 | 0 |
+| Known calls resolved | 92% | 86% | 80% | 91% | 83% | 58% |
+| … or listed as ambiguous | 92% | 92% | 81% | 92% | 87% | 61% |
+| Full index | 0.12 s | 0.48 s | 0.44 s | 1.3 s | 1.2 s | 2.7 s |
+| Index update, one file edited | 0.13 s | 0.40 s | 0.35 s | 0.90 s | 1.0 s | 1.7 s |
+| `callers` over MCP, p50 / p95 | 1.1 / 1.8 ms | 1.3 / 2.5 ms | 1.3 / 1.6 ms | 1.6 / 3.1 ms | 2.2 / 2.7 ms | 4.3 / 10 ms |
+| `impact` over MCP, p50 / p95 | 1.2 / 8.3 ms | 1.9 / 5.8 ms | 2.1 / 13 ms | 3.8 / 24 ms | 4.1 / 6.9 ms | 9.4 / 284 ms |
+| `callers` right after an edit, p50 / p95 | 22 / 33 ms | 48 / 61 ms | 37 / 41 ms | 168 / 179 ms | 91 / 100 ms | 318 / 341 ms |
+| `callers` from the CLI, p50 / p95 | 14 / 19 ms | 14 / 21 ms | 15 / 22 ms | 24 / 30 ms | 49 / 60 ms | 132 / 233 ms |
+| Peak memory, index / MCP | 47 / 68 MB | 112 / 155 MB | 124 / 172 MB | 243 / 312 MB | 213 / 275 MB | 416 / 531 MB |
+| Index / source size | 2.8 / 0.5 MB | 11 / 2.6 MB | 12 / 2.5 MB | 39 / 5.3 MB | 26 / 14 MB | 79 / 11 MB |
+
+- **Known calls** are those for which TypeScript 5.9.3 finds exactly one function or class in the repository. Without installed dependencies many calls have no known target: 407 in pino, 41,626 in typeorm.
+- **The 7 in vue** were read by hand: `computed` is a wrapper declared as `typeof` the function it wraps. TypeScript names the wrapped function, tourniquet the wrapper, which is what runs.
+- **What is missed** is mostly methods on parameters and results whose class only a type or an interface tells. They are reported as unresolved or ambiguous, not left out.
+- Windows 11, Intel i7-14700KF, 64 GB, SSD, Blood 0.0.28, December 2026. On Linux and macOS every question still checks all files, so answers take longer; not measured yet.
+
+**Go**, against the compiler's own type checker (`go/types`, Go 1.27.5), on six more public repositories. Two fixes came from these runs, after 14 `resolved` calls turned out wrong: 13 in grpc-go, 1 in gin. The table is from after the fixes.
+
+| | cobra | gin | fzf | caddy | grpc-go | prometheus |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go files / thousand lines | 36 / 17 | 105 / 27 | 94 / 38 | 442 / 145 | 1,105 / 370 | 790 / 437 |
+| `resolved` calls that match `go/types` | 2,207 | 3,480 | 3,289 | 10,287 | 34,773 | 38,249 |
+| `resolved` calls that don't | 0 | 0 | 0 | 0 | 0 | 0 |
+| Known calls resolved | 100% | 97% | 96% | 99.5% | 99.9% | 87% |
+| … or listed as ambiguous | 100% | 99% | 99.9% | 99.9% | 100% | 99.9% |
+| Full index | 0.07 s | 0.13 s | 0.17 s | 0.52 s | 2.0 s | 4.1 s |
+| Index update, one file edited | 0.08 s | 0.11 s | 0.15 s | 0.37 s | 1.1 s | 1.3 s |
+| `callers` over MCP, p50 / p95 | 1.1 / 1.4 ms | 2.2 / 3.3 ms | 1.2 / 1.5 ms | 1.3 / 1.8 ms | 1.8 / 3.7 ms | 1.7 / 4.3 ms |
+| `callers` right after an edit, p50 / p95 | 22 / 42 ms | 26 / 40 ms | 39 / 49 ms | 37 / 49 ms | 103 / 122 ms | 122 / 144 ms |
+| Peak memory, index / MCP | 27 / 52 MB | 43 / 78 MB | 48 / 89 MB | 130 / 186 MB | 322 / 418 MB | 427 / 578 MB |
+
+- **Known calls** run exactly one function or method of the repository. Calls through an interface are counted apart: the interface's method is among the candidates in 13,704 of 14,252.
+- **Prometheus** defines its labels three times, one per build tag, so 5,763 calls are ambiguous. Its speed and memory include 272 JavaScript and TypeScript files.
+
+Still to measure:
+
+- [ ] Tokens on other tasks, such as changing code, and with other agents.
+- [ ] `watch` on Linux and macOS, and three different MCP hosts.
+
 ## Accuracy
 
 `accuracy.mjs` indexes the repository in place (it adds `.tourniquet/`) and asks TypeScript's type checker what every call runs.
@@ -61,6 +109,8 @@ python3 -B bench/tokens.py report bench/questions.json <results>
 | Cost, USD, cold start | 0.059 | 0.053 | -9% | 0.161 |
 
 **Cold start** charges what the first request read from the cache as if it had been written (4 instead of 0.10 USD per million tokens). The sessions ran 8 at a time, one after the other, so the real figure is the best case and this one the worst.
+
+The total doesn't fall because of tourniquet's own instructions and tool definitions, and because in 19 of 20 sessions the agent also ran a text search to confirm the answer. This is one kind of question, one model (Claude Sonnet 5.6 in Claude Code 2.1.356) and one session per question. Writing code was not measured.
 
 An earlier run on another build, with 20 questions on npm's source, gave -42% (p = 0.003), +8% input tokens and -19% cost (p = 0.052).
 
